@@ -18,11 +18,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from app.modules.electrical.shared.kinds import Convention
+from app.modules.electrical.shared.normalization import folded
 
 if TYPE_CHECKING:
     from app.modules.electrical.shared.rules import IdentifierRules
 
+MAX_FOLLOWER_CHARS: Final = 16
 _NUMBER: Final = r"\d{1,6}(?:\.\d{1,3})?"
+_PROTECTION_CLASS: Final = re.compile(r"\d{1,2}P\d{1,3}", re.ASCII)  # 5P20
+_ACCURACY_CLASS: Final = re.compile(r"\d\.\d{1,2}[A-Z]?", re.ASCII)  # 0.5, 0.2S
 _RATING: Final = re.compile(
     rf"(?P<value>{_NUMBER}(?:[-~]{_NUMBER})?)(?P<unit>[A-Za-z]{{1,5}})", re.ASCII
 )
@@ -56,3 +60,24 @@ def read_rating(folded: str, rules: IdentifierRules) -> Rating | None:
         return None  # 3KA, 37KV: the shape of a letter code, not written as the rules' unit
     unit = next(u for u in rules.ratings.units if u.upper() == upper)
     return Rating(match["value"], unit)
+
+
+def is_ratio_follower(text: str, rules: IdentifierRules) -> bool:
+    """INC-2 (khaa-7, khaa-9): is ``text`` a shape that follows a transformer ratio (``999/9``) in
+    a line: a protection class (``5P20``), an accuracy class (``0.5``) or a burden in VA (``30VA``)?
+    Only the shapes the rules' ``[ratings] ratio_followers`` name count. The caller says WHERE it
+    stands (right after a ratio); this says only WHAT it is. Linear: three fixed patterns and one
+    ``read_rating``, on text of at most ``MAX_FOLLOWER_CHARS`` characters."""
+    names = rules.ratings.ratio_followers
+    if not names or len(text) > MAX_FOLLOWER_CHARS:
+        return False
+    plain = folded(text)
+    upper = plain.upper()
+    if "protection_class" in names and _PROTECTION_CLASS.fullmatch(upper) is not None:
+        return True
+    if "accuracy_class" in names and _ACCURACY_CLASS.fullmatch(upper) is not None:
+        return True
+    if "burden" in names:
+        rating = read_rating(plain, rules)
+        return rating is not None and rating.unit == "VA"
+    return False

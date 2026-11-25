@@ -14,9 +14,15 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 from typing import Final
 
+from app.modules.electrical.shared.groups import (
+    MAX_SEQUENCE_LETTERS,
+    MAX_SEQUENCE_NUMBER,
+    WireSequence,
+)
 from app.modules.electrical.shared.kinds import (
     DEVICE_CONVENTIONS,
     Convention,
@@ -56,6 +62,7 @@ _KKS_KEYS: Final = frozenset(
         "forms",
         "part_separators",
         "near_miss_min_length",
+        "near_miss_shape",
     }
 )
 MAX_RATING_UNITS: Final = 32
@@ -64,8 +71,27 @@ MAX_GROUP_MEMBERS: Final = 64
 GROUP_SEPARATORS: Final = frozenset({"/", "\\"})
 KKS_PART_SEPARATOR_CHARS: Final = frozenset({"-", "."})
 MAX_NEAR_MISS_LENGTH: Final = 32
-_GROUP_KEYS: Final = frozenset({"max_members", "suffix_lists"})
-_RATING_KEYS: Final = frozenset({"units"})
+MAX_RANGE_WORDS: Final = 8
+MAX_RANGE_WORD_CHARS: Final = 4
+MAX_RATIO_FOLLOWERS: Final = 8
+MAX_QUANTITY_UNITS: Final = 64
+MAX_FACTOR_CHARS: Final = 12
+MAX_SHAPE_RUNS: Final = 6
+MAX_SHAPE_RUN_CHARS: Final = 8
+MAX_SHAPE_TAIL_REPEATS: Final = 4
+MAX_TERMINAL_MASKS: Final = 16
+MAX_TERMINAL_MASK_CHARS: Final = 6
+TERMINAL_MASK_SEPARATORS: Final = frozenset({"", "-", "."})
+RATIO_FOLLOWER_SHAPES: Final = frozenset({"protection_class", "accuracy_class", "burden"})
+_GROUP_KEYS: Final = frozenset({"max_members", "suffix_lists", "range_words"})
+_RATING_KEYS: Final = frozenset({"units", "ratio_followers"})
+_QUANTITY_KEYS: Final = frozenset({"si", "factor"})
+_FACTOR: Final = re.compile(r"\d{1,9}(?:\.\d{1,9})?", re.ASCII)
+_SI_UNIT: Final = re.compile(r"[A-Za-z]{1,5}", re.ASCII)
+_RUN: Final = re.compile(r"(?P<kind>[NA])(?P<low>\d)-(?P<high>\d)", re.ASCII)
+_SHAPE_KEYS: Final = frozenset({"head", "tail", "tail_max"})
+_TERMINAL_MASK_KEYS: Final = frozenset({"strip", "separator", "point"})
+_POSITIONS: Final = re.compile(r"[NA]+", re.ASCII)
 _ANSI_KEYS: Final = frozenset({"max_compound", "suffixes", "non_evidence_suffixes", "functions"})
 _OPTIONAL: Final = frozenset("na")
 _PART_KEYS: Final = frozenset({"level", "mask"})
@@ -91,6 +117,25 @@ KksSpec = tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
 
 
 @dataclass(frozen=True, slots=True)
+class NearMissShape:
+    """The OUTER shape of a tag-like text (F2 khaa-13), as runs and not as a pattern: ``head``
+    then ``tail`` repeated up to ``tail_max`` times. A run is ``(kind, low, high)``: ``N`` digits
+    or ``A`` letters, ``low..high`` of them. ``kks.py`` builds the one linear pattern from it."""
+
+    head: tuple[tuple[str, int, int], ...]
+    tail: tuple[tuple[str, int, int], ...]
+    tail_max: int
+
+
+# the value of INC-1 (a digit run of 1..3, a letter run of 1..4, ...): reading does not change
+DEFAULT_NEAR_MISS_SHAPE: Final = NearMissShape(
+    head=(("N", 1, 3), ("A", 1, 4), ("N", 1, 3)),
+    tail=(("A", 1, 3), ("N", 1, 4), ("A", 0, 1)),
+    tail_max=3,
+)
+
+
+@dataclass(frozen=True, slots=True)
 class KksRules:
     prefixes: Mapping[str, str]  # kind name -> symbol, e.g. "process" -> "="
     parts: Mapping[str, KksPartRule]
@@ -101,6 +146,8 @@ class KksRules:
     part_separators: frozenset[str] = frozenset()
     # F3: the shortest text a near miss is reported for (kks.malformed)
     near_miss_min_length: int = 7
+    # F2 khaa-13: the outer shape of a near miss, data (PR-A); the value of INC-1 by default
+    near_miss_shape: NearMissShape = DEFAULT_NEAR_MISS_SHAPE
     # derived once from ``parts`` and ``forms``, so the parser never rebuilds them per token
     spec: KksSpec = field(init=False, repr=False, compare=False)
 
@@ -122,6 +169,8 @@ class RatingRules:
     """F3 (FR-ID-20): the units that make a number a rating, never an identifier."""
 
     units: tuple[str, ...]  # as written in the file (SI case)
+    # the shapes (by NAME, fixed in ratings.py) that follow a transformer ratio ``999/9``
+    ratio_followers: frozenset[str] = frozenset()
     folded_units: frozenset[str] = field(init=False, repr=False, compare=False)  # upper-cased
 
     def __post_init__(self) -> None:
@@ -134,6 +183,38 @@ class GroupRules:
 
     max_members: int  # 2..64
     suffix_lists: Mapping[str, frozenset[IdentifierKind]]  # "/" -> {KKS_TAG}
+    # the words that write a range in a line (``38Y to 43Z``): read by STG-05, never here
+    range_words: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class QuantityUnit:
+    """DATA-05: one unit of ``[quantities]``: its SI unit and the factor to it, as written."""
+
+    si: str  # "V"
+    factor: Decimal  # 1000 for kV
+
+
+@dataclass(frozen=True, slots=True)
+class QuantityRules:
+    """DATA-05: the units a physical value is read with, in their canonical case."""
+
+    units: Mapping[str, QuantityUnit]
+    by_folded: Mapping[str, str] = field(init=False, repr=False, compare=False)  # upper -> unit
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "by_folded", MappingProxyType({u.upper(): u for u in self.units}))
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalMask:
+    """F3 khaa-26: a terminal shape a profile may opt in to BY NAME, as position masks (N digit,
+    A letter) for the strip and the point and the character between them."""
+
+    name: str
+    strip: str
+    separator: str  # "", "-" or "."
+    point: str
 
 
 def _table(data: Mapping[str, object], key: str, where: str) -> Mapping[str, object]:
@@ -264,6 +345,37 @@ def kks_from_mapping(data: Mapping[str, object]) -> KksRules:
         near_miss_min_length=_int(
             data.get("near_miss_min_length"), "kks.near_miss_min_length", 1, MAX_NEAR_MISS_LENGTH
         ),
+        near_miss_shape=_near_miss_shape(_table(data, "near_miss_shape", "kks")),
+    )
+
+
+def _shape_runs(
+    data: Mapping[str, object], key: str, *, low_min: int
+) -> tuple[tuple[str, int, int], ...]:
+    """``["N1-3", "A1-4"]``: a kind (N digits, A letters) and ``low-high`` of them."""
+    raw = _list(data, key, "kks.near_miss_shape")
+    if not low_min <= len(raw) <= MAX_SHAPE_RUNS:
+        raise RuleError(f"[kks.near_miss_shape] {key!r} needs {low_min}..{MAX_SHAPE_RUNS} runs")
+    runs: list[tuple[str, int, int]] = []
+    for entry in raw:
+        match = _RUN.fullmatch(entry) if isinstance(entry, str) else None
+        if match is None:
+            raise RuleError("[kks.near_miss_shape] a run is N or A, then low-high (N1-3)")
+        low, high = int(match["low"]), int(match["high"])
+        if not 0 <= low <= high <= MAX_SHAPE_RUN_CHARS or high < 1:
+            raise RuleError(f"[kks.near_miss_shape] a run is 0..{MAX_SHAPE_RUN_CHARS} positions")
+        runs.append((match["kind"], low, high))
+    return tuple(runs)
+
+
+def _near_miss_shape(data: Mapping[str, object]) -> NearMissShape:
+    _only_keys(data, _SHAPE_KEYS, "kks.near_miss_shape")
+    return NearMissShape(
+        head=_shape_runs(data, "head", low_min=1),
+        tail=_shape_runs(data, "tail", low_min=1),
+        tail_max=_int(
+            data.get("tail_max"), "kks.near_miss_shape.tail_max", 0, MAX_SHAPE_TAIL_REPEATS
+        ),
     )
 
 
@@ -291,7 +403,70 @@ def ratings_from_mapping(data: Mapping[str, object]) -> RatingRules:
             raise RuleError(f"[ratings] each unit is 1..{MAX_RATING_UNIT_CHARS} ASCII letters")
     if len({str(u).upper() for u in units}) != len(units):
         raise RuleError("[ratings] units must be unique, ignoring case")
-    return RatingRules(tuple(str(u) for u in units))
+    followers = data.get("ratio_followers", [])
+    if (
+        not isinstance(followers, list | tuple)
+        or len(followers) > MAX_RATIO_FOLLOWERS
+        or len(set(followers)) != len(followers)
+        or not all(isinstance(f, str) and f in RATIO_FOLLOWER_SHAPES for f in followers)
+    ):
+        raise RuleError("[ratings] ratio_followers must be unique names of known shapes")
+    return RatingRules(tuple(str(u) for u in units), frozenset(str(f) for f in followers))
+
+
+def quantities_from_mapping(data: Mapping[str, object]) -> QuantityRules:
+    """DATA-05: ``[quantities]``, ``unit = { si = "V", factor = "1000" }``. A superset of
+    ``[ratings]`` (a test of the packaged file holds that: a rating can always be converted)."""
+    if not 1 <= len(data) <= MAX_QUANTITY_UNITS:
+        raise RuleError(f"[quantities] needs 1..{MAX_QUANTITY_UNITS} units")
+    units: dict[str, QuantityUnit] = {}
+    for unit, entry in data.items():
+        if _SI_UNIT.fullmatch(unit) is None:
+            raise RuleError(f"[quantities] each unit is 1..{MAX_RATING_UNIT_CHARS} ASCII letters")
+        if not isinstance(entry, Mapping):
+            raise RuleError("[quantities] each unit must be a table")
+        _only_keys(entry, _QUANTITY_KEYS, "quantities")
+        si, factor = entry.get("si"), entry.get("factor")
+        if not isinstance(si, str) or _SI_UNIT.fullmatch(si) is None:
+            raise RuleError("[quantities] si must be 1..5 ASCII letters")
+        if not isinstance(factor, str) or _FACTOR.fullmatch(factor) is None:
+            raise RuleError("[quantities] factor must be a decimal text, 1..9 + 1..9 digits")
+        try:
+            value = Decimal(factor)
+        except InvalidOperation:  # pragma: no cover - the pattern admits no such text
+            raise RuleError("[quantities] factor must be a decimal text") from None
+        if value <= 0:
+            raise RuleError("[quantities] factor must be positive")
+        units[unit] = QuantityUnit(si, value)
+    if len({u.upper() for u in units}) != len(units):
+        raise RuleError("[quantities] units must be unique, ignoring case")
+    return QuantityRules(MappingProxyType(units))
+
+
+def terminal_masks_from_mapping(data: Mapping[str, object]) -> Mapping[str, TerminalMask]:
+    """F3 khaa-26: ``[terminals_opt_in]``, ``name = {strip = "NAA", separator = "", point = "NN"}``.
+    Masks are N (a digit) and A (a letter), 1..6 each, never a pattern. May be empty."""
+    if len(data) > MAX_TERMINAL_MASKS:
+        raise RuleError(f"[terminals_opt_in] at most {MAX_TERMINAL_MASKS} masks")
+    out: dict[str, TerminalMask] = {}
+    for name, entry in data.items():
+        _name(name, "terminals_opt_in")
+        if not isinstance(entry, Mapping):
+            raise RuleError("[terminals_opt_in] each mask must be a table")
+        _only_keys(entry, _TERMINAL_MASK_KEYS, "terminals_opt_in")
+        strip, point = entry.get("strip"), entry.get("point")
+        separator = entry.get("separator", "")
+        for part in (strip, point):
+            if (
+                not isinstance(part, str)
+                or not 1 <= len(part) <= MAX_TERMINAL_MASK_CHARS
+                or _POSITIONS.fullmatch(part) is None
+            ):
+                raise RuleError("[terminals_opt_in] strip and point are 1..6 positions of N or A")
+        if not isinstance(separator, str) or separator not in TERMINAL_MASK_SEPARATORS:
+            raise RuleError("[terminals_opt_in] separator is empty, a dash or a dot")
+        out[name] = TerminalMask(name, str(strip), separator, str(point))
+    return MappingProxyType(out)
 
 
 def groups_from_mapping(data: Mapping[str, object]) -> GroupRules:
@@ -316,7 +491,20 @@ def groups_from_mapping(data: Mapping[str, object]) -> GroupRules:
                 raise RuleError("[groups] a suffix list cannot hold groups")
             kinds.add(kind)
         out[separator] = frozenset(kinds)
-    return GroupRules(max_members, MappingProxyType(out))
+    words = data.get("range_words", [])
+    if (
+        not isinstance(words, list | tuple)
+        or len(words) > MAX_RANGE_WORDS
+        or not all(
+            isinstance(w, str)
+            and 1 <= len(w) <= MAX_RANGE_WORD_CHARS
+            and not any(ch.isspace() or ch.isdigit() for ch in w)
+            for w in words
+        )
+        or len(set(words)) != len(words)
+    ):
+        raise RuleError("[groups] range_words must be unique words of 1..4 characters, no digit")
+    return GroupRules(max_members, MappingProxyType(out), frozenset(str(w) for w in words))
 
 
 def ansi_from_mapping(data: Mapping[str, object]) -> AnsiRules:
@@ -411,3 +599,23 @@ def checked_ansi_suffixes(raw: tuple[str, ...]) -> tuple[str, ...]:
             raise RuleError("ANSI suffix must be 1..3 letters A-Z")
         checked.add(suffix)
     return tuple(sorted(checked))
+
+
+def checked_wire_sequence(seq: WireSequence | None) -> WireSequence | None:
+    """khaa-24: the profile's wire sequence, validated (data only): 1..26 distinct single
+    upper-case ASCII letters, ``1 <= first <= last <= 999``, ``fastest`` one of the two words.
+    RuleError never echoes a value."""
+    if seq is None:
+        return None
+    letters = seq.letters
+    if (
+        not 1 <= len(letters) <= MAX_SEQUENCE_LETTERS
+        or len(set(letters)) != len(letters)
+        or not all(len(x) == 1 and "A" <= x <= "Z" for x in letters)
+    ):
+        raise RuleError("wire sequence letters are 1..26 distinct letters A-Z")
+    if not 1 <= seq.first <= seq.last <= MAX_SEQUENCE_NUMBER:
+        raise RuleError(f"wire sequence numbers need 1 <= first <= last <= {MAX_SEQUENCE_NUMBER}")
+    if seq.fastest not in ("letter", "number"):
+        raise RuleError("wire sequence fastest is letter or number")
+    return seq

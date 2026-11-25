@@ -30,7 +30,7 @@ from app.modules.electrical.shared.normalization import with_keys
 
 if TYPE_CHECKING:
     from app.modules.electrical.shared.rules import IdentifierRules
-    from app.modules.electrical.shared.rules.systems import KksRules, KksSpec
+    from app.modules.electrical.shared.rules.systems import KksRules, KksSpec, NearMissShape
 
 ISSUE_MALFORMED: Final = "kks.malformed"
 ISSUE_LETTER_IN_DIGIT: Final = "kks.letter_in_digit_position"
@@ -38,8 +38,6 @@ ISSUE_DIGIT_IN_LETTER: Final = "kks.digit_in_letter_position"
 ISSUE_EXCLUDED_LETTER: Final = "kks.excluded_letter"
 _CHARSET: Final = re.compile(r"[=+]{0,2}[0-9A-Z]+", re.ASCII)
 _ONE: Final = 1
-# The outer shape of a near-miss: digits, letters, digits, then letter/digit groups.
-_OUTER: Final = re.compile(r"\d{1,3}[A-Z]{1,4}\d{1,3}(?:[A-Z]{1,3}\d{1,4}[A-Z]?){0,3}", re.ASCII)
 _RUN: Final = re.compile(r"[0-9]+|[A-Z]+", re.ASCII)
 
 
@@ -64,6 +62,19 @@ def _patterns(spec: KksSpec, digit_extra: str, letter_extra: str) -> tuple[re.Pa
         )
         out.append(re.compile("".join(groups), re.ASCII))
     return tuple(out)
+
+
+@lru_cache(maxsize=8)
+def _outer(shape: NearMissShape) -> re.Pattern[str]:
+    """The outer shape of a near miss (digits, letters, digits, then letter/digit groups, in
+    INC-1) built from the rules' runs and nothing else: every run is a bounded class repeat and
+    the tail group repeats at most ``tail_max`` times, so the pattern is linear in the text."""
+
+    def runs(parts: tuple[tuple[str, int, int], ...]) -> str:
+        atoms = {"N": "[0-9]", "A": "[A-Z]"}
+        return "".join(f"{atoms[kind]}{{{low},{high}}}" for kind, low, high in parts)
+
+    return re.compile(f"{runs(shape.head)}(?:{runs(shape.tail)}){{0,{shape.tail_max}}}", re.ASCII)
 
 
 def _split_prefix(canonical: str, kks: KksRules) -> tuple[str | None, str | None, str]:
@@ -176,7 +187,7 @@ def parse_kks_tag(
     if (
         at is not None
         or prefix is not None
-        or _OUTER.fullmatch(rest) is None
+        or _outer(kks.near_miss_shape).fullmatch(rest) is None
         or len(rest) < kks.near_miss_min_length
     ):
         return None

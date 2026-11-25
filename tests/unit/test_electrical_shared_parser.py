@@ -145,7 +145,7 @@ def test_the_tally_reports_conventions_and_plc_families() -> None:
 _ALLOWED_IMPORTS = frozenset(
     {
         "__future__", "re", "unicodedata", "dataclasses", "enum", "functools", "typing",
-        "collections", "itertools", "types",
+        "collections", "itertools", "types", "decimal", "uuid",
     }
 )  # fmt: skip
 _FORBIDDEN_CALLS = frozenset({"open", "eval", "exec", "compile", "__import__", "input"})
