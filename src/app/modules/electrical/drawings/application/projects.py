@@ -57,25 +57,33 @@ def parse_profile(rules: RuleSource, body: Mapping[str, object]) -> DrawingProfi
     """``DrawingProfile.from_body`` over the packaged rule names, errors as 422.
 
     The profile is then run through the same narrowing a document is parsed with
-    (``IdentifierRules.narrowed``), so a voltage label that would hide ``-K5`` / ``KM1`` /
+    (``checked_proposal``), so a voltage label that would hide ``-K5`` / ``KM1`` /
     ``X1:14``, one made of signs or holding a hidden character, and an aspect the rules do not
     have are refused HERE, at the trust boundary (INC1-Q-5, R2-2). The messages are fixed:
     ``narrowed`` echoes the client's text, this does not. Labels are stored canonical."""
-    packaged = rules.identifier_rules()
     try:
         profile = DrawingProfile.from_body(
-            body, known_patterns=frozenset(packaged.wire_number_pattern_names)
+            body, known_patterns=frozenset(rules.identifier_rules().wire_number_pattern_names)
         )
+        return checked_proposal(rules, profile)
     except InvalidProfile as exc:
         raise invalid_profile(exc) from exc
+
+
+def checked_proposal(rules: RuleSource, profile: DrawingProfile) -> DrawingProfile:
+    """The narrowing checks of ``parse_profile`` on a profile that is already built (F2 khaa-14):
+    the profile STG-01 PROPOSES reaches a stored version without a client's body, so confirming
+    it without one and accepting it automatically check it HERE too, or a stored voltage label
+    could hide a device the detected ANSI convention reads. Raises ``InvalidProfile`` (never a
+    client's text in the message) naming ``extra_aspects`` or ``voltage_labels``; returns the
+    profile with its labels canonical."""
+    packaged = rules.identifier_rules()
     selection = profile.rule_selection()
     try:
         packaged.narrowed(replace(selection, extra_voltage_labels=()))
     except RuleError:
-        raise invalid_profile(
-            InvalidProfile(
-                "extra_aspects", f"unknown aspect; known: {', '.join(packaged.extra_aspects)}"
-            )
+        raise InvalidProfile(
+            "extra_aspects", f"unknown aspect; known: {', '.join(packaged.extra_aspects)}"
         ) from None
     try:
         # under every DEVICE convention (a label must not hide `KM1` in a Chinese drawing
@@ -85,7 +93,7 @@ def parse_profile(rules: RuleSource, body: Mapping[str, object]) -> DrawingProfi
         )
         packaged.narrowed(selection)
     except RuleError:
-        raise invalid_profile(InvalidProfile("voltage_labels", _VOLTAGE_LABEL_TEXT)) from None
+        raise InvalidProfile("voltage_labels", _VOLTAGE_LABEL_TEXT) from None
     return replace(
         profile,
         voltage_labels=tuple(sorted({canonical_form(label) for label in profile.voltage_labels})),
@@ -234,4 +242,4 @@ class ProjectService:
         return version
 
 
-__all__ = ["ProjectDetail", "ProjectService", "parse_profile"]
+__all__ = ["ProjectDetail", "ProjectService", "checked_proposal", "parse_profile"]

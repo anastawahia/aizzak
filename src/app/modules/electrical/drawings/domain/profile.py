@@ -8,6 +8,12 @@ turns it into what ``shared`` narrows its packaged rules with.
 or an out-of-range number raises ``InvalidProfile`` naming the field path. An ABSENT key takes
 its default, so a body is a replacement that need only state what differs.
 
+``from_stored_body`` is the TOLERANT reader of a body that is already stored (INC-2, S-2): a
+later version may have written a key, a value or a whole group this one does not know, and
+rolling back to this code must still read every stored body. It ignores what it does not know
+(a field it cannot read takes its default) and raises only for a ``schema`` it does not support.
+``from_body`` stays strict: it is the trust boundary of a client's body.
+
 ``rule_selection`` restricts the identifier conventions to the profile's own DEVICE convention,
 plus KKS and ANSI when ``plant_designation`` / ``device_function_numbers`` name them (D-36: they
 add to the one device convention and never compete with it). The worker that PROPOSES a profile
@@ -23,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -107,6 +114,12 @@ _TOP_KEYS: Final = (
     "wire_number_patterns", "voltage_labels", "auto_accept_confidence", "classification",
     "plant_designation", "device_function_numbers", "ansi_suffixes",
 )  # fmt: skip
+
+_MAX_STORED_PASSES: Final = 128  # from_stored_body: one thing removed per pass, then a cap
+_MAX_ITEM_DROPS: Final = 64  # ... of which one list ITEM at a time at most this often
+_PATH: Final = re.compile(
+    r"(?P<key>[a-z_]+)(?:\[(?P<index>\d{1,6})\])?(?:\.(?P<sub>[a-z_]+))?", re.ASCII
+)
 
 # Omitted from `to_body` while they hold these values (old bodies, fingerprints, rollback).
 _F2_DEFAULTS: Final[Mapping[str, object]] = MappingProxyType(
@@ -218,6 +231,42 @@ class DrawingProfile:
             ansi_suffixes=suffixes,
         )
 
+    @classmethod
+    def from_stored_body(
+        cls, body: Mapping[str, object], *, known_patterns: frozenset[str]
+    ) -> DrawingProfile:
+        """The tolerant reader of a STORED body (never a client's). Raises ``InvalidProfile``
+        only for an absent or unsupported ``schema`` (or a body that is no object). Otherwise it
+        drops what ``from_body`` would refuse and reads the rest: an unknown top-level key, an
+        unknown key inside ``classification``, and any value that is wrong for its field (it
+        takes the field's default; one bad list item is dropped, a bad list is dropped whole).
+        What it knows is read without loss, so ``from_stored_body(p.to_body()) == p``.
+
+        Bounded: every pass removes one thing and the passes are capped, so a hostile body costs
+        a fixed number of ``from_body`` calls."""
+        if not isinstance(body, Mapping):
+            raise InvalidProfile("body", "must be an object")
+        schema = body.get("schema")
+        if isinstance(schema, bool) or schema != PROFILE_SCHEMA:
+            raise InvalidProfile("schema", f"must be {PROFILE_SCHEMA}")
+        work: dict[str, Any] = {k: body[k] for k in body if k in _TOP_KEYS}
+        for key, value in work.items():
+            if isinstance(value, list | tuple):
+                work[key] = list(value)
+        raw_classification = work.get("classification")
+        if isinstance(raw_classification, Mapping):
+            work["classification"] = {
+                k: v for k, v in raw_classification.items() if k in _THRESHOLD_RANGES
+            }
+        item_drops = 0
+        for _ in range(_MAX_STORED_PASSES):
+            try:
+                return cls.from_body(work, known_patterns=known_patterns)
+            except InvalidProfile as exc:
+                item_drops += _drop_stored_field(work, exc.path, item_drops < _MAX_ITEM_DROPS)
+        work = {"schema": PROFILE_SCHEMA}  # unreachable in practice: the cap is above the fields
+        return cls.from_body(work, known_patterns=known_patterns)
+
     def to_body(self) -> dict[str, object]:
         """The canonical body: every field, sets sorted, with ``"schema": 1``. The three D-36
         fields appear only while they differ from their defaults."""
@@ -324,6 +373,29 @@ class ProfileVersion:
     created_at: datetime
     # DETECTED only: {"field_confidence": {...}, "basis": {...}} as plain JSON (LLD 4.3).
     detection: Mapping[str, Any] | None = None
+
+
+def _drop_stored_field(work: dict[str, Any], path: str, may_drop_item: bool) -> int:
+    """Remove from ``work`` what ``path`` (an ``InvalidProfile`` path) names, so the next read
+    takes its default: ``classification.x`` the one threshold, ``key[3]`` that list item (while
+    ``may_drop_item``), ``key`` the whole field. Returns 1 when it dropped an item. Raises
+    ``InvalidProfile`` when the path names nothing in ``work`` (the body, as a whole, is the
+    problem), so a loop on it can never spin."""
+    match = _PATH.fullmatch(path)
+    if match is None or match["key"] not in work:
+        raise InvalidProfile(path, "cannot be read")
+    key = match["key"]
+    value = work[key]
+    if match["sub"] is not None and isinstance(value, dict) and match["sub"] in value:
+        del value[match["sub"]]
+        return 0
+    if match["index"] is not None and isinstance(value, list) and may_drop_item:
+        index = int(match["index"])
+        if index < len(value):
+            del value[index]
+            return 1
+    del work[key]
+    return 0
 
 
 # --------------------------------------------------------------------------------------

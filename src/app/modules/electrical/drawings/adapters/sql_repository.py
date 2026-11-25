@@ -450,7 +450,8 @@ class SqlProjectRepository(_Base):
 def _profile_version(row: RowMapping) -> ProfileVersion:
     body: Mapping[str, Any] = row["body"]
     # The body was validated against the live rule names when it was written; reading it back
-    # trusts its own pattern names (the adapter has no rule source, and must not need one).
+    # trusts its own pattern names (the adapter has no rule source, and must not need one). The
+    # reader is the TOLERANT one (S-2): a body written by a later version still reads here.
     known = frozenset(str(name) for name in body.get("wire_number_patterns", ()))
     confidence = row["confidence"]
     return ProfileVersion(
@@ -460,7 +461,7 @@ def _profile_version(row: RowMapping) -> ProfileVersion:
         document_id=row["document_id"],
         version=row["version"],
         source=ProfileSource(row["source"]),
-        profile=DrawingProfile.from_body(body, known_patterns=known),
+        profile=DrawingProfile.from_stored_body(body, known_patterns=known),
         fingerprint=row["fingerprint"],
         # `real` is float4: 0.9 comes back as 0.8999999761...; four decimals is the contract.
         confidence=None if confidence is None else round(float(confidence), 4),
