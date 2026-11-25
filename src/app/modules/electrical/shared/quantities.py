@@ -41,8 +41,9 @@ def _plain(value: Decimal) -> str:
 def read_quantity(text: str, rules: IdentifierRules) -> Quantity | None:
     """A number and a unit of ``[quantities]`` (``24kV``, ``7.5 mA``, a full-width spelling),
     or None: no unit, an unknown unit, a range (``7-29kV``), a sign or an exponent. The unit is
-    read without case and returned in the rules' case (``24KV`` gives ``kV``): this reads a
-    VALUE, the identifier rules about a unit that is also a letter code stay ``ratings.py``'s."""
+    matched ONLY as written, like ``[ratings]`` (``5mW`` is no ``MW``: a prefix that differs in
+    case is another unit, a factor of 10**9 apart); a spelling in another case is an explicit
+    entry of ``[quantities]`` or nothing."""
     if len(text) > MAX_QUANTITY_CHARS:
         return None
     match = _QUANTITY.fullmatch(folded(text))
@@ -50,8 +51,7 @@ def read_quantity(text: str, rules: IdentifierRules) -> Quantity | None:
         return None
     units = rules.quantities.units
     written = match["unit"]
-    unit = written if written in units else rules.quantities.by_folded.get(written.upper())
-    if unit is None:
+    entry = units.get(written)
+    if entry is None:
         return None
-    entry = units[unit]
-    return Quantity(text, _plain(Decimal(match["value"]) * entry.factor), entry.si, unit)
+    return Quantity(text, _plain(Decimal(match["value"]) * entry.factor), entry.si, written)

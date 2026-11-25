@@ -105,7 +105,7 @@ def _dotted_point(canonical: str, rules: IdentifierRules) -> tuple[str, str] | N
     if rules.connection_point_separator in canonical:
         return None
     head, dot, label = canonical.rpartition(".")
-    if not dot or not head or not "0" <= label[:1] <= "9" or not is_valid_label(label, primed=True):
+    if not dot or not head or not "0" <= label[:1] <= "9" or not is_valid_label(label):
         return None
     return head, label
 

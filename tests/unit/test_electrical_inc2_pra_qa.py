@@ -262,12 +262,43 @@ def test_inc2_ac_1_n2_hostile_text_stays_cheap() -> None:
     assert time.perf_counter() - started < 5
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-A-3: -X1.14' is a valid terminal but its colon twin -X1:14' is read as nothing",
-)
 def test_inc2_ac_1_a_primed_point_reads_like_its_colon_twin() -> None:
     assert (PARSER.parse("-X1.14'") is None) == (PARSER.parse("-X1:14'") is None)
+
+
+def test_inc2_ac_1_the_dotted_form_is_its_colon_twin_in_every_case() -> None:
+    """N-2 means the dotted form reads exactly as its colon twin and nothing more (owner)."""
+    chains = ["-X1", "=A1+P2-X1", "-XT1", "-X01", "-TB1", "-K5", "-X1-2", "+P2", "=A1", "-X12345"]
+    labels = ["14", "1", "A1", "7B", "0", "14'", "1234567", "14.2", "K5", "", "1:2", "9" * 8]
+    for chain in chains:
+        for label in labels:
+            dotted, colon = PARSER.parse(f"{chain}.{label}"), PARSER.parse(f"{chain}:{label}")
+            if not label[:1].isdigit():  # N-2 reads a point that starts with a digit only
+                assert dotted is None or dotted.kind is not IdentifierKind.TERMINAL
+                continue
+            if dotted is None or colon is None:
+                assert dotted is None and colon is None, (chain, label)
+                continue
+            if dotted.kind is IdentifierKind.TERMINAL or colon.kind is IdentifierKind.TERMINAL:
+                assert dotted.kind is colon.kind and dotted.valid == colon.valid, (chain, label)
+                assert dotted.aspects == colon.aspects, (chain, label)
+                assert dotted.connection_point == colon.connection_point, (chain, label)
+                assert dotted.forms.search_keys[-1] == colon.forms.search_keys[-1], (chain, label)
+
+
+@pytest.mark.parametrize("text", ["24KV", "24Vdc", "50hz", "1Kohm", "5MM", "5mw", "5Mva", "5MA"])
+def test_inc2_ac_1_a_unit_matches_only_as_written(text: str) -> None:
+    assert read_quantity(text, RULES) is None
+
+
+@pytest.mark.parametrize(("small", "big"), [("mW", "MW"), ("mVA", "MVA"), ("mvar", "Mvar")])
+def test_inc2_ac_1_prefixes_that_differ_only_in_case_never_meet(small: str, big: str) -> None:
+    assert read_quantity(f"5{big}", RULES) is not None
+    assert read_quantity(f"5{small}", RULES) is None
+    for unit in RULES.quantities.units:
+        flipped = unit.swapcase()
+        if flipped not in RULES.quantities.units:
+            assert read_quantity(f"5{flipped}", RULES) is None, flipped
 
 
 # ======================================================================================
@@ -289,11 +320,6 @@ def test_inc2_ac_1_a_primed_point_reads_like_its_colon_twin() -> None:
         ("00024V", "24", "V", "V"),
         ("0V", "0", "V", "V"),
         ("24VDC", "24", "V", "VDC"),
-        ("24Vdc", "24", "V", "VDC"),
-        ("50hz", "50", "Hz", "Hz"),
-        ("1Kohm", "1000", "ohm", "kohm"),
-        ("5MM", "0.005", "m", "mm"),
-        ("24KV", "24000", "V", "kV"),
         ("3PH", "3", "PH", "PH"),
     ],
 )
@@ -346,10 +372,6 @@ def test_inc2_ac_1_every_rating_unit_reads_as_a_quantity_and_the_si_set_is_known
 
 
 @pytest.mark.parametrize("text", ["5mW", "5mVA", "5mvar"])
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-A-2: a milli unit the table lacks is folded to the MEGA unit (1e9 wrong)",
-)
 def test_inc2_ac_1_a_milli_unit_is_never_read_as_mega(text: str) -> None:
     quantity = read_quantity(text, RULES)
     assert quantity is None or Decimal(quantity.value_si) < 1
@@ -674,9 +696,6 @@ def test_inc2_ac_1_a_malformed_new_section_is_a_rule_error_never_another_excepti
     assert accepted < len(_PATHS) * len(_JUNK) // 4  # the loader refuses most junk
 
 
-@pytest.mark.xfail(
-    strict=True, reason="QA-A-5: [ratings] ratio_followers = [{}] raises TypeError, not RuleError"
-)
 def test_inc2_ac_1_an_unhashable_ratio_follower_is_a_rule_error() -> None:
     with pytest.raises(RuleError):
         IdentifierRules.from_mapping(_with(("ratings", "ratio_followers"), [{}]))
@@ -848,10 +867,6 @@ def test_inc2_ac_2_the_worst_case_is_a_fixed_number_of_reads() -> None:
         assert time.perf_counter() - started < 3, name
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-A-6: _PATH admits a 6-digit index, so a bad item at index >= 10**6 raises",
-)
 def test_inc2_ac_2_a_bad_item_past_the_millionth_is_still_only_dropped() -> None:
     body = stored(languages=["en"] * 1_000_000 + ["fr"])
     assert DrawingProfile.from_stored_body(body, known_patterns=KNOWN).languages == frozenset(
@@ -886,20 +901,11 @@ def test_inc2_ac_2_the_adapter_keeps_a_future_row_and_its_fingerprint_and_rounds
 
 
 @pytest.mark.parametrize("patterns", [None, 5, True, 1.5])
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-A-1: sql_repository._profile_version iterates wire_number_patterns BEFORE the "
-    "tolerant reader, so null/number/bool raises TypeError",
-)
 def test_inc2_ac_2_a_row_whose_pattern_list_is_null_or_a_scalar_still_reads(patterns: Any) -> None:
     _profile_version(_row(stored(wire_number_patterns=patterns)))  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("body", [None, [], "x", 5])
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-A-1: a non-object body raises AttributeError in the adapter, not InvalidProfile",
-)
 def test_inc2_ac_2_a_row_whose_body_is_no_object_raises_only_invalid_profile(body: Any) -> None:
     with pytest.raises(InvalidProfile):
         _profile_version(_row(body))  # type: ignore[arg-type]
@@ -1009,10 +1015,6 @@ async def test_inc2_ac_2_the_extra_aspect_check_names_its_own_field_on_confirmat
     assert (await _job(stack, job_id)).status is JobStatus.AWAITING_CONFIRMATION
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-A-4: checked_proposal reports ANY RuleError of narrowing as 'extra_aspects'",
-)
 def test_inc2_ac_2_a_stored_pattern_the_rules_lack_is_named_as_a_pattern() -> None:
     profile = DrawingProfile.from_stored_body(
         stored(wire_number_patterns=["from_a_later_release"]),

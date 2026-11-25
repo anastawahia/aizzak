@@ -146,7 +146,6 @@ def test_aspect_keys_of_a_parsed_designation_find_the_chain() -> None:
     ("text", "value", "si", "unit"),
     [
         ("24kV", "24000", "V", "kV"),
-        ("24KV", "24000", "V", "kV"),  # the unit is read without case, returned in the rules'
         ("0.5kV", "500", "V", "kV"),
         ("7.5 mA", "0.0075", "A", "mA"),
         ("0.001mA", "0.000001", "A", "mA"),
@@ -169,7 +168,19 @@ def test_inc2_ac_1_a_quantity_keeps_its_unit_and_gets_an_si_value(
 @pytest.mark.parametrize(
     "text",
     [
-        *["24", "kV", "24 xyz", "-24V", "+24V", "1e3V", "7-29kV", "1,5kV", "9999999V", "24kVA2"],
+        *[
+            "24",
+            "kV",
+            "24 xyz",
+            "-24V",
+            "+24V",
+            "1e3V",
+            "7-29kV",
+            "1,5kV",
+            "9999999V",
+            "24kVA2",
+            "24KV",
+        ],
         *["", "1" * 40 + "V", "9" * 7 + "V", "0.1234kV", "1.kV"],
     ],
 )
@@ -209,7 +220,6 @@ def test_inc2_ac_1_the_quantities_are_a_superset_of_the_rating_units() -> None:
         lambda d: d["quantities"].update(V={"si": "V", "factor": "1" * 10}),
         lambda d: d["quantities"].update(V={"si": "volts and more", "factor": "1"}),
         lambda d: d["quantities"].update(V={"si": "V", "factor": "1", "extra": 1}),
-        lambda d: d["quantities"].update(v={"si": "V", "factor": "1"}),  # V twice, ignoring case
         lambda d: d["quantities"].update(**{"1V": {"si": "V", "factor": "1"}}),
         lambda d: d["quantities"].update(V="1"),
     ],

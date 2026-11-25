@@ -199,11 +199,7 @@ class QuantityUnit:
 class QuantityRules:
     """DATA-05: the units a physical value is read with, in their canonical case."""
 
-    units: Mapping[str, QuantityUnit]
-    by_folded: Mapping[str, str] = field(init=False, repr=False, compare=False)  # upper -> unit
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "by_folded", MappingProxyType({u.upper(): u for u in self.units}))
+    units: Mapping[str, QuantityUnit]  # matched ONLY as written (5mW is no MW)
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,8 +403,8 @@ def ratings_from_mapping(data: Mapping[str, object]) -> RatingRules:
     if (
         not isinstance(followers, list | tuple)
         or len(followers) > MAX_RATIO_FOLLOWERS
-        or len(set(followers)) != len(followers)
         or not all(isinstance(f, str) and f in RATIO_FOLLOWER_SHAPES for f in followers)
+        or len(set(followers)) != len(followers)
     ):
         raise RuleError("[ratings] ratio_followers must be unique names of known shapes")
     return RatingRules(tuple(str(u) for u in units), frozenset(str(f) for f in followers))
@@ -438,8 +434,6 @@ def quantities_from_mapping(data: Mapping[str, object]) -> QuantityRules:
         if value <= 0:
             raise RuleError("[quantities] factor must be positive")
         units[unit] = QuantityUnit(si, value)
-    if len({u.upper() for u in units}) != len(units):
-        raise RuleError("[quantities] units must be unique, ignoring case")
     return QuantityRules(MappingProxyType(units))
 
 
