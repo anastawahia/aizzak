@@ -116,9 +116,10 @@ _TOP_KEYS: Final = (
 )  # fmt: skip
 
 _MAX_STORED_PASSES: Final = 128  # from_stored_body: one thing removed per pass, then a cap
+_MAX_INDEX_DIGITS: Final = 9
 _MAX_ITEM_DROPS: Final = 64  # ... of which one list ITEM at a time at most this often
 _PATH: Final = re.compile(
-    r"(?P<key>[a-z_]+)(?:\[(?P<index>\d{1,6})\])?(?:\.(?P<sub>[a-z_]+))?", re.ASCII
+    r"(?P<key>[a-z_]+)(?:\[(?P<index>\d+)\])?(?:\.(?P<sub>[a-z_]+))?", re.ASCII
 )
 
 # Omitted from `to_body` while they hold these values (old bodies, fingerprints, rollback).
@@ -230,6 +231,18 @@ class DrawingProfile:
             device_function_numbers=functions,
             ansi_suffixes=suffixes,
         )
+
+    @staticmethod
+    def stored_pattern_names(body: object) -> frozenset[str]:
+        """The wire-number pattern names a STORED body names, read without trusting its shape:
+        only a list's string items count (anything else is ignored; the tolerant reader then
+        drops or defaults the field). Never raises."""
+        if not isinstance(body, Mapping):
+            return frozenset()
+        names = body.get("wire_number_patterns")
+        if not isinstance(names, list | tuple):
+            return frozenset()
+        return frozenset(n for n in names if isinstance(n, str))
 
     @classmethod
     def from_stored_body(
@@ -389,7 +402,12 @@ def _drop_stored_field(work: dict[str, Any], path: str, may_drop_item: bool) -> 
     if match["sub"] is not None and isinstance(value, dict) and match["sub"] in value:
         del value[match["sub"]]
         return 0
-    if match["index"] is not None and isinstance(value, list) and may_drop_item:
+    if (
+        match["index"] is not None
+        and len(match["index"]) <= _MAX_INDEX_DIGITS  # a huge index: drop the field, never parse it
+        and isinstance(value, list)
+        and may_drop_item
+    ):
         index = int(match["index"])
         if index < len(value):
             del value[index]

@@ -452,7 +452,7 @@ def _profile_version(row: RowMapping) -> ProfileVersion:
     # The body was validated against the live rule names when it was written; reading it back
     # trusts its own pattern names (the adapter has no rule source, and must not need one). The
     # reader is the TOLERANT one (S-2): a body written by a later version still reads here.
-    known = frozenset(str(name) for name in body.get("wire_number_patterns", ()))
+    known = DrawingProfile.stored_pattern_names(body)
     confidence = row["confidence"]
     return ProfileVersion(
         id=row["id"],

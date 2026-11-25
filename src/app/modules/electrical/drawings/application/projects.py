@@ -79,6 +79,14 @@ def checked_proposal(rules: RuleSource, profile: DrawingProfile) -> DrawingProfi
     profile with its labels canonical."""
     packaged = rules.identifier_rules()
     selection = profile.rule_selection()
+    # a name the rules lack is named for what it is (fixed text, never the stored value)
+    if not set(selection.wire_number_patterns) <= packaged.wire_number_pattern_names:
+        raise InvalidProfile("wire_number_patterns", "names a pattern the rules do not have")
+    if (
+        selection.cross_reference_format is not None
+        and selection.cross_reference_format not in packaged.cross_reference_formats
+    ):
+        raise InvalidProfile("cross_reference_format", "names a format the rules do not have")
     try:
         packaged.narrowed(replace(selection, extra_voltage_labels=()))
     except RuleError:
