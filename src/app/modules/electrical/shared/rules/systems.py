@@ -366,13 +366,45 @@ def _shape_runs(
 
 def _near_miss_shape(data: Mapping[str, object]) -> NearMissShape:
     _only_keys(data, _SHAPE_KEYS, "kks.near_miss_shape")
-    return NearMissShape(
+    shape = NearMissShape(
         head=_shape_runs(data, "head", low_min=1),
         tail=_shape_runs(data, "tail", low_min=1),
         tail_max=_int(
             data.get("tail_max"), "kks.near_miss_shape.tail_max", 0, MAX_SHAPE_TAIL_REPEATS
         ),
     )
+    _require_linear(shape)
+    return shape
+
+
+def _require_linear(shape: NearMissShape) -> None:
+    """CWE-1333: refuse a shape whose pattern could backtrack super-linearly. Two runs of the
+    same kind with nothing mandatory between them (``A0-8`` then ``A1-3``: the letters can be
+    split between them in many ways, and a tail repeats that) are refused, in the head, in the
+    tail, at the head-to-tail join and at the tail's wrap-around. One narrow exception keeps the
+    value of INC-1 (``A0-1`` then ``A1-3``): the earlier run is at most ONE position, so a split
+    has two ways, and only ONE such boundary may exist in the shape, so the work is at most
+    ``2 ** tail_max`` (at most 16) times linear. Checked on the shape unrolled as the pattern
+    repeats it, so nothing hides across a repeat."""
+    unrolled: list[tuple[str, int, int, int]] = []  # kind, low, high, rolled position
+    for position, (kind, low, high) in enumerate(shape.head):
+        unrolled.append((kind, low, high, position))
+    for _ in range(shape.tail_max):
+        for position, (kind, low, high) in enumerate(shape.tail, start=len(shape.head)):
+            unrolled.append((kind, low, high, position))
+    exceptions: set[tuple[int, int]] = set()
+    for i, (kind, _, high, at) in enumerate(unrolled):
+        for j in range(i + 1, len(unrolled)):
+            other = unrolled[j]
+            if other[0] == kind:
+                if j == i + 1 and high <= 1:
+                    exceptions.add((at, other[3]))
+                    break
+                raise RuleError("[kks.near_miss_shape] two runs of one kind may not be adjacent")
+            if other[1] > 0:  # a mandatory run of the other kind separates them
+                break
+    if len(exceptions) > 1:
+        raise RuleError("[kks.near_miss_shape] at most one single-position run beside its kind")
 
 
 def _kks_part_separators(data: Mapping[str, object]) -> frozenset[str]:

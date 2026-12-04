@@ -608,3 +608,55 @@ def test_khaa_24_the_range_words_are_data_of_the_rules() -> None:
     for bad in (["a b"], ["x1"], ["toolong"], [""], ["to", "to"], "to", [1], ["to"] * 9):
         with pytest.raises(RuleError):
             _mutated(lambda d, bad=bad: d["groups"].update(range_words=bad))
+
+
+# ------------------------------------------------- near-miss shape: no super-linear pattern
+def _shape(head: list[str], tail: list[str], tail_max: int) -> dict[str, Any]:
+    return {"head": head, "tail": tail, "tail_max": tail_max}
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        _shape(["A0-8"], ["A0-8"] * 6, 4),  # the reviewer's CWE-1333 shape
+        _shape(["A0-8"] * 6, ["A0-8"] * 6, 4),
+        _shape(["N1-3", "N1-3"], ["A1-3"], 1),  # adjacent in the head
+        _shape(["N1-3"], ["A1-3", "A1-3"], 1),  # adjacent in the tail
+        _shape(["N1-3", "A1-4"], ["A1-3", "N1-4"], 2),  # the head ends where the tail begins
+        _shape(["N1-3"], ["A1-3", "N1-4", "A1-2"], 2),  # the tail wraps into itself (A, then A)
+        _shape(["A1-3"], ["N1-2", "A1-2", "N0-2", "A1-2"], 1),  # only an optional run between
+        _shape(["N1-3", "A1-4", "N1-3"], ["A1-3", "N1-4", "A0-2"], 3),  # single position: 2 max
+        _shape(["A0-1", "A1-3", "N1-3"], ["A0-1", "A1-3", "N1-4"], 3),  # two exception boundaries
+    ],
+)
+def test_cwe_1333_a_shape_that_could_backtrack_badly_is_refused_by_the_loader(
+    shape: dict[str, Any],
+) -> None:
+    with pytest.raises(RuleError):
+        _mutated(lambda d: d["kks"].update(near_miss_shape=shape))
+
+
+def test_cwe_1333_the_packaged_shape_and_its_single_position_exception_are_accepted() -> None:
+    assert RULES.kks.near_miss_shape == DEFAULT_NEAR_MISS_SHAPE
+    ok = _shape(["N1-3", "A1-4", "N1-3"], ["A1-3", "N1-4", "A0-1"], 4)
+    assert _mutated(lambda d: d["kks"].update(near_miss_shape=ok)).kks.near_miss_shape.tail_max == 4
+
+
+def test_cwe_1333_the_worst_accepted_shape_is_fast_on_an_adversarial_token() -> None:
+    worst = _shape(["N1-8", "A1-8", "N1-8"], ["A1-8", "N1-8", "A0-1"], 4)
+    shape = _mutated(lambda d: d["kks"].update(near_miss_shape=worst)).kks.near_miss_shape
+    pattern = _outer(shape)
+    for token in (
+        "1" + "A" * 3999,
+        "1A1" + "A1" * 1998 + "!",
+        "1A1" + "A1A" * 1300 + "!",
+        "11A" * 1300 + "A",
+        "1A1A1A1" * 570 + "!",
+    ):
+        started = time.perf_counter()
+        pattern.fullmatch(token)
+        assert time.perf_counter() - started < 0.05, token[:12]
+    packaged = _outer(DEFAULT_NEAR_MISS_SHAPE)
+    started = time.perf_counter()
+    packaged.fullmatch("1A1" + "AA1A" * 1000 + "!")
+    assert time.perf_counter() - started < 0.05

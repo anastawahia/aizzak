@@ -68,7 +68,9 @@ def _patterns(spec: KksSpec, digit_extra: str, letter_extra: str) -> tuple[re.Pa
 def _outer(shape: NearMissShape) -> re.Pattern[str]:
     """The outer shape of a near miss (digits, letters, digits, then letter/digit groups, in
     INC-1) built from the rules' runs and nothing else: every run is a bounded class repeat and
-    the tail group repeats at most ``tail_max`` times, so the pattern is linear in the text."""
+    the tail group repeats at most ``tail_max`` times. The rules loader refuses a shape with two
+    runs of one kind side by side (but the one narrow ``A0-1``-then-``A1-3`` boundary of INC-1),
+    so the pattern cannot backtrack super-linearly (CWE-1333, ``_require_linear``)."""
 
     def runs(parts: tuple[tuple[str, int, int], ...]) -> str:
         atoms = {"N": "[0-9]", "A": "[A-Z]"}
