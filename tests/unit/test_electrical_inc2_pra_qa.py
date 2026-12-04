@@ -42,6 +42,7 @@ from app.modules.electrical.drawings.domain.profile import (
     JunctionConvention,
     PlantDesignation,
     SymbolStandard,
+    _drop_stored_field,
 )
 from app.modules.electrical.shared import deterministic_ids as ids
 from app.modules.electrical.shared.aspects import MAX_ASPECT_KEYS, aspect_keys
@@ -1071,3 +1072,52 @@ def test_inc2_ac_29_nine_contracts_and_the_wiretwin_floor_have_no_ignore_list() 
 
 def test_inc2_ac_29_the_versions_moved_together() -> None:
     assert (SHARED_VERSION, RULES.version, PIPELINE_VERSION) == ("1.5.0", "1.3.0", "1.3.0")
+
+
+# ======================================================================================
+# Re-check 1: the exact-case unit table, the stored-name reader, the far item index
+# ======================================================================================
+def test_inc2_ac_1_case_variant_units_in_one_table_never_shadow_each_other() -> None:
+    """The loader no longer refuses `v` next to `V`: each entry must then read as itself only."""
+    data = _raw()
+    data["quantities"]["v"] = {"si": "V", "factor": "1000"}
+    data["quantities"]["mV"] = {"si": "V", "factor": "0.001"}
+    rules = IdentifierRules.from_mapping(data)
+    for text, value, unit in [
+        ("5V", "5", "V"),
+        ("5v", "5000", "v"),
+        ("5mV", "0.005", "mV"),
+        ("5kV", "5000", "kV"),
+    ]:
+        quantity = read_quantity(text, rules)
+        assert quantity is not None and (quantity.value_si, quantity.unit) == (value, unit), text
+    assert read_quantity("5MV", rules) is None and read_quantity("5mv", rules) is None
+
+
+@pytest.mark.parametrize(
+    ("body", "names"),
+    [
+        (None, set()),
+        ([], set()),
+        ("x", set()),
+        ({"wire_number_patterns": None}, set()),
+        ({"wire_number_patterns": "abc"}, set()),
+        ({"wire_number_patterns": {"a": 1}}, set()),
+        ({"wire_number_patterns": ["a", 1, None, ["x"], "b"]}, {"a", "b"}),
+    ],
+)
+def test_inc2_ac_2_the_stored_pattern_names_never_raise(body: Any, names: set[str]) -> None:
+    assert DrawingProfile.stored_pattern_names(body) == names
+
+
+@pytest.mark.parametrize("digits", ["9", "999999999", "1000000000", "9" * 40])
+def test_inc2_ac_2_a_far_item_index_only_drops_the_field(digits: str) -> None:
+    work: dict[str, Any] = {"languages": ["en", "fr"]}
+    _drop_stored_field(work, f"languages[{digits}]", True)
+    assert "languages" not in work  # out of range or unparsed: the whole field, never an error
+
+
+def test_inc2_ac_2_every_cross_reference_format_passes_the_proposal_check() -> None:
+    profile = DrawingProfile.from_stored_body(stored(), known_patterns=frozenset())
+    for fmt in CrossReferenceFormat:
+        checked_proposal(_Rules(), replace(profile, cross_reference_format=fmt))
