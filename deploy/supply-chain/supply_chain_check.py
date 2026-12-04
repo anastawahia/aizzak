@@ -239,6 +239,9 @@ class PackageDecision:
     versions_text: str
     reason: str
     decision: str
+    # Other declarations of the SAME licences the owner accepted (a release that writes them
+    # as one SPDX expression instead of classifier entries): each is a whole set, order-free.
+    also_declared: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -328,6 +331,11 @@ def _package_decision(entry: Mapping[str, Any]) -> tuple[str, PackageDecision]:
         raise InputError(
             f"policy: {where} needs `declared`, the licence entries the decision was made on"
         )
+    also = entry.get("also_declared", [])
+    if not isinstance(also, list) or not all(
+        isinstance(s, list) and all(isinstance(d, str) for d in s) for s in also
+    ):
+        raise InputError(f"policy: {where} `also_declared` must be a list of lists of entries")
     versions_text = _text(entry, "versions", where)
     try:
         versions = parse_versions(versions_text)
@@ -336,6 +344,7 @@ def _package_decision(entry: Mapping[str, Any]) -> tuple[str, PackageDecision]:
     return normalise_name(name), PackageDecision(
         expression=expression,
         declared=tuple(declared),
+        also_declared=tuple(tuple(s) for s in also),
         versions=versions,
         versions_text=versions_text,
         reason=_text(entry, "reason", where),
@@ -542,7 +551,9 @@ def _decided(
     stale: list[str] = []
     if not version_in(version, decision.versions):
         stale.append(f"version {version} is outside {decision.versions_text}")
-    if declared != sorted(decision.declared):
+    if declared != sorted(decision.declared) and not any(
+        declared == sorted(s) for s in decision.also_declared
+    ):
         stale.append(
             f"it now declares {declared}, the decision was made on {sorted(decision.declared)}"
         )

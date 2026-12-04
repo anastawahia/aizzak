@@ -339,6 +339,60 @@ def test_the_pycryptodome_bound_in_pyproject_matches_the_policy() -> None:
     assert not sc.version_in("4.5.0", decision.versions)
 
 
+def test_the_pyphen_bound_in_pyproject_matches_the_policy() -> None:
+    pyproject = _DIR.parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    bounds = [
+        dep.replace(" ", "")
+        for dep in data["project"]["dependencies"]
+        if dep.replace(" ", "").lower().startswith("pyphen")
+    ]
+    decision = sc.load_policy(_DIR / "license-policy.toml").packages["pyphen"]
+    assert bounds == [f"pyphen{decision.versions_text}"]
+    assert sc.version_in("0.19.0", decision.versions)
+    assert sc.version_in("0.18.1", decision.versions)
+    assert not sc.version_in("0.20.0", decision.versions)
+
+
+def _pyphen(version: str, licenses: list[dict[str, Any]]) -> Any:
+    component = _component("pyphen", licenses)
+    component["version"] = version
+    policy = sc.load_policy(_DIR / "license-policy.toml")
+    return sc.check_licences(_sbom(component), policy)
+
+
+def test_pyphen_019_declared_as_one_expression_passes_the_decision() -> None:
+    report = _pyphen("0.19.0", [_expr("GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1")])
+    assert report.violations == ()
+    assert report.rows[0].basis == "package decision (SRS D-32)"
+
+
+def test_pyphen_018_keeps_its_classifier_entries_and_a_different_declaration_is_stale() -> None:
+    old = [
+        _id("GPL-2.0-or-later"),
+        _id("MPL-1.1"),
+        _name("GNU Lesser General Public License v2 or later (LGPLv2+)"),
+    ]
+    assert _pyphen("0.18.1", old).violations == ()
+    assert _pyphen("0.19.0", [_expr("GPL-2.0-or-later")]).violations
+    assert _pyphen(
+        "0.19.0", [_expr("GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1"), *old]
+    ).violations
+    assert _pyphen("0.20.0", [_expr("GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1")]).violations
+
+
+def test_also_declared_must_be_a_list_of_lists(tmp_path: Path) -> None:
+    path = tmp_path / "policy.toml"
+    path.write_text(
+        _POLICY
+        + '\n[[package]]\nname = "x"\ndeclared = ["A"]\nalso_declared = ["B"]\nversions = "==1"\n'
+        'expression = "MIT"\nreason = "r"\ndecision = "SRS D-32"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(sc.InputError):
+        sc.load_policy(path)
+
+
 def test_an_approved_entry_without_a_decision_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "policy.toml"
     path.write_text(

@@ -65,6 +65,9 @@ dependencies = [
     # disconnected letters in reverse order is not an export, it is a bug
     # with a file extension.
     "weasyprint>=62",
+    # Transitive of weasyprint, bounded to the range deploy/supply-chain/license-policy.toml
+    # approves under SRS D-32; raising the bound needs an owner review first.
+    "pyphen>=0.18.1,<0.20",
     "python-docx>=1.1",
     "markdown-it-py>=3.0",
 ]

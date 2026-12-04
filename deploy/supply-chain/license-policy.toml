@@ -51,7 +51,11 @@ extensions = [".ttf", ".otf", ".ttc", ".woff", ".woff2"]
 [[package]]
 name = "pyphen"
 declared = ["GPL-2.0-or-later", "MPL-1.1", "GNU Lesser General Public License v2 or later (LGPLv2+)"]
-versions = ">=0.18.1,<0.19"
+# Widened to 0.19.x by the owner (2026-12-04): 0.19.0 declares the same three licences, written
+# as one SPDX expression (also_declared); 0.18.x keeps its classifier entries (declared).
+# Bounded the same way in pyproject.toml, so a 0.20 release cannot be installed unreviewed.
+also_declared = [["GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1"]]
+versions = ">=0.18.1,<0.20"
 expression = "LGPL-2.1-or-later"
 reason = "Triple-licensed (GPL-2.0-or-later, LGPL-2.1-or-later, MPL-1.1); the LGPL branch is chosen. It is compatible with AGPL-3.0 through the 'or later' clause."
 decision = "SRS D-32"
