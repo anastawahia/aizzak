@@ -7,6 +7,7 @@ while a client's body stays strictly validated. Every example is invented."""
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -229,3 +230,21 @@ async def test_confirming_the_proposal_without_a_body_is_a_422_naming_voltage_la
         stack.ctx, doc_id, body={"schema": 1, "voltage_labels": ["24V"]}
     )
     assert edited.status is JobStatus.QUEUED
+
+
+async def test_confirming_without_a_body_stores_the_labels_canonical_as_the_body_path_does() -> (
+    None
+):
+    stack, doc_id, job_id = await _proposal_over("24V", threshold=1.0)  # a person decides
+    document = await _doc(stack, doc_id)
+    proposal = stack.profiles.rows[-1]
+    stack.profiles.rows[-1] = replace(
+        proposal, profile=replace(proposal.profile, voltage_labels=("+24v", "l1"))
+    )
+    await stack.document_service.confirm_profile(stack.ctx, doc_id, body=None)
+    confirmed = await stack.profiles.latest(
+        stack.ctx, project_id=document.project_id, document_id=doc_id
+    )
+    assert confirmed is not None and confirmed.source.value == "confirmed"
+    assert confirmed.profile.voltage_labels == ("+24V", "L1")  # canonical and sorted
+    assert (await _job(stack, job_id)).status is JobStatus.QUEUED

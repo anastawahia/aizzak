@@ -379,7 +379,7 @@ class DocumentService:
                     )
                 profile = proposal.profile
                 try:  # F2 khaa-14: a proposal has had no client's body to be checked by
-                    checked_proposal(self._rules, profile)
+                    profile = checked_proposal(self._rules, profile)
                 except InvalidProfile as exc:
                     raise invalid_profile(exc) from exc
             now = self._clock()
