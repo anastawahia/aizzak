@@ -26,8 +26,8 @@ dependencies = [
     # Pulled by fastapi >= 0.16x itself (its telemetry, `fastapi/telemetry/_asgi.py`). 1.46.0 made
     # `opentelemetry._logs.get_logger` take only keyword arguments after the name, and fastapi
     # 0.165.1 calls it positionally: a TypeError on every request once a logger provider is set.
-    # Owner decision 2026-12-05: stay below 1.46; raise the bound once fastapi fixes the call.
-    "opentelemetry-api<1.46",
+    # 1.46.1 accepts the positional call again. Owner decision 2026-12-05: exclude 1.46.0 only.
+    "opentelemetry-api!=1.46.0",
     "uvicorn[standard]>=0.32",
     "gunicorn>=23.0",
     "sqlalchemy[asyncio]>=2.0.36",
