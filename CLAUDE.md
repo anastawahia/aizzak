@@ -21,7 +21,7 @@
   1. `.venv/bin/ruff format --check .`
   2. `.venv/bin/ruff check .`
   3. `.venv/bin/mypy src` (strict)
-  4. `.venv/bin/lint-imports` (8 contracts)
+  4. `.venv/bin/lint-imports` (9 contracts)
   5. `.venv/bin/pytest -rs`
   6. `deploy/prometheus/test-rules.sh` (needs Docker)
 - Baseline (2026-10-05) is green: `docs/delivery/baseline.md`.
@@ -37,7 +37,7 @@
   - The order is `app.api` → `app.agents` → `app.modules` → `app.framework`, inward only.
   - `modules.*.domain` imports stdlib only.
   - `modules.*.application` may not import api, agents, infrastructure, fastapi or sqlalchemy.
-  - The 11 modules are mutually independent, and so are the 5 agents.
+  - There are 13 modules. 12 of them are mutually independent (`modules-independent`); `admin` is not in that list (today it imports no other module). The 5 agents are mutually independent too.
   - Only `framework.di.composition_root` (plus `storage_binding` and `vault_binding`) may import `app.infrastructure`.
   - Never add `ignore_imports` without human approval.
 - Tenancy:
