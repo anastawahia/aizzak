@@ -21,7 +21,7 @@
   1. `.venv/bin/ruff format --check .`
   2. `.venv/bin/ruff check .`
   3. `.venv/bin/mypy src` (strict)
-  4. `.venv/bin/lint-imports` (8 contracts)
+  4. `.venv/bin/lint-imports` (9 contracts)
   5. `.venv/bin/pytest -rs`
   6. `deploy/prometheus/test-rules.sh` (needs Docker)
 - Baseline (2026-10-05) is green: `docs/delivery/baseline.md`.
