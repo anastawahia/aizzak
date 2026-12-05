@@ -52,6 +52,7 @@ from app.modules.electrical.shared.groups import (
     list_items,
     range_members,
     suffix_members,
+    wire_range_members,
 )
 from app.modules.electrical.shared.kinds import (
     ADDITIVE_CONVENTIONS,
@@ -248,7 +249,7 @@ class IdentifierParser:
         if (
             RANGE_SEPARATOR in canonical
             and not self._rating_end(cased)
-            and (ranged := range_members(canonical, limit))
+            and (ranged := self._range(canonical, limit))
         ):
             members, too_many = ranged
             if not _spend(budget, len(members)):
@@ -259,6 +260,18 @@ class IdentifierParser:
         if (items := list_items(canonical)) is not None:
             return self._list_group(forms, items, cased, limit, budget)
         return self._suffix_group(forms, cased, limit, budget)
+
+    def _range(self, canonical: str, limit: int) -> tuple[tuple[str, ...], bool] | None:
+        """The range a text writes. When the rules carry a vendor's wire sequence (khaa-24) it is
+        tried FIRST (``38Y-43Z`` in the vendor's order); the one-letter rule of F3 follows, and
+        alone without a sequence (``38Y-43Z`` is then no range, as before)."""
+        sequence = self._rules.wire_sequence
+        if sequence is not None and canonical.count(RANGE_SEPARATOR) == 1:
+            left, right = canonical.split(RANGE_SEPARATOR)
+            wired = wire_range_members(left, right, sequence, limit)
+            if wired is not None:
+                return wired
+        return range_members(canonical, limit)
 
     def _rating_end(self, cased: str) -> bool:
         """A range one of whose ends is a rating (``1kV-3kV``) is no range."""

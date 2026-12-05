@@ -35,8 +35,10 @@ def _raw() -> dict[str, Any]:
 
 def test_the_rules_file_is_packaged_and_versioned() -> None:
     rules = load_rules()
-    assert rules.version == _raw()["version"] == "1.2.0"  # F3: ratings, groups, opt-in wires
-    assert SHARED_VERSION == "1.4.0"  # F3: identifier groups, the class rule, ratings
+    assert (
+        rules.version == _raw()["version"] == "1.3.0"
+    )  # INC-2 PR-A: quantities, shapes, masks, ratio followers
+    assert SHARED_VERSION == "1.5.0"  # INC-2 PR-A: N-2, quantities, aspects, ids, wire sequence
     assert len(IdentifierKind) == 12  # F3: IDENTIFIER_GROUP is the twelfth kind
     assert rules.aspects == ("=", "+", "-")
     assert set(rules.extra_aspects) == {"==", "++", "&", "#"}

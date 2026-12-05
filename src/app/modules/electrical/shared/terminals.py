@@ -31,10 +31,11 @@ from app.modules.electrical.shared.kinds import (
 )
 from app.modules.electrical.shared.letter_codes import pick_convention
 from app.modules.electrical.shared.normalization import strip_leading_zeros, with_keys
-from app.modules.electrical.shared.reference_designation import split_chain
+from app.modules.electrical.shared.reference_designation import Chain, split_chain
 
 if TYPE_CHECKING:
     from app.modules.electrical.shared.rules import IdentifierRules
+    from app.modules.electrical.shared.rules.systems import TerminalMask
 
 BRIDGE_SEPARATOR = "~"
 _LETTERS_FIRST_DEFAULT: Final[Mapping[str, tuple[Convention, ...]]] = MappingProxyType(
@@ -69,14 +70,59 @@ def _patterns(prefixes: tuple[str, ...], separator: str) -> tuple[re.Pattern[str
     )
 
 
+@lru_cache(maxsize=32)
+def _mask_pattern(mask: TerminalMask) -> re.Pattern[str]:
+    """The pattern of one opt-in mask (khaa-26), built from its positions alone: a bounded class
+    per position (the rules validated them to N and A, 1..6 each), so it is linear."""
+    atoms = {"N": "[0-9]", "A": "[A-Z]"}
+    strip = "".join(atoms[c] for c in mask.strip)
+    point = "".join(atoms[c] for c in mask.point)
+    return re.compile(f"(?P<strip>{strip}){re.escape(mask.separator)}(?P<point>{point})", re.ASCII)
+
+
+def _masked(canonical: str, rules: IdentifierRules) -> _Terminal | None:
+    """A terminal in a shape the profile opted in to BY NAME (``rules.terminal_masks``, empty
+    unless selected): the first mask in file order that fits. Nothing is read without one."""
+    for mask in rules.terminal_masks:
+        match = _mask_pattern(mask).fullmatch(canonical)
+        if match is not None:
+            convention = pick_convention(rules, Convention.IEC_81346, Convention.GBT_5094)
+            if convention is None:
+                return None
+            return _Terminal((), match["strip"], match["point"], convention, "terminal_strip", ())
+    return None
+
+
 def _device_class(prefix: str) -> str:
     return "terminal_block" if prefix == "TB" else "terminal_strip"
 
 
-def _split_chain(canonical: str, rules: IdentifierRules) -> _Terminal | None:
-    """``-X1:14`` / ``=A1+P2-X1:14``; the caller has checked the text starts with an aspect."""
+def _dotted_point(canonical: str, rules: IdentifierRules) -> tuple[str, str] | None:
+    """N-2: ``-X1.14`` / ``=A1+P2-X1.14`` as (chain, point): the text holds no connection-point
+    separator, its LAST ``.`` is followed by a label that starts with a digit and ends the text.
+    ``-K5.A1`` (letter first), ``-X1.14.2`` (the chain keeps a ``.``) are left to the caller's
+    other readings; whether the chain ends in a strip is checked by ``_split_chain``."""
+    if rules.connection_point_separator in canonical:
+        return None
+    head, dot, label = canonical.rpartition(".")
+    if not dot or not head or not "0" <= label[:1] <= "9" or not is_valid_label(label):
+        return None
+    return head, label
+
+
+def _split_chain(
+    canonical: str, rules: IdentifierRules, *, dotted: bool = False
+) -> _Terminal | None:
+    """``-X1:14`` / ``=A1+P2-X1:14``; the caller has checked the text starts with an aspect.
+    With ``dotted`` (N-2, the plain terminal only) also ``-X1.14``: the owner decided that a dot
+    after a strip written as an aspect is the terminal's point, as ``X1.14`` is without one."""
+    point: str | None = None
+    if dotted and (split := _dotted_point(canonical, rules)) is not None:
+        canonical, point = split
     chain = split_chain(canonical, rules)
     iec = pick_convention(rules, Convention.IEC_81346, Convention.GBT_5094)
+    if point is not None and chain is not None and chain.connection_point is None:
+        chain = Chain(chain.aspects, point, chain.issues)
     if chain is None or chain.connection_point is None or chain.issues or not chain.aspects:
         return None
     last = chain.aspects[-1]
@@ -89,11 +135,11 @@ def _split_chain(canonical: str, rules: IdentifierRules) -> _Terminal | None:
     )
 
 
-def _split(canonical: str, rules: IdentifierRules) -> _Terminal | None:
+def _split(canonical: str, rules: IdentifierRules, *, dotted: bool = False) -> _Terminal | None:
     if not rules.terminal_prefixes:
         return None
     if canonical.startswith(rules.all_aspects):
-        return _split_chain(canonical, rules)
+        return _split_chain(canonical, rules, dotted=dotted)
     bare, digits_first, _, _ = _patterns(rules.terminal_prefixes, rules.connection_point_separator)
     number_first = False
     match = bare.fullmatch(canonical)
@@ -138,7 +184,7 @@ def parse_terminal(
 ) -> ParsedIdentifier | None:
     if _CHARSET.fullmatch(canonical) is None or BRIDGE_SEPARATOR in canonical:
         return None
-    found = _split(canonical, rules)
+    found = _split(canonical, rules, dotted=True) or _masked(canonical, rules)
     if found is None or (found.point is None and not found.issues):
         return None
     separator = rules.connection_point_separator

@@ -3262,3 +3262,156 @@ text = "QS9-QS7"
 select = { conventions = ["cn_letter_codes"] }
 source = "invalid-or-prose"
 kind = "none"
+
+# INC-2 PR-A (N-2, INC2-AC-1): a dot after a strip written as an aspect is the terminal's point
+# (-X1.14, =A1+P2-X1.14, -XT1.5; a full-width spelling too), and the shapes next to it do not
+# change (a letter code, a point that starts with a letter, a point followed by more, a dash).
+
+[[case]]
+id = "c287"
+text = "-X1.14"
+source = "extra"
+kind = "terminal"
+valid = true
+convention = "iec_81346"
+aspects = ["-X1"]
+connection_point = "14"
+device_class = "terminal_strip"
+canonical = "-X1.14"
+search_keys = ["-X1.14", "X1.14", "X1:14"]
+
+[[case]]
+id = "c288"
+text = "=A1+P2-X1.14"
+source = "extra"
+kind = "terminal"
+valid = true
+convention = "iec_81346"
+aspects = ["=A1", "+P2", "-X1"]
+connection_point = "14"
+device_class = "terminal_strip"
+canonical = "=A1+P2-X1.14"
+search_keys = ["=A1+P2-X1.14", "X1:14"]
+
+[[case]]
+id = "c289"
+text = "-XT1.5"
+source = "extra"
+kind = "terminal"
+valid = true
+convention = "iec_81346"
+aspects = ["-XT1"]
+connection_point = "5"
+device_class = "terminal_strip"
+canonical = "-XT1.5"
+search_keys = ["-XT1.5", "XT1.5", "XT1:5"]
+
+[[case]]
+id = "c290"
+text = "-X01.14"
+source = "extra"
+kind = "terminal"
+valid = true
+convention = "iec_81346"
+aspects = ["-X01"]
+connection_point = "14"
+device_class = "terminal_strip"
+canonical = "-X01.14"
+search_keys = ["-X01.14", "X01.14", "X1.14", "X01:14", "X1:14"]
+
+[[case]]
+id = "c291"
+text = "-TB1.2"
+source = "extra"
+kind = "terminal"
+valid = true
+convention = "iec_81346"
+aspects = ["-TB1"]
+connection_point = "2"
+device_class = "terminal_block"
+canonical = "-TB1.2"
+search_keys = ["-TB1.2", "TB1.2", "TB1:2"]
+
+[[case]]
+id = "c292"
+text = "\uff0d\uff38\uff11\uff0e\uff11\uff14"
+source = "extra"
+kind = "terminal"
+valid = true
+convention = "iec_81346"
+aspects = ["-X1"]
+connection_point = "14"
+device_class = "terminal_strip"
+canonical = "-X1.14"
+search_keys = ["-X1.14", "X1.14", "X1:14"]
+
+[[case]]
+id = "c293"
+text = "-K5.A1"
+source = "invalid"
+kind = "reference_designation"
+valid = false
+convention = "iec_81346"
+aspects = ["-K5"]
+issues = ["aspect.malformed"]
+canonical = "-K5.A1"
+search_keys = ["-K5.A1", "K5.A1", "K5"]
+
+[[case]]
+id = "c294"
+text = "-K5.1"
+source = "invalid"
+kind = "reference_designation"
+valid = false
+convention = "iec_81346"
+aspects = ["-K5"]
+issues = ["aspect.malformed"]
+canonical = "-K5.1"
+search_keys = ["-K5.1", "K5.1", "K5"]
+
+[[case]]
+id = "c295"
+text = "+P2.1"
+source = "invalid"
+kind = "reference_designation"
+valid = false
+convention = "iec_81346"
+aspects = ["+P2"]
+issues = ["aspect.malformed"]
+canonical = "+P2.1"
+search_keys = ["+P2.1"]
+
+[[case]]
+id = "c296"
+text = "-X1.K5"
+source = "invalid"
+kind = "reference_designation"
+valid = false
+convention = "iec_81346"
+aspects = ["-X1"]
+issues = ["aspect.malformed"]
+canonical = "-X1.K5"
+search_keys = ["-X1.K5", "X1.K5", "X1"]
+
+[[case]]
+id = "c297"
+text = "-X1.14.2"
+source = "invalid"
+kind = "reference_designation"
+valid = false
+convention = "iec_81346"
+aspects = ["-X1"]
+issues = ["aspect.malformed"]
+canonical = "-X1.14.2"
+search_keys = ["-X1.14.2", "X1.14.2", "X1"]
+
+[[case]]
+id = "c298"
+text = "-X1-14"
+source = "extra"
+kind = "reference_designation"
+valid = true
+convention = "iec_81346"
+aspects = ["-X1", "-14"]
+canonical = "-X1-14"
+search_keys = ["-X1-14", "X1-14", "X1"]

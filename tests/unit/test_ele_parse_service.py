@@ -226,7 +226,7 @@ def test_rework_s3_a_long_word_never_takes_the_sample_past_its_cap() -> None:
 
 
 def test_f3_the_service_and_the_pipeline_versions_moved_with_the_new_sample() -> None:
-    assert SERVICE_VERSION == "1.1.0" and PIPELINE_VERSION == "1.2.0"
+    assert SERVICE_VERSION == "1.1.0" and PIPELINE_VERSION == "1.3.0"
 
 
 def test_two_inspections_of_one_file_are_the_same_bytes(tmp_path: Path) -> None:

@@ -1,7 +1,7 @@
 # Identifier rules (FR-ID-01, 03..08, 13). DATA, not code (INC1-D-19): any change bumps
 # `version`. Regular expressions are written and reviewed here; a document's profile
 # selects them by NAME and never carries one.
-version = "1.2.0"
+version = "1.3.0"
 
 [reference_designation]
 aspects = ["=", "+", "-"]
@@ -69,6 +69,16 @@ part_separators = ["-"]
 # F3: the shortest text a near miss is reported for (kks.malformed). A data key, because the
 # system_code form (added below) is shorter than every earlier form.
 near_miss_min_length = 7
+
+# INC-2 PR-A (F2 khaa-13): the OUTER shape of a text that looks like a tag but misses the
+# structure (reported kks.malformed and its reasons), as data: the `head` runs, then the `tail`
+# runs repeated up to `tail_max` times. A run is N (digits) or A (letters), low-high of them.
+# This is the value of INC-1 (it was a constant in kks.py): no reading changes. Runs, never a
+# pattern: kks.py builds the one linear pattern from them (NFR-F2-3).
+[kks.near_miss_shape]
+head = ["N1-3", "A1-4", "N1-3"]
+tail = ["A1-3", "N1-4", "A0-1"]
+tail_max = 3
 
 [kks.prefixes]  # the identification types, when a tag is written with one (A-8)
 process = "="
@@ -172,10 +182,44 @@ letter_digits = '^[A-Z]\d{1,3}$'
 # kA) matches only as written: 37kV is a rating, 3KA is a relay.
 [ratings]
 units = ["kV", "VA", "kVA", "MVA", "kW", "MW", "var", "kvar", "Mvar", "Hz", "kA", "mA", "VDC", "VAC", "PH"]
+# INC-2 PR-A (khaa-7, khaa-9): the shapes that follow a transformer ratio (999/9) in a line, by
+# name (fixed in ratings.py): protection_class (5P20), accuracy_class (0.5, 0.2) and burden (30VA).
+# STG-05 reads the ratio as a rating when one of them follows; this file only enables them.
+ratio_followers = ["protection_class", "accuracy_class", "burden"]
+
+# INC-2 PR-A (DATA-05): physical values keep their original unit and get an SI value. A superset
+# of [ratings] (every rating unit is here). `factor` is decimal TEXT, so no float noise enters a
+# stored value. PH (phases) and the AC/DC voltage forms keep their own si unit.
+[quantities]
+V = { si = "V", factor = "1" }
+kV = { si = "V", factor = "1000" }
+VDC = { si = "V", factor = "1" }
+VAC = { si = "V", factor = "1" }
+A = { si = "A", factor = "1" }
+mA = { si = "A", factor = "0.001" }
+kA = { si = "A", factor = "1000" }
+W = { si = "W", factor = "1" }
+kW = { si = "W", factor = "1000" }
+MW = { si = "W", factor = "1000000" }
+VA = { si = "VA", factor = "1" }
+kVA = { si = "VA", factor = "1000" }
+MVA = { si = "VA", factor = "1000000" }
+var = { si = "var", factor = "1" }
+kvar = { si = "var", factor = "1000" }
+Mvar = { si = "var", factor = "1000000" }
+Hz = { si = "Hz", factor = "1" }
+PH = { si = "PH", factor = "1" }
+m = { si = "m", factor = "1" }
+mm = { si = "m", factor = "0.001" }
+ohm = { si = "ohm", factor = "1" }
+kohm = { si = "ohm", factor = "1000" }
 
 # F3 (FR-ID-19): lists and ranges in one text, expanded into identifiers.
 [groups]
 max_members = 64
+# INC-2 PR-A: the words that write a range in a line (38Y to 43Z): STG-05 joins the three words
+# when the middle one is listed. Compared without case. Never read by the kernel's own parse.
+range_words = ["to", "至", "~"]
 # separator -> the kinds the FIRST item must read as; a later item of digits only replaces the
 # first item's trailing digits (20XYZ10AB131/2/3 -> ...131, ...132, ...133)
 suffix_lists = { "/" = ["kks_tag"], "\\" = ["letter_code"] }
@@ -221,3 +265,10 @@ A2 = "coil"
 
 [voltages]
 labels = ["L1", "L2", "L3", "N", "PE", "L+", "L-", "M", "+24V", "0V", "24VDC"]
+
+# INC-2 PR-A (F3 khaa-26): terminal shapes a profile may opt in to BY NAME (`terminal_patterns`),
+# never read otherwise. A mask has a strip and a point, 1..6 positions each (N a digit, A a
+# letter), and what is between them (nothing, a dash or a dot). STG-05 applies them only inside a
+# strip table's region. This one is an abstract shape, not a vendor's tag.
+[terminals_opt_in]
+digit_two_letters_two_digits = { strip = "NAA", separator = "", point = "NN" }

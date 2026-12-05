@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from app.modules.electrical.shared.ansi import is_ansi_evidence
+from app.modules.electrical.shared.groups import WireSequence
 from app.modules.electrical.shared.kinds import (
     ADDITIVE_CONVENTIONS,
     DEVICE_CONVENTIONS,
@@ -33,14 +34,19 @@ from app.modules.electrical.shared.rules.systems import (
     AnsiRules,
     GroupRules,
     KksRules,
+    QuantityRules,
     RatingRules,
+    TerminalMask,
     ansi_from_mapping,
     checked_ansi_suffixes,
+    checked_wire_sequence,
     confusables_from_mapping,
     digits_first_from_mapping,
     groups_from_mapping,
     kks_from_mapping,
+    quantities_from_mapping,
     ratings_from_mapping,
+    terminal_masks_from_mapping,
 )
 
 __all__ = ["IdentifierRules", "RuleError", "RuleSelection"]
@@ -73,6 +79,8 @@ class RuleSelection:
     cross_reference_format: str | None  # None = detect the dominant one
     extra_voltage_labels: tuple[str, ...]
     extra_ansi_suffixes: tuple[str, ...] = ()  # D-36: added to the packaged suffixes
+    terminal_patterns: tuple[str, ...] = ()  # PR-A: names from [terminals_opt_in], off by default
+    wire_sequence: WireSequence | None = None  # PR-A (khaa-24): the vendor's wire order
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +118,14 @@ class IdentifierRules:
     groups: GroupRules = field(
         default_factory=lambda: GroupRules(64, MappingProxyType({}))
     )  # F3, FR-ID-19
+    quantities: QuantityRules = field(
+        default_factory=lambda: QuantityRules(MappingProxyType({}))
+    )  # PR-A, DATA-05
+    terminal_masks_opt_in: Mapping[str, TerminalMask] = field(
+        default_factory=lambda: MappingProxyType({})
+    )  # PR-A (khaa-26): every mask the file names, read only when a profile selects it
+    terminal_masks: tuple[TerminalMask, ...] = ()  # the selected ones (none by default)
+    wire_sequence: WireSequence | None = None  # PR-A (khaa-24): data of the profile, or None
 
     @property
     def wire_number_pattern_names(self) -> frozenset[str]:
@@ -148,6 +164,10 @@ class IdentifierRules:
                 raise RuleError(f"rule {name!r} is not a valid regular expression: {exc}") from exc
 
         terminal_prefixes = _strings(terminals, "prefixes", "terminals")
+        ratings = ratings_from_mapping(_table(data, "ratings"))
+        opt_in_terminals = data.get("terminals_opt_in", {})
+        if not isinstance(opt_in_terminals, Mapping):
+            raise RuleError("rules table [terminals_opt_in] must be a table")
         return cls(
             version=_text(data, "version"),
             aspects=aspects,
@@ -178,8 +198,10 @@ class IdentifierRules:
             terminal_letters_first=digits_first_from_mapping(
                 terminals, terminal_prefixes, "letters_first"
             ),
-            ratings=ratings_from_mapping(_table(data, "ratings")),
+            ratings=ratings,
             groups=groups_from_mapping(_table(data, "groups")),
+            quantities=quantities_from_mapping(_table(data, "quantities")),
+            terminal_masks_opt_in=terminal_masks_from_mapping(opt_in_terminals),
         )
 
     def narrowed(self, profile: RuleSelection) -> IdentifierRules:
@@ -225,8 +247,21 @@ class IdentifierRules:
             if profile.cross_reference_format is not None
             else self.cross_reference_formats
         )
+        masks = (
+            tuple(
+                _pick_masks(self.terminal_masks_opt_in, profile.terminal_patterns),
+            )
+            if profile.terminal_patterns
+            else self.terminal_masks
+        )
         narrowed = replace(
             self,
+            terminal_masks=masks,
+            wire_sequence=(
+                checked_wire_sequence(profile.wire_sequence)
+                if profile.wire_sequence is not None
+                else self.wire_sequence
+            ),
             conventions=conventions,
             plc_families=plc_families,
             extra_aspects=extra_aspects,
@@ -317,6 +352,15 @@ def _pick(available: Mapping[str, str], names: tuple[str, ...], what: str) -> Ma
     if unknown:
         raise RuleError(f"unknown {what} {unknown[0]!r}")
     return MappingProxyType({n: p for n, p in available.items() if n in names})
+
+
+def _pick_masks(
+    available: Mapping[str, TerminalMask], names: tuple[str, ...]
+) -> tuple[TerminalMask, ...]:
+    unknown = [n for n in names if n not in available]
+    if unknown:
+        raise RuleError(f"unknown terminal pattern {unknown[0]!r}")
+    return tuple(m for n, m in available.items() if n in names)  # file order, like the others
 
 
 def _table(data: Mapping[str, object], key: str) -> Mapping[str, object]:

@@ -9,12 +9,16 @@ only as good as its members and one that cannot be read is reported, never guess
 The bound is the rules' ``[groups] max_members`` and is checked BEFORE anything is generated
 (``QS7-QS99`` produces nothing); the text is at most 200 characters (``MAX_TEXT_CHARS``) and
 every split is linear.
+
+A range of wires in a vendor's own order (khaa-24, PR-A): ``WireSequence`` is data from the
+profile (never a pattern) and ``wire_range_members`` expands ``38Y`` .. ``43Z`` along it.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Final
+from dataclasses import dataclass
+from typing import Final, Literal
 
 ISSUE_MEMBER_UNREADABLE: Final = "group.member_unreadable"
 ISSUE_MEMBER_INVALID: Final = "group.member_invalid"
@@ -23,6 +27,9 @@ ISSUE_EMPTY_MEMBER: Final = "group.empty_member"
 LIST_SEPARATOR: Final = ","  # after normalisation: U+FF0C by NFKC, U+3001 by the F3 fold
 RANGE_SEPARATOR: Final = "-"
 _END: Final = re.compile(r"\d+$", re.ASCII)
+_WIRE_END: Final = re.compile(r"(?P<number>\d{1,3})(?P<letter>[A-Z])", re.ASCII)
+MAX_SEQUENCE_LETTERS: Final = 26
+MAX_SEQUENCE_NUMBER: Final = 999
 # the head: letters (never a digit at its end), the number, the tail: letters
 _ENDPOINT: Final = re.compile(r"(?P<head>[A-Z]*)(?P<number>\d{1,4})(?P<tail>[A-Z]*)", re.ASCII)
 
@@ -85,3 +92,53 @@ def suffix_members(first: str, tails: tuple[str, ...]) -> tuple[str, ...] | None
             return None
         members.append(first[: len(first) - len(tail)] + tail)
     return tuple(members)
+
+
+@dataclass(frozen=True, slots=True)
+class WireSequence:
+    """The order a vendor numbers wires in: ``<number><letter>``, the letters in ``letters``
+    order and the numbers from ``first`` to ``last``. Data from the profile, never a pattern."""
+
+    letters: tuple[str, ...]  # 1..26 distinct upper-case letters, in the vendor's order
+    first: int  # 1 <= first <= last <= 999
+    last: int
+    fastest: Literal["letter", "number"]  # which one changes first along the sequence
+
+
+def wire_range_members(
+    left: str, right: str, seq: WireSequence, max_members: int
+) -> tuple[tuple[str, ...], bool] | None:
+    """``38Y`` .. ``43Z`` under the vendor's numbering. None when either end is not
+    ``<number><letter>`` of the sequence (a letter it lists, a number it covers), or when
+    ``right`` is not after ``left``. More than ``max_members`` wires: ``((), True)``, checked
+    BEFORE anything is generated. Members are zero-padded to the width of ``left``'s number.
+    ``seq`` is trusted to be valid (``checked_wire_sequence``)."""
+    a, b = _WIRE_END.fullmatch(left), _WIRE_END.fullmatch(right)
+    if a is None or b is None:
+        return None
+    start, stop = _position(a, seq), _position(b, seq)
+    if start is None or stop is None or stop <= start:
+        return None
+    if stop - start + 1 > max_members:
+        return (), True
+    width = len(a["number"])
+    letters, count = len(seq.letters), seq.last - seq.first + 1
+    members: list[str] = []
+    for k in range(start, stop + 1):
+        if seq.fastest == "letter":
+            number, letter = seq.first + k // letters, seq.letters[k % letters]
+        else:
+            number, letter = seq.first + k % count, seq.letters[k // count]
+        members.append(f"{str(number).zfill(width)}{letter}")
+    return tuple(members), False
+
+
+def _position(end: re.Match[str], seq: WireSequence) -> int | None:
+    """The place of ``<number><letter>`` along the sequence, None when it is not on it."""
+    number = int(end["number"])
+    if end["letter"] not in seq.letters or not seq.first <= number <= seq.last:
+        return None
+    letter, offset = seq.letters.index(end["letter"]), number - seq.first
+    if seq.fastest == "letter":
+        return offset * len(seq.letters) + letter
+    return letter * (seq.last - seq.first + 1) + offset

@@ -38,20 +38,21 @@ from app.framework.types import Uuid
 from app.modules.electrical.drawings.application._common import (
     Clock,
     emit,
+    invalid_profile,
     new_job,
     new_profile_version,
     normalize_checksum,
     retried,
 )
 from app.modules.electrical.drawings.application.jobs import JobService, JobView
-from app.modules.electrical.drawings.application.projects import parse_profile
+from app.modules.electrical.drawings.application.projects import checked_proposal, parse_profile
 from app.modules.electrical.drawings.domain.document import (
     Document,
     DocumentStatus,
     ExclusionReason,
     ProfileState,
 )
-from app.modules.electrical.drawings.domain.errors import DOCUMENT_EXISTS_DETAIL
+from app.modules.electrical.drawings.domain.errors import DOCUMENT_EXISTS_DETAIL, InvalidProfile
 from app.modules.electrical.drawings.domain.events import (
     DocumentRegistered,
     JobRequested,
@@ -377,6 +378,10 @@ class DocumentService:
                         "the document has no proposal to confirm", code="electrical.job_conflict"
                     )
                 profile = proposal.profile
+                try:  # F2 khaa-14: a proposal has had no client's body to be checked by
+                    profile = checked_proposal(self._rules, profile)
+                except InvalidProfile as exc:
+                    raise invalid_profile(exc) from exc
             now = self._clock()
             version = new_profile_version(
                 ctx,

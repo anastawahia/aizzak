@@ -61,6 +61,7 @@ from app.modules.electrical.drawings.application._common import (
     job_completed,
     new_profile_version,
 )
+from app.modules.electrical.drawings.application.projects import checked_proposal
 from app.modules.electrical.drawings.domain.characterization import Characterization, characterize
 from app.modules.electrical.drawings.domain.classification import classify_page
 from app.modules.electrical.drawings.domain.document import (
@@ -69,6 +70,7 @@ from app.modules.electrical.drawings.domain.document import (
     ProfileState,
 )
 from app.modules.electrical.drawings.domain.errors import (
+    InvalidProfile,
     PageRangeFailed,
     PdfRejected,
 )
@@ -814,7 +816,12 @@ class InspectDocument:
                     created_by=job.created_by,
                 ),
             )
-            accepted = proposal.confidence >= base.auto_accept_confidence
+            # F2 khaa-14: a proposal no client's body checked is checked HERE; one that fails is
+            # never accepted automatically (a person confirms it, edited), and the worker does
+            # not fail
+            accepted = proposal.confidence >= base.auto_accept_confidence and self._holds(
+                proposal.profile
+            )
             locked.set_profile_state(
                 ProfileState.ACCEPTED if accepted else ProfileState.PROPOSED, now
             )
@@ -840,6 +847,14 @@ class InspectDocument:
         await self._jobs.save(ctx, job)
         await emit(ctx, self._outbox, events)
         return succeeded
+
+    def _holds(self, profile: DrawingProfile) -> bool:
+        """Does the proposed profile pass the narrowing a client's profile passes (khaa-14)?"""
+        try:
+            checked_proposal(self._rules, profile)
+        except InvalidProfile:
+            return False
+        return True
 
     # ------------------------------------------------------------ endings
     async def _fail(
