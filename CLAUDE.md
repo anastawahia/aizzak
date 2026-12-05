@@ -37,7 +37,7 @@
   - The order is `app.api` → `app.agents` → `app.modules` → `app.framework`, inward only.
   - `modules.*.domain` imports stdlib only.
   - `modules.*.application` may not import api, agents, infrastructure, fastapi or sqlalchemy.
-  - The 11 modules are mutually independent, and so are the 5 agents.
+  - There are 13 modules. 12 of them are mutually independent (`modules-independent`); `admin` is not in that list (today it imports no other module). The 5 agents are mutually independent too.
   - Only `framework.di.composition_root` (plus `storage_binding` and `vault_binding`) may import `app.infrastructure`.
   - Never add `ignore_imports` without human approval.
 - Tenancy:
