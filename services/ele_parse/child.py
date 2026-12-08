@@ -4,9 +4,14 @@ Reads one JSON object on stdin, writes one on stdout. It runs under the limits `
 set before ``exec`` (address space, CPU seconds, no file writes, few descriptors), so whatever a
 hostile PDF does is bounded to this process.
 
+Schema-2 operations (``extract``, ``render``) answer with a BINARY frame (``frames.py``) instead,
+written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
+
 Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile`` (the limits it applies to itself
 first). Request: ``{"op": "summary", "path": ...}`` or ``{"op": "pages", "path": ..., "first": n,
-"last": m, "token_sample": k}``. Answer: ``{"ok": true, "result": ...}`` or ``{"ok": false,
+"last": m, "token_sample": k}``, ``{"op": "extract", "path": ..., "pages": [n, ...],
+"recognize": bool, "options": {...}}`` or ``{"op": "render", "path": ..., "page": n, "levels":
+[...]}``. Answer: ``{"ok": true, "result": ...}`` or ``{"ok": false,
 "code": not_pdf|corrupt|encrypted|bad_range, "detail": ...}``. Exit code 3 is "out of memory";
 anything else unexpected is exit 4 with only the exception type on stderr (a PDF's text never
 reaches a log).
@@ -21,33 +26,86 @@ import os
 import re
 import signal
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
-from services.ele_parse import contract, sandbox
+from services.ele_parse import SERVICE_VERSION, contract, frames, primitives, sandbox
 
 EXIT_MEMORY = 3
 EXIT_FAILED = 4
 
 
-def handle(request: dict[str, Any]) -> dict[str, Any]:
-    """The pure part: a request in, an answer out. PyMuPDF is imported here, on first use, which
-    in the child is after ``main`` has applied the limits."""
+def _extract(document: Any, request: dict[str, Any]) -> bytes:
+    """The frame of ``extract``: for each page, its page JSON and its primitive bundle; a page
+    past a bound of LLD 3.1.6 comes back as a page JSON that says so, and its neighbours are
+    unaffected."""
+    count = int(document.page_count)
+    numbers = [int(n) for n in request["pages"]]
+    if numbers[-1] > count:
+        raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
+    budget = primitives.ExtractBudget()
+    parts: list[frames.Part] = []
+    room = frames.MAX_EXTRACT_ANSWER
+    for position, number in enumerate(numbers):
+        try:
+            body, bundle = primitives.extract_page(document, number, budget, outline=position == 0)
+            if len(body) + len(bundle) > room:
+                raise primitives.TooComplex("answer")
+        except primitives.TooComplex:
+            parts.append(
+                frames.Part(number, "page_json", f"p{number}.json", primitives.failed_page(number))
+            )
+            continue
+        room -= len(body) + len(bundle)
+        parts.append(frames.Part(number, "page_json", f"p{number}.json", body))
+        parts.append(frames.Part(number, "primitives", f"p{number}.epp1", bundle))
+    return frames.encode("extract", parts, SERVICE_VERSION)
+
+
+def _render(document: Any, request: dict[str, Any]) -> bytes:
+    render = importlib.import_module("services.ele_parse.render")
+    number = int(request["page"])
+    count = int(document.page_count)
+    if number > count:
+        raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
+    levels = tuple(int(level) for level in request["levels"])
+    parts, extra = render.render(document[number - 1], number, levels)
+    return frames.encode("render", parts, SERVICE_VERSION, extra)
+
+
+def _summary(document: Any, request: dict[str, Any]) -> dict[str, Any]:
+    inspect = importlib.import_module("services.ele_parse.inspect")
+    return {"ok": True, "result": inspect.summarize(document)}
+
+
+def _pages(document: Any, request: dict[str, Any]) -> dict[str, Any]:
+    inspect = importlib.import_module("services.ele_parse.inspect")
+    pages = inspect.inspect_pages(
+        document, int(request["first"]), int(request["last"]), int(request["token_sample"])
+    )
+    return {"ok": True, "result": {"pages": pages}}
+
+
+_OPERATIONS: Final[dict[str, Callable[[Any, dict[str, Any]], dict[str, Any] | bytes]]] = {
+    "summary": _summary,
+    "pages": _pages,
+    "extract": _extract,
+    "render": _render,
+}
+
+
+def handle(request: dict[str, Any]) -> dict[str, Any] | bytes:
+    """The pure part: a request in, an answer out (a dict, or a frame for the schema-2
+    operations). PyMuPDF is imported here, on first use, which in the child is after ``main``
+    has applied the limits."""
     inspect = importlib.import_module("services.ele_parse.inspect")
     try:
         with inspect.open_document(Path(str(request["path"]))) as document:
-            if request["op"] == "summary":
-                return {"ok": True, "result": inspect.summarize(document)}
-            if request["op"] == "pages":
-                pages = inspect.inspect_pages(
-                    document,
-                    int(request["first"]),
-                    int(request["last"]),
-                    int(request["token_sample"]),
-                )
-                return {"ok": True, "result": {"pages": pages}}
-            return {"ok": False, "code": "bad_request", "detail": "unknown op"}
+            operation = _OPERATIONS.get(str(request["op"]))
+            if operation is None:
+                return {"ok": False, "code": "bad_request", "detail": "unknown op"}
+            return operation(document, request)
     except inspect.Rejected as exc:
         return {"ok": False, "code": exc.code, "detail": exc.detail}
     except contract.ContractError as exc:
@@ -65,8 +123,12 @@ def _claim_answer_channel() -> int:
     return answer_fd
 
 
-def _write_answer(fd: int, answer: dict[str, Any]) -> None:
-    data = json.dumps(answer, sort_keys=True, separators=(",", ":")).encode()
+def _write_answer(fd: int, answer: dict[str, Any] | bytes) -> None:
+    data = (
+        answer
+        if isinstance(answer, bytes)
+        else json.dumps(answer, sort_keys=True, separators=(",", ":")).encode()
+    )
     view = memoryview(data)
     while view:
         view = view[os.write(fd, view) :]

@@ -1,9 +1,14 @@
-"""``python -m services.ele_parse``: serve (default) or ``inspect <file.pdf>`` (LLD 3.3.10).
+"""``python -m services.ele_parse``: serve (default), ``inspect``, ``extract`` or ``render``.
 
 ``inspect`` is the mode that works OFF the stack: it runs the same limited child over any local
 PDF and prints ``{"schema": 1, "summary": ..., "pages": [...]}`` on stdout. The characterization
 tool and the pinned test files are built from it, and the owner's samples are inspected with it
 on a throwaway container with no network (INC1 section 1.4).
+
+``extract <file.pdf> --pages 1-8 --out DIR`` and ``render <file.pdf> --page N --levels 0,1 --out
+DIR`` run the schema-2 operations the same way (the limited child, the frame checked) and write
+what they return into DIR: one file per part (``p3.json``, ``p3.epp1``, ``L0/r000c000.png``) and
+``frame.json``, the frame header. They too work off the stack.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from services.ele_parse import contract, sandbox
+from services.ele_parse import contract, frames, sandbox
 from services.ele_parse.app import Config, make_server
 
 _CHUNK_PAGES = 200
@@ -96,13 +101,72 @@ def inspect_file(path: Path, config: Config) -> dict[str, object]:
     return report
 
 
+def _pages_argument(text: str) -> list[int]:
+    """``3`` or ``1-8`` or ``1,3,5``: ascending page numbers."""
+    numbers: list[int] = []
+    for piece in text.split(","):
+        low, _dash, high = piece.partition("-")
+        numbers.extend(range(int(low), int(high or low) + 1))
+    return sorted(set(numbers))
+
+
+def _run_frame_command(op: str, request: dict[str, object], units: int, out: Path) -> int:
+    """Run ``op`` for the local file in ``request`` and write the parts into ``out``."""
+    limits = sandbox.OP_LIMITS[op]
+    timeout_s = limits.timeout_for(units)
+    try:
+        blob = sandbox.run_child_frame(
+            request,
+            timeout_s=timeout_s,
+            limits=limits.limits_for(timeout_s),
+            answer_bytes=limits.answer_bytes,
+        )
+        frame = frames.decode(blob, max_bytes=limits.answer_bytes)
+    except (contract.ContractError, frames.FrameError) as exc:
+        detail = exc.detail if isinstance(exc, contract.ContractError) else str(exc)
+        sys.stderr.write(f"{getattr(exc, 'code', 'bad_frame')}: {detail}\n")
+        return 2
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "frame.json").write_text(json.dumps(frame.header, sort_keys=True, indent=1))
+    for part in frame.parts:
+        target = out / part.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(part.data)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m services.ele_parse")
     commands = parser.add_subparsers(dest="command")
     inspect_parser = commands.add_parser("inspect", help="inspect one local PDF, JSON on stdout")
     inspect_parser.add_argument("pdf", type=Path)
+    extract_parser = commands.add_parser("extract", help="extract pages of one local PDF")
+    extract_parser.add_argument("pdf", type=Path)
+    extract_parser.add_argument("--pages", type=_pages_argument, required=True)
+    extract_parser.add_argument("--out", type=Path, required=True)
+    render_parser = commands.add_parser("render", help="render one page of one local PDF")
+    render_parser.add_argument("pdf", type=Path)
+    render_parser.add_argument("--page", type=int, required=True)
+    render_parser.add_argument("--levels", choices=("0,1", "2"), default="0,1")
+    render_parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     config = Config.from_env()
+    if args.command == "extract":
+        request: dict[str, object] = {
+            "op": "extract",
+            "path": str(args.pdf.resolve()),
+            "pages": args.pages,
+        }
+        return _run_frame_command("extract", request, len(args.pages), args.out)
+    if args.command == "render":
+        levels = [int(level) for level in args.levels.split(",")]
+        request = {
+            "op": "render",
+            "path": str(args.pdf.resolve()),
+            "page": args.page,
+            "levels": levels,
+        }
+        return _run_frame_command("render", request, len(levels), args.out)
     if args.command == "inspect":
         try:
             report = inspect_file(args.pdf, config)
