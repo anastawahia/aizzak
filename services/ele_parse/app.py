@@ -235,7 +235,7 @@ class _Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         try:
             return json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested past the parser's depth
             raise contract.ContractError(400, "bad_request", "the body is not JSON") from None
 
     def _send_frame(self, frame: bytes) -> None:

@@ -24,7 +24,8 @@ from typing import Any, Final
 MAGIC: Final = b"EPF1"
 SCHEMA: Final = 2
 MAX_HEADER_BYTES: Final = 256 * 1024
-MAX_PARTS: Final = 320  # render: up to 256 tiles of one level
+MAX_PARTS: Final = 320  # render: up to 256 tiles of one level (``render.py`` keeps the total here)
+MAX_PAGE: Final = 1_000_000  # a part's page number is from 1 to this
 MAX_PAGE_JSON_BYTES_V2: Final = 4 * 1024 * 1024  # text, lines, links of ONE page
 MAX_PRIMITIVES_BYTES: Final = 12 * 1024 * 1024  # one page, compressed
 MAX_TILE_BYTES: Final = 4 * 1024 * 1024
@@ -78,12 +79,16 @@ def encode(
     if len(parts) > MAX_PARTS:
         raise FrameError("too many parts")
     entries: list[dict[str, Any]] = []
+    if len({part.name for part in parts}) != len(parts):
+        raise FrameError("a part name is used twice")
     for part in parts:
         limit = KIND_LIMITS.get(part.kind)
         if limit is None:
             raise FrameError(f"unknown part kind {part.kind!r}")
         if _NAME.fullmatch(part.name) is None or ".." in part.name:
             raise FrameError("bad part name")
+        if not 1 <= part.page <= MAX_PAGE:
+            raise FrameError("bad part page")
         if len(part.data) > limit:
             raise FrameError(f"a {part.kind} part is past its bound")
         entries.append(
@@ -108,9 +113,40 @@ def encode(
     return b"".join([MAGIC, _LEN.pack(len(head)), head, *(part.data for part in parts)])
 
 
-def decode(blob: bytes, *, max_bytes: int = MAX_EXTRACT_ANSWER) -> Frame:
-    """The parts of ``blob`` after every check: the magic, the header bound, the declared lengths
-    adding up to the rest of the blob exactly, and each part's SHA-256."""
+def _entry(entry: object, names: set[str]) -> tuple[str, int, int, str, str]:
+    """``(kind, bytes, page, name, sha256)`` of one header entry after its checks; ``names`` holds
+    the names seen so far and takes this one."""
+    if not isinstance(entry, dict):
+        raise FrameError("bad part entry")
+    kind, size, page = entry.get("kind"), entry.get("bytes"), entry.get("page")
+    name, digest = entry.get("name"), entry.get("sha256")
+    limit = KIND_LIMITS.get(kind) if isinstance(kind, str) else None
+    if (
+        not isinstance(kind, str)
+        or limit is None
+        or isinstance(size, bool)
+        or not isinstance(size, int)
+        or not 0 <= size <= limit
+        or isinstance(page, bool)
+        or not isinstance(page, int)
+        or not 1 <= page <= MAX_PAGE
+        or not isinstance(name, str)
+        or _NAME.fullmatch(name) is None
+        or ".." in name
+        or name in names
+        or not isinstance(digest, str)
+    ):
+        raise FrameError("bad part entry")
+    names.add(name)
+    return kind, size, page, name, digest
+
+
+def decode(blob: bytes, *, max_bytes: int = MAX_EXTRACT_ANSWER, op: str | None = None) -> Frame:
+    """The parts of ``blob`` after every check: the magic, the header bound (a header that does
+    not open an object, or nests deeper than the parser allows, is refused), the declared lengths
+    adding up to the rest of the blob exactly, each part's SHA-256, no part name twice and every
+    page number in ``1..MAX_PAGE``. ``op`` is the operation the caller asked for: a frame of
+    another one is refused."""
     if len(blob) > max_bytes:
         raise FrameError("the frame is past its bound")
     if len(blob) < len(MAGIC) + _LEN.size or blob[: len(MAGIC)] != MAGIC:
@@ -119,39 +155,25 @@ def decode(blob: bytes, *, max_bytes: int = MAX_EXTRACT_ANSWER) -> Frame:
     start = len(MAGIC) + _LEN.size
     if head_len > MAX_HEADER_BYTES or start + head_len > len(blob):
         raise FrameError("bad header length")
+    head = blob[start : start + head_len]
+    if not head.startswith(b'{"'):
+        raise FrameError("the header is not JSON")
     try:
-        header = json.loads(blob[start : start + head_len])
-    except ValueError:
+        header = json.loads(head)
+    except (ValueError, RecursionError):  # nested past the parser's depth is as bad as not JSON
         raise FrameError("the header is not JSON") from None
     if not isinstance(header, dict) or header.get("schema") != SCHEMA:
         raise FrameError("bad header")
-    if header.get("op") not in OPS:
+    if header.get("op") not in OPS or (op is not None and header.get("op") != op):
         raise FrameError("bad header")
     entries = header.get("parts")
     if not isinstance(entries, list) or len(entries) > MAX_PARTS:
         raise FrameError("bad parts")
     offset = start + head_len
     parts: list[Part] = []
+    names: set[str] = set()
     for entry in entries:
-        if not isinstance(entry, dict):
-            raise FrameError("bad part entry")
-        kind, size, page = entry.get("kind"), entry.get("bytes"), entry.get("page")
-        name, digest = entry.get("name"), entry.get("sha256")
-        limit = KIND_LIMITS.get(kind) if isinstance(kind, str) else None
-        if (
-            not isinstance(kind, str)
-            or limit is None
-            or isinstance(size, bool)
-            or not isinstance(size, int)
-            or not 0 <= size <= limit
-            or isinstance(page, bool)
-            or not isinstance(page, int)
-            or not isinstance(name, str)
-            or _NAME.fullmatch(name) is None
-            or ".." in name
-            or not isinstance(digest, str)
-        ):
-            raise FrameError("bad part entry")
+        kind, size, page, name, digest = _entry(entry, names)
         data = blob[offset : offset + size]
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             raise FrameError("a part does not match its length or digest")

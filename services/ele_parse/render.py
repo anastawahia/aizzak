@@ -4,10 +4,11 @@ Runs ONLY inside the child. Three levels of an 8-bit gray PNG cut into tiles of 
 level 0 is 50 dpi, level 1 is 100 dpi, level 2 is 200 dpi. The page is drawn ONCE per request,
 not once per tile (the drawing is the cost, the cut is not): levels ``[0, 1]`` come from one
 100 dpi drawing, level 0 being that picture shrunk by half; level ``[2]`` is its own request
-because it costs several times more. A level whose pixels would pass the cap of 64 million is
-drawn at a lower resolution and the header says which: each level lists its real ``dpi`` and
-``scale``. The page's rotation is applied by MuPDF; text in a font the file does not embed is
-drawn with MuPDF's built-in fonts, including its CJK fallback.
+because it costs several times more. A level whose pixels would pass the cap of 64 million, or
+whose tiles (all the levels of the request together) would pass ``frames.MAX_PARTS`` (at most 256
+for the deepest level), is drawn at a lower resolution and the header says which: each level
+lists its real ``dpi`` and ``scale``. The page's rotation is applied by MuPDF; text in a font
+the file does not embed is drawn with MuPDF's built-in fonts, including its CJK fallback.
 """
 
 from __future__ import annotations
@@ -27,13 +28,41 @@ SCALE_DECIMALS: Final = 6
 _SAFETY: Final = 0.999  # a drawing rounds its size up: stay clear of the cap
 
 
-def _scale_for(page: Any, dpi: float) -> float:
-    """The drawing scale for ``dpi``, lowered so the picture stays within ``MAX_PIXELS``."""
+MAX_LEVEL_TILES: Final = 256
+_ROOM: Final = 0.95  # the factor a scale shrinks by while the tiles are still too many
+_MAX_SHRINKS: Final = 400
+
+
+def _grid(width: int, height: int) -> int:
+    return math.ceil(width / TILE_PX) * math.ceil(height / TILE_PX)
+
+
+def _tile_count(width_pt: float, height_pt: float, scale: float, levels: tuple[int, ...]) -> int:
+    """The tiles of ``levels`` drawn at ``scale`` (the scale of the deepest of them; level 0 is
+    half of it), counted with a pixel of margin as a drawing rounds its size up."""
+    width, height = math.ceil(width_pt * scale) + 1, math.ceil(height_pt * scale) + 1
+    total = 0
+    for level in levels:
+        divisor = 2 if level == 0 else 1
+        count = _grid(math.ceil(width / divisor), math.ceil(height / divisor))
+        if count > MAX_LEVEL_TILES:
+            return frames.MAX_PARTS + 1
+        total += count
+    return total
+
+
+def _scale_for(page: Any, dpi: float, levels: tuple[int, ...] = (1,)) -> float:
+    """The drawing scale for ``dpi``, lowered so the picture stays within ``MAX_PIXELS`` and the
+    tiles of ``levels`` within ``frames.MAX_PARTS``."""
     scale = dpi / POINTS_PER_INCH
     width, height = float(page.rect.width), float(page.rect.height)
     pixels = (width * scale) * (height * scale)
     if pixels > MAX_PIXELS:
         scale *= math.sqrt(MAX_PIXELS / pixels) * _SAFETY
+    for _ in range(_MAX_SHRINKS):
+        if _tile_count(width, height, scale, levels) <= frames.MAX_PARTS:
+            break
+        scale *= _ROOM
     return scale
 
 
@@ -77,7 +106,7 @@ def render(
     by_level: dict[int, list[frames.Part]] = {}
     entries: list[dict[str, Any]] = []
     base = 1 if 1 in levels else 2
-    scale = _scale_for(page, LEVEL_DPI[base])
+    scale = _scale_for(page, LEVEL_DPI[base], levels)
     pix = _draw(page, scale)
     for level in sorted(levels, reverse=True):
         if level == 0:

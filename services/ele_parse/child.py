@@ -9,12 +9,13 @@ written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
 
 Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile`` (the limits it applies to itself
 first). Request: ``{"op": "summary", "path": ...}`` or ``{"op": "pages", "path": ..., "first": n,
-"last": m, "token_sample": k}``, ``{"op": "extract", "path": ..., "pages": [n, ...],
-"recognize": bool, "options": {...}}`` or ``{"op": "render", "path": ..., "page": n, "levels":
-[...]}``. Answer: ``{"ok": true, "result": ...}`` or ``{"ok": false,
-"code": not_pdf|corrupt|encrypted|bad_range, "detail": ...}``. Exit code 3 is "out of memory";
-anything else unexpected is exit 4 with only the exception type on stderr (a PDF's text never
-reaches a log).
+"last": m, "token_sample": k}``, ``{"op": "extract", "path": ..., "pages": [n, ...]}`` or
+``{"op": "render", "path": ..., "page": n, "levels": [...]}``. (The request of ``extract`` will
+also carry ``recognize`` and ``options`` once the recogniser exists, ``PR-C``; the parent
+validates them today and does not pass them on.) Answer: ``{"ok": true, "result": ...}`` or
+``{"ok": false, "code": not_pdf|corrupt|encrypted|bad_range, "detail": ...}``. Exit code 3 is
+"out of memory"; anything else unexpected is exit 4 with only the exception type on stderr (a
+PDF's text never reaches a log).
 """
 
 from __future__ import annotations
@@ -38,28 +39,41 @@ EXIT_FAILED = 4
 
 def _extract(document: Any, request: dict[str, Any]) -> bytes:
     """The frame of ``extract``: for each page, its page JSON and its primitive bundle; a page
-    past a bound of LLD 3.1.6 comes back as a page JSON that says so, and its neighbours are
-    unaffected."""
+    past a bound of LLD 3.1.6 comes back as a page JSON that says so, a page that could not be
+    read at all as one that says ``parse_error``, and their neighbours are unaffected. A
+    memory failure is not a verdict on a page: it ends the request (507)."""
     count = int(document.page_count)
     numbers = [int(n) for n in request["pages"]]
+    if not numbers or numbers[0] < 1:
+        raise contract.ContractError(422, contract.BAD_RANGE, "a page is an integer from 1")
     if numbers[-1] > count:
         raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
     budget = primitives.ExtractBudget()
     parts: list[frames.Part] = []
-    room = frames.MAX_EXTRACT_ANSWER
+    # the frame is the header, its magic and length, and the parts: reserve all but the parts
+    room = frames.MAX_EXTRACT_ANSWER - frames.MAX_HEADER_BYTES - len(frames.MAGIC) - 4
     for position, number in enumerate(numbers):
+        verdict = contract.TOO_COMPLEX
         try:
             body, bundle = primitives.extract_page(document, number, budget, outline=position == 0)
             if len(body) + len(bundle) > room:
                 raise primitives.TooComplex("answer")
         except primitives.TooComplex:
-            parts.append(
-                frames.Part(number, "page_json", f"p{number}.json", primitives.failed_page(number))
-            )
+            pass
+        except MemoryError:
+            raise
+        except Exception as exc:
+            if is_allocation_failure(exc):
+                raise
+            verdict = contract.PARSE_ERROR
+        else:
+            room -= len(body) + len(bundle)
+            parts.append(frames.Part(number, "page_json", f"p{number}.json", body))
+            parts.append(frames.Part(number, "primitives", f"p{number}.epp1", bundle))
             continue
-        room -= len(body) + len(bundle)
-        parts.append(frames.Part(number, "page_json", f"p{number}.json", body))
-        parts.append(frames.Part(number, "primitives", f"p{number}.epp1", bundle))
+        failed = primitives.failed_page(number, verdict)
+        room -= len(failed)
+        parts.append(frames.Part(number, "page_json", f"p{number}.json", failed))
     return frames.encode("extract", parts, SERVICE_VERSION)
 
 
@@ -67,6 +81,8 @@ def _render(document: Any, request: dict[str, Any]) -> bytes:
     render = importlib.import_module("services.ele_parse.render")
     number = int(request["page"])
     count = int(document.page_count)
+    if number < 1:
+        raise contract.ContractError(422, contract.BAD_RANGE, "a page is an integer from 1")
     if number > count:
         raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
     levels = tuple(int(level) for level in request["levels"])

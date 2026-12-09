@@ -1,7 +1,9 @@
 """Links, named destinations, bookmarks and annotations of a page (FR-VEC-05; LLD 3.1.3).
 
 Runs ONLY inside the child. Everything is READ, nothing is followed: a ``uri`` is a string
-for display (cut to 512 characters, controls removed) and a ``launch`` target likewise.
+for display (cut to 512 characters, controls removed) and a ``launch`` target likewise. A ``gotor``
+(a jump into another file) carries that file's name in ``dest`` and the page in THAT file in
+``page`` (1-based); the file is never opened.
 
 Spaces (probes on files with a page turned 90 degrees, saved and reopened): ``get_links`` already
 returns the box and the destination point in DISPLAYED space (a link on a 300 x 200 page turned
@@ -24,7 +26,8 @@ MAX_URI_CHARS: Final = 512
 MAX_TITLE_CHARS: Final = 256
 MAX_ANNOT_TEXT_CHARS: Final = 1_024
 DECIMALS: Final = 2
-LINK_KINDS: Final = {1: "goto", 2: "uri", 3: "launch", 4: "named", 5: "goto"}
+# 5 is a go-to in ANOTHER file: its own kind, never read as a jump inside this document
+LINK_KINDS: Final = {1: "goto", 2: "uri", 3: "launch", 4: "named", 5: "gotor"}
 ANNOT_KINDS: Final = {"Ink": "ink", "FreeText": "freetext", "Stamp": "stamp"}
 Matrix6 = tuple[float, float, float, float, float, float]
 
@@ -65,7 +68,11 @@ def _link_json(link: dict[str, Any], count: int) -> dict[str, Any]:
         to = link.get("to")
         if to is not None:
             entry["to"] = [round(float(to[0]), DECIMALS) + 0.0, round(float(to[1]), DECIMALS) + 0.0]
-    if kind == "named":
+    if kind == "gotor":  # the other file's name (text, never opened) and the page in it
+        if isinstance(page, int) and 0 <= page < contract.MAX_PAGE_NUMBER:
+            entry["page"] = page + 1
+        entry["dest"] = contract.clean(link.get("file") or "", MAX_URI_CHARS)
+    elif kind == "named":
         entry["dest"] = contract.clean(
             link.get("name") or link.get("nameddest") or "", MAX_URI_CHARS
         )
