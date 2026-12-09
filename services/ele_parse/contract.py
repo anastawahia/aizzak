@@ -73,6 +73,9 @@ ENCRYPTED: Final = "encrypted"
 BAD_RANGE: Final = "bad_range"
 # a page judged too heavy to read: a verdict on the page inside the frame, never an HTTP code
 TOO_COMPLEX: Final = "too_complex"
+# a page that could not be read at all (MuPDF or the extraction failed on it): also a verdict
+# inside the frame, so that one page does not fail its neighbours
+PARSE_ERROR: Final = "parse_error"
 RECOGNIZER_UNAVAILABLE: Final = "recognizer_unavailable"
 
 
@@ -141,10 +144,23 @@ def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _page_number(value: object) -> int:
+def page_number(value: object) -> int:
+    """One page number: an integer from 1 (a bound the child and the command line share)."""
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_PAGE_NUMBER:
         raise ContractError(422, BAD_RANGE, "a page is an integer from 1")
     return value
+
+
+def check_pages(pages: object) -> tuple[int, ...]:
+    """``pages`` of ``extract``: 1 to 8 ascending integers from 1 (``ContractError`` otherwise)."""
+    if not isinstance(pages, list | tuple) or not 1 <= len(pages) <= MAX_EXTRACT_PAGES:
+        raise ContractError(
+            422, BAD_RANGE, f"pages is a list of 1 to {MAX_EXTRACT_PAGES} page numbers"
+        )
+    numbers = tuple(page_number(page) for page in pages)
+    if any(later <= earlier for earlier, later in pairwise(numbers)):
+        raise ContractError(422, BAD_RANGE, "pages must ascend with no repeat")
+    return numbers
 
 
 def parse_extract(body: object) -> ExtractRequest:
@@ -156,14 +172,7 @@ def parse_extract(body: object) -> ExtractRequest:
     unknown = set(body) - {"file", "pages", "recognize", "options"}
     if unknown:
         raise ContractError(400, "bad_request", "unknown field in the request")
-    pages = body.get("pages")
-    if not isinstance(pages, list) or not 1 <= len(pages) <= MAX_EXTRACT_PAGES:
-        raise ContractError(
-            422, BAD_RANGE, f"pages is a list of 1 to {MAX_EXTRACT_PAGES} page numbers"
-        )
-    numbers = tuple(_page_number(page) for page in pages)
-    if any(later <= earlier for earlier, later in pairwise(numbers)):
-        raise ContractError(422, BAD_RANGE, "pages must ascend with no repeat")
+    numbers = check_pages(body.get("pages"))
     recognize = body.get("recognize", False)
     if not isinstance(recognize, bool):
         raise ContractError(400, "bad_request", "recognize must be a boolean")
@@ -205,7 +214,7 @@ def parse_render(body: object) -> RenderRequest:
     assert isinstance(body, dict)
     if set(body) - {"file", "page", "levels"}:
         raise ContractError(400, "bad_request", "unknown field in the request")
-    page = _page_number(body.get("page"))
+    page = page_number(body.get("page"))
     levels = body.get("levels")
     if not isinstance(levels, list) or tuple(levels) not in RENDER_LEVEL_SETS:
         raise ContractError(400, "bad_request", "levels is [0, 1] or [2]")
@@ -222,9 +231,13 @@ def clip(text: str | None, limit: int) -> str | None:
     return text[:limit] if text else None
 
 
+_DROPPED: Final = frozenset({"Cc", "Cf", "Cs"})
+
+
 def clean(text: object, limit: int) -> str:
-    """A string from the PDF as the contract carries it: control and format characters (Cc, Cf:
-    line breaks, bidi marks, zero-width characters) dropped, then cut to ``limit``. The cut comes
+    """A string from the PDF as the contract carries it: control, format and lone-surrogate
+    characters (Cc, Cf, Cs: line breaks, bidi marks, zero-width characters, halves of a surrogate
+    pair that no UTF-8 text can hold) dropped, then cut to ``limit``. The cut comes
     last, so the result never holds more than ``limit`` characters."""
-    kept = "".join(c for c in str(text) if unicodedata.category(c) not in ("Cc", "Cf"))
+    kept = "".join(c for c in str(text) if unicodedata.category(c) not in _DROPPED)
     return kept[:limit]

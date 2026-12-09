@@ -8,25 +8,61 @@ a line or rectangle partly outside is cut, and a curve or quad partly outside is
 both are flagged ``clipped`` (bit 0). Coordinates leave as hundredths of a point (an integer,
 error <= 0.005 pt).
 
-The bundle is ``EPP1``: fixed-width little-endian columns over the primitives in painting order,
-each column compressed with zlib level 6, so equal pages give equal bytes (FR-ING-05, the
-determinism test of LLD 5.4). Layout, all integers little-endian::
+The bundle is ``EPP1`` (the spec ``PR-E`` reads). Fixed-width little-endian columns over the
+primitives in painting order, each column compressed with zlib level 6, so equal pages give equal
+bytes (FR-ING-05, the determinism test of LLD 5.4). Layout, all integers little-endian::
 
     "EPP1" | u32 version (1) | u32 n | u32 n_styles | u32 n_layers | u32 n_groups | u32 n_blocks
     then n_blocks x (u32 raw_length, u32 compressed_length), then the blocks in that order
 
-Blocks, in order: the 17 columns of ``COLUMNS`` (name, type, one value per primitive), then the
-three tables as UTF-8 JSON: ``styles`` ([width, stroke rgb or -1, fill rgb or -1, dash, cap,
-join, opacity] per style), ``layers`` (OCG names, index 0 is "none" = ""), ``groups`` ([kind,
-path] pairs, kind "x" for the Form XObject path and "m" for the marked-content path, index 0 is
-"none"). A primitive is identified by ``(seq, item)``: MuPDF's drawing sequence number and its
-index inside that path. The worker derives the id from them (``primitive_id`` in ``shared``);
-this service never sees the file's id and an id is never a permission.
+Blocks, in order: the 17 columns of ``COLUMNS``, then the three tables as UTF-8 JSON. Each column
+holds ``n`` values of one width (``COLUMN_WIDTH``, checked at import: ``array`` typecodes do not
+promise a width, so the code does):
+
+    kind u8 | seq u32 | item u16 | x0 y0 x1 y1 cx0 cy0 cx1 cy1 i32 | style u16 | layer u16 |
+    xobject u16 | mc u16 | line u32 | flags u16
+
+* Coordinates are hundredths of a point in DISPLAYED page space (origin top-left, y down),
+  clamped to the i32 range (a clamped primitive gets the ``clipped`` flag).
+* ``kind`` and what the four corners hold (a column that a kind does not use is 0):
+  1 line: ``x0,y0`` start, ``x1,y1`` end (cut to the page when it leaves it).
+  3 rect: ``x0,y0`` the corner with the smaller coordinates (top-left), ``x1,y1`` the larger
+  (bottom-right), cut to the page; MuPDF's ``re`` item.
+  2 curve (cubic Bezier): ``x0,y0`` start, ``x1,y1`` end, ``cx0,cy0`` control 1, ``cx1,cy1``
+  control 2; kept whole when it leaves the page.
+  4 quad: the four corners in PyMuPDF's ``Quad`` order after the rotation: ``x0,y0`` upper-left,
+  ``x1,y1`` upper-right, ``cx0,cy0`` lower-left, ``cx1,cy1`` lower-right (labels of the
+  unrotated quad); kept whole when it leaves the page.
+  5 closed marker: one extra row after the items of a path that ends where it began (``h``,
+  ``s``, or an explicit return to the start): ``x0,y0`` / ``x1,y1`` are the min / max corner of
+  every point (controls included) of the path's kept items, ``item`` is ``len(items)`` (one past
+  the last real item) and the style, layer, groups and flags are the path's.
+* ``seq`` and ``item`` identify a primitive: MuPDF's drawing sequence number and the index of
+  the item inside its path (a path of at most 65,535 items). The worker derives the id from them
+  (``primitive_id`` in ``shared``); this service never sees the file's id and an id is never a
+  permission.
+* ``line`` is 0 for every row until ``PR-C`` (the index of the text line a primitive belongs to).
+* ``flags``: bit 0 clipped (1), bit 1 fill (2), bit 2 stroke (4), bit 3 even-odd (8), bit 4 member
+  of a reused group (16).
+* ``xobject`` and ``mc`` index the ``groups`` table (0 = none); both are 0 on every row, and the
+  page JSON says ``attribution: "unavailable"``, when the scan could not vouch for the membership.
+
+Tables: ``styles`` ([width, stroke rgb or -1, fill rgb or -1, dash, cap, join, opacity] per
+style), ``layers`` (OCG names, index 0 is "none" = ""), ``groups`` ([kind, path] pairs, index 0 is
+"none"). ``kind`` is "x" (Form XObject path) or "m" (marked-content path). A ``path`` joins the
+names of the forms (or tags) from the outermost to the innermost with ``/``; a name never holds
+a ``/`` itself (it was replaced by U+2215) and has been through ``contract.clean``. A form invoked
+inside ``BDC ... EMC`` carries that tag in its marked-content path.
+
+Two indexes of the page JSON are NOT the same number: ``xobjects[].g`` is the row of the bundle's
+``groups`` table (kind "x"); ``groups[].n`` (reuse groups, ``reuse.py``) is the position of the
+reuse group in the page's ``groups`` list.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import struct
 import sys
 import time
@@ -84,11 +120,29 @@ COLUMNS: Final = (
     ("line", "I"),
     ("flags", "H"),
 )
+COLUMN_WIDTH: Final = {"B": 1, "H": 2, "I": 4, "i": 4}  # bytes of each ``array`` typecode used
+I32_MIN: Final = -(2**31)
+I32_MAX: Final = 2**31 - 1
 _HEAD: Final = struct.Struct("<4sIIIIII")
 _BLOCK: Final = struct.Struct("<II")
+for _name, _code in COLUMNS:  # the wire widths are fixed: refuse a platform that differs
+    if array(_code).itemsize != COLUMN_WIDTH[_code]:
+        raise ImportError(f"array({_code!r}) is not {COLUMN_WIDTH[_code]} bytes here")
 Point = tuple[float, float]
 Box = tuple[float, float, float, float]
 Matrix6 = tuple[float, float, float, float, float, float]
+
+
+def _key(value: Any) -> Any:
+    return tuple(value) if isinstance(value, list) else value
+
+
+class Interned(list[Any]):
+    """A table of distinct values (styles, layers) with a hash index beside it."""
+
+    def __init__(self, items: Any = ()) -> None:
+        super().__init__(items)
+        self.lookup: dict[Any, int] = {_key(value): i for i, value in enumerate(self)}
 
 
 class TooComplex(Exception):
@@ -115,8 +169,8 @@ class Table:
         default_factory=lambda: {name: array(code) for name, code in COLUMNS}
     )
     owner: array[int] = field(default_factory=lambda: array("I"))  # path index, not serialised
-    styles: list[list[Any]] = field(default_factory=list)
-    layers: list[str] = field(default_factory=lambda: [""])
+    styles: list[list[Any]] = field(default_factory=Interned)
+    layers: list[str] = field(default_factory=lambda: Interned([""]))
     groups: list[list[str]] = field(default_factory=lambda: [["", ""]])
     attribution: str = "unavailable"
 
@@ -263,14 +317,33 @@ def _shape(item: Any, m: Matrix6, box: Box) -> Shape | None:
     return _other_shape(item, m, box)
 
 
+_PLAIN_INDEXES: dict[int, tuple[list[Any], dict[Any, int]]] = {}
+_PLAIN_INDEXES_MAX: Final = 4
+
+
 def _intern(table: list[Any], value: Any) -> int:
-    try:
-        return table.index(value)
-    except ValueError:
-        if len(table) >= MAX_TABLE:
-            raise TooComplex("table") from None
-        table.append(value)
-        return len(table) - 1
+    """The position of ``value`` in ``table``, appended when it is new. A hash index (the
+    ``Interned`` table's own, or for a plain list a small identity-keyed one) keeps N distinct
+    values at O(N), not O(N squared)."""
+    if isinstance(table, Interned):
+        index = table.lookup
+    else:
+        entry = _PLAIN_INDEXES.get(id(table))
+        if entry is None or entry[0] is not table or len(entry[1]) != len(table):
+            if len(_PLAIN_INDEXES) >= _PLAIN_INDEXES_MAX:
+                _PLAIN_INDEXES.clear()
+            entry = (table, {_key(v): i for i, v in enumerate(table)})
+            _PLAIN_INDEXES[id(table)] = entry
+        index = entry[1]
+    key = _key(value)
+    found = index.get(key)
+    if found is not None:
+        return found
+    if len(table) >= MAX_TABLE:
+        raise TooComplex("table")
+    table.append(value)
+    index[key] = len(table) - 1
+    return len(table) - 1
 
 
 def _push(table: Table, row: dict[str, int], owner: int) -> None:
@@ -279,8 +352,17 @@ def _push(table: Table, row: dict[str, int], owner: int) -> None:
     table.owner.append(owner)
 
 
-def _hundredths(value: float) -> int:
-    return round(value * HUNDREDTHS)
+def _hundredths(value: float) -> tuple[int, bool]:
+    """``value`` in hundredths of a point as an i32 and whether it had to be clamped (a coordinate
+    past 2.1e7 pt, or not a number, cannot be carried: it is held at the edge of the range)."""
+    scaled = value * HUNDREDTHS
+    if math.isnan(scaled):
+        return 0, True
+    if scaled >= I32_MAX:
+        return I32_MAX, scaled > I32_MAX
+    if scaled <= I32_MIN:
+        return I32_MIN, scaled < I32_MIN
+    return round(scaled), False
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,8 +380,10 @@ def _row(
     row = {**path_row, "kind": tag, "item": number, "flags": path_row["flags"] | flags}
     corners = (("x0", "y0"), ("x1", "y1"), ("cx0", "cy0"), ("cx1", "cy1"))
     for names, point in zip(corners, points, strict=False):
-        row[names[0]] = _hundredths(point[0])
-        row[names[1]] = _hundredths(point[1])
+        row[names[0]], held_x = _hundredths(point[0])
+        row[names[1]], held_y = _hundredths(point[1])
+        if held_x or held_y:
+            row["flags"] |= FLAG_CLIPPED
     return row
 
 
@@ -345,12 +429,16 @@ def _emit(table: Table, path: dict[str, Any], index: int, view: _View) -> None:
 
 
 def build(document: Any, page: Any, budget: ExtractBudget) -> tuple[Table, content_ops.Scan]:
-    """The page's primitives. ``TooComplex`` BEFORE MuPDF draws when the page's decoded content
-    or its path elements are past the budget; also after, when the elements MuPDF returned are."""
+    """The page's primitives. ``TooComplex`` BEFORE MuPDF draws when the page's decoded content,
+    its path elements or the work of reading them are past the budget (any budget that ran out,
+    or a stream that could not be measured, counts: the check fails closed); also after, when
+    the elements MuPDF returned are."""
     limit = budget.scan.max_content_bytes
     if content_ops.content_size(document, page, limit) > limit:
-        raise TooComplex("content_length")
+        raise TooComplex(content_ops.REASON_BYTES)
     scan = content_ops.scan_page(document, page, budget.scan)
+    if scan.exhausted is not None:
+        raise TooComplex(scan.exhausted)
     if scan.elements > budget.scan.max_elements:
         raise TooComplex("elements")
     paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in PATH_TYPES]
@@ -406,8 +494,9 @@ def encode(table: Table) -> bytes:
 
 
 def _xobjects(table: Table, scan: content_ops.Scan) -> list[dict[str, Any]]:
-    """The Form XObjects the page invoked, with the box of what they drew and how often they
-    were invoked; empty when the membership is not known."""
+    """The Form XObjects the page invoked, with the box of what they drew (control points of
+    curves and quads included) and how often they were invoked; empty when the membership is not
+    known."""
     if table.attribution != "exact":
         return []
     cols = table.columns
@@ -416,10 +505,10 @@ def _xobjects(table: Table, scan: content_ops.Scan) -> list[dict[str, Any]]:
         group = cols["xobject"][i]
         if group == 0:
             continue
-        x0, y0, x1, y1 = cols["x0"][i], cols["y0"][i], cols["x1"][i], cols["y1"][i]
-        box = boxes.setdefault(group, [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)])
-        box[0], box[1] = min(box[0], x0, x1), min(box[1], y0, y1)
-        box[2], box[3] = max(box[2], x0, x1), max(box[3], y0, y1)
+        x0, y0, x1, y1 = reuse.extent(cols, i)
+        box = boxes.setdefault(group, [x0, y0, x1, y1])
+        box[0], box[1] = min(box[0], x0), min(box[1], y0)
+        box[2], box[3] = max(box[2], x1), max(box[3], y1)
     return [
         {
             "g": group,
@@ -485,7 +574,8 @@ def extract_page(
     return body, bundle
 
 
-def failed_page(number: int) -> bytes:
+def failed_page(number: int, verdict: str = contract.TOO_COMPLEX) -> bytes:
     """The page JSON of a page that was judged and not read (LLD 3.1.1): the verdict alone, no
-    reason a file could shape."""
-    return _json_bytes({"page_no": number, "failed": contract.TOO_COMPLEX})
+    reason a file could shape. ``too_complex`` is a bound of LLD 3.1.6; ``parse_error`` is a page
+    MuPDF or the extraction itself could not read, so that it does not fail its neighbours."""
+    return _json_bytes({"page_no": number, "failed": verdict})

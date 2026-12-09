@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 from services.ele_parse import content_ops, contract
@@ -34,12 +35,23 @@ DIGEST_CHARS: Final = 16
 _GEOMETRY: Final = ("x0", "y0", "x1", "y1", "cx0", "cy0", "cx1", "cy1")
 
 
+def extent(cols: Mapping[str, Sequence[int]], i: int) -> tuple[int, int, int, int]:
+    """The box of primitive ``i`` in hundredths of a point (x0, y0, x1, y1). A curve and a quad
+    carry four more coordinates (control points, the other two corners): they are inside the box,
+    which is the control polygon's, so it holds the whole curve."""
+    xs = [cols["x0"][i], cols["x1"][i]]
+    ys = [cols["y0"][i], cols["y1"][i]]
+    if cols["kind"][i] in (contract.KIND_CURVE, contract.KIND_QUAD):
+        xs += [cols["cx0"][i], cols["cx1"][i]]
+        ys += [cols["cy0"][i], cols["cy1"][i]]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def _signature(table: primitives.Table, members: list[int]) -> tuple[str, list[int]]:
     """The digest of ``members`` as a shape and its box in hundredths of a point."""
     cols = table.columns
-    xs = [v for i in members for v in (cols["x0"][i], cols["x1"][i])]
-    ys = [v for i in members for v in (cols["y0"][i], cols["y1"][i])]
-    low_x, low_y = min(xs), min(ys)
+    boxes = [extent(cols, i) for i in members]
+    low_x, low_y = min(b[0] for b in boxes), min(b[1] for b in boxes)
     rows = []
     for i in members:
         kind = cols["kind"][i]
@@ -51,7 +63,12 @@ def _signature(table: primitives.Table, members: list[int]) -> tuple[str, list[i
             row.append(round((cols[name][i] - origin) / QUANTUM))
         rows.append(tuple(row))
     digest = hashlib.sha256(repr(rows).encode()).hexdigest()[:DIGEST_CHARS]
-    return digest, [min(xs), min(ys), max(xs), max(ys)]
+    return digest, [
+        low_x,
+        low_y,
+        max(b[2] for b in boxes),
+        max(b[3] for b in boxes),
+    ]
 
 
 def _by_path(table: primitives.Table) -> dict[int, list[int]]:
@@ -96,7 +113,7 @@ def detect(table: primitives.Table, scan: content_ops.Scan | None) -> list[dict[
     for number, ((kind, name, digest), instances) in enumerate(kept[:MAX_GROUPS]):
         groups.append(
             {
-                "g": number,
+                "n": number,
                 "kind": kind,
                 "name": name,
                 "signature": digest,
