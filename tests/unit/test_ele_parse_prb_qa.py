@@ -505,9 +505,6 @@ def test_ac5_strings_that_come_from_the_file_are_cleaned_and_bounded(tmp_path: P
     assert [o["level"] for o in meta["outline"]] == [1, 2, 1]
 
 
-@_bug(
-    3, "a remote go-to link (kind 5, file + page of ANOTHER file) is reported as a goto of this one"
-)
 def test_ac5_a_link_into_another_file_is_not_a_goto_of_this_document(tmp_path: Path) -> None:
     doc = pymupdf.open()
     doc.new_page(width=300, height=200)
@@ -605,7 +602,6 @@ def test_ac6_a_real_child_judges_a_page_past_the_content_cap_and_serves_its_neig
     assert MARKER.encode() not in data
 
 
-@_bug(5, "a content stream whose filter chain trips MuPDF's decompression-bomb guard is a 500")
 def test_ac6_a_decompression_bomb_in_a_filter_chain_is_a_page_verdict_or_a_507(
     stage: Path,
 ) -> None:
@@ -629,7 +625,6 @@ def test_ac6_a_decompression_bomb_in_a_filter_chain_is_a_page_verdict_or_a_507(
     assert _page_json(frames.decode(blob), 1).get("failed") == "too_complex"
 
 
-@_bug(4, "a curve or quad kept whole with coordinates past 2^31 hundredths raises OverflowError")
 def test_ac6_a_curve_with_absurd_control_points_does_not_crash_the_page(tmp_path: Path) -> None:
     doc = pymupdf.open()
     _raw_page(doc, b"10 10 m 30000000 5 20 40000000 50 50 c S")
@@ -653,7 +648,6 @@ def test_ac6_far_away_lines_and_rectangles_are_cut_not_overflowed(tmp_path: Path
     assert all(abs(v) <= 30_000 for name in ("x0", "x1") for v in parsed["cols"][name])
 
 
-@_bug(1, "style interning is a linear search: N distinct styles cost O(N^2)")
 def test_ac6_distinct_styles_are_interned_in_constant_time() -> None:
     table: list[Any] = []
     started = time.process_time()
@@ -663,7 +657,6 @@ def test_ac6_distinct_styles_are_interned_in_constant_time() -> None:
     assert time.process_time() - started < 0.5  # linear: ~10 ms; quadratic: about 2 s
 
 
-@_bug(2, "the 64 MiB decoded-content bound is applied per stream, not to the whole scan")
 def test_ac6_the_scan_reads_at_most_the_decoded_content_budget_in_total(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1036,7 +1029,6 @@ def test_contract_a_bad_content_length_is_a_400_and_never_a_hang(server: Any, le
         conn.close()
 
 
-@_bug(7, "a 15 KB body of '[' passes the 16 KiB check and json.loads raises RecursionError")
 def test_contract_a_deeply_nested_body_is_a_400(server: Any) -> None:
     try:
         status = _call(server[1], "/v1/documents/extract", b"[" * 15_000)[0]

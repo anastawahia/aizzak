@@ -249,7 +249,7 @@ def test_ac3_the_scan_counts_what_mupdf_returns_or_says_nothing(tmp_path: Path) 
     paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES]
     assert scan.paints == len(paths) == 3 and content_ops.trusted(scan, 3)
     assert not content_ops.trusted(scan, 4)
-    tight = content_ops.scan_page(doc, page, content_ops.ScanBudget(max_operands=3))
+    tight = content_ops.scan_page(doc, page, content_ops.ScanBudget(max_tokens=3))
     assert not content_ops.trusted(tight, 3)  # a scan that ran out of budget never matches
 
 
@@ -675,10 +675,14 @@ def test_ac6_a_page_past_the_element_budget_is_too_complex_before_the_call(
     assert caught.value.reason == "elements"
 
 
-def test_ac6_the_elements_mupdf_returned_are_checked_too(tmp_path: Path) -> None:
+def test_ac6_the_elements_mupdf_returned_are_checked_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     doc = pymupdf.open(str(_heavy_pdf(tmp_path)))
-    # the scan gives up early (operand budget) so only the returned elements can say "too many"
-    budget = primitives.ExtractBudget(scan=content_ops.ScanBudget(max_operands=5, max_elements=100))
+    # a scan that counted nothing (as for a page it could not follow): only the elements MuPDF
+    # returned can say "too many"
+    monkeypatch.setattr(content_ops, "scan_page", lambda *_a: content_ops.Scan())
+    budget = primitives.ExtractBudget(scan=content_ops.ScanBudget(max_elements=100))
     with pytest.raises(primitives.TooComplex) as caught:
         primitives.build(doc, doc[0], budget)
     assert caught.value.reason == "elements"
