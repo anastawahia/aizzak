@@ -30,6 +30,12 @@ What it does, in order:
   bigrams against a frequency list is not built: no list under a permitted licence is available
   (``INC2-R-9``); it is stated as "not measured" in M-29.
 
+Caps (each cut is named in ``stats.truncated``, never silent): ``lines`` (more than 1,500 lines),
+``spans`` (a page of at most 10,000 span entries: the lines that would pass it are dropped),
+``chars`` (spans' characters beyond 20,000 lose their boxes), ``line_chars`` (likewise for the
+characters of ``lines``), ``line_text`` (a line text cut at 4,096 characters) and ``overlaps``
+(the overlap pass spent its comparisons, or more than 512 pairs). A lone surrogate becomes U+FFFD.
+
 Line geometry. ``angle`` is the direction of the text in degrees, counter-clockwise as the page
 is shown, in [0, 360). ``box`` is the axis-aligned box; ``quad`` is the oriented box (start-top,
 end-top, end-bottom, start-bottom) of height ``size``: 0.8 above the baseline, 0.2 below.
@@ -48,8 +54,11 @@ from typing import Any, Final
 
 from services.ele_parse import contract
 
-MAX_SPAN_CHARS: Final = 20_000  # characters carried with their boxes
+MAX_SPAN_CHARS: Final = 20_000  # characters carried with their boxes (spans, and apart, lines)
+MAX_SPANS: Final = 10_000  # span entries of one page
 MAX_LINES: Final = 1_500
+MAX_OVERLAP_WORK: Final = 2_000_000  # comparisons the overlap pass may make on one page
+MAX_OVERLAP_FOUND: Final = 5_000  # overlapping pairs it keeps before it stops looking
 MAX_REGIONS: Final = 64
 MAX_OVERLAPS: Final = 512
 OVERLAY_EM: Final = 0.3
@@ -116,6 +125,10 @@ class Joined:
     chars: list[Char] = field(default_factory=list)
     box: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     bad: int = 0
+    text_cut: bool = False  # the text was longer than ``MAX_TEXT_CHARS``
+    by_x: list[Char] = field(default_factory=list)  # the overlap index: chars by ``x0``
+    x0s: list[float] = field(default_factory=list)
+    widest: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +227,14 @@ def font_table(fonts: list[FontInfo], used_cjk: set[str]) -> list[dict[str, Any]
 
 
 # ------------------------------------------------------------------------------------ reading
+def _no_surrogates(text: str) -> str:
+    """A lone surrogate (a ToUnicode map can name one) is not text any UTF-8 consumer accepts:
+    it becomes U+FFFD, which the garbled-region test counts as unmapped."""
+    if text.isascii() or all(unicodedata.category(c) != "Cs" for c in text):
+        return text
+    return "".join("\ufffd" if unicodedata.category(c) == "Cs" else c for c in text)
+
+
 def _read_span(raw: dict[str, Any], dx: float, dy: float, wmode: int, m: Any) -> Span:
     span = Span(
         font=_norm(str(raw.get("font", ""))),
@@ -229,7 +250,7 @@ def _read_span(raw: dict[str, Any], dx: float, dy: float, wmode: int, m: Any) ->
         ox, oy = _apply(m, *char["origin"])
         span.chars.append(
             Char(
-                c=str(char["c"]),
+                c=_no_surrogates(str(char["c"])),
                 x0=min(p[0] for p in corners),
                 y0=min(p[1] for p in corners),
                 x1=max(p[0] for p in corners),
@@ -418,7 +439,9 @@ def _joined(run: list[tuple[int, list[Span]]]) -> Joined:
         text.append(piece)
         gap_end = stop
         joined.chars.extend(c for s in line for c in s.chars)
-    joined.text = "".join(text)[:MAX_TEXT_CHARS]
+    full = "".join(text)
+    joined.text = full[:MAX_TEXT_CHARS]
+    joined.text_cut = len(full) > MAX_TEXT_CHARS
     joined.box = (
         min(c.x0 for c in joined.chars),
         min(c.y0 for c in joined.chars),
@@ -514,38 +537,108 @@ def _overlap_area(a: Char, b: Char) -> float:
     return width * height if width > 0 and height > 0 else 0.0
 
 
-def _crossed(a: Joined, b: Joined) -> bool:
-    for ca in a.chars:
-        for cb in b.chars:
+class _OutOfWork(Exception):
+    """The overlap pass spent its comparisons."""
+
+
+@dataclass(slots=True)
+class _Work:
+    left: int
+
+    def spend(self, amount: int = 1) -> None:
+        self.left -= amount
+        if self.left < 0:
+            raise _OutOfWork
+
+
+def _index(joined: Joined) -> None:
+    """Order the characters of ``joined`` by ``x0``, once, for the overlap search."""
+    joined.by_x = sorted(joined.chars, key=lambda c: c.x0)
+    joined.x0s = [c.x0 for c in joined.by_x]
+    joined.widest = max((c.x1 - c.x0 for c in joined.chars), default=0.0)
+
+
+def _first_at_least(values: list[float], bound: float) -> int:
+    """Index of the first of the ascending ``values`` that is >= ``bound`` (``bisect_left``)."""
+    low, high = 0, len(values)
+    while low < high:
+        middle = (low + high) // 2
+        if values[middle] < bound:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+def _first_above(values: list[float], bound: float) -> int:
+    """Index of the first of the ascending ``values`` that is > ``bound`` (``bisect_right``)."""
+    low, high = 0, len(values)
+    while low < high:
+        middle = (low + high) // 2
+        if values[middle] <= bound:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+def _crossed(a: Joined, b: Joined, work: _Work) -> bool:
+    """True when a character of ``a`` and one of ``b`` overlap by a quarter of the smaller's area.
+    The shorter line is walked and the other searched by ``x0`` (the candidates start no more
+    than ``widest`` before the character ends), every step paid for from ``work``."""
+    small, big = (a, b) if len(a.chars) <= len(b.chars) else (b, a)
+    for ca in small.chars:
+        work.spend()
+        low = _first_at_least(big.x0s, ca.x0 - big.widest)
+        high = _first_above(big.x0s, ca.x1)
+        work.spend(high - low)
+        for cb in big.by_x[low:high]:
             area = _overlap_area(ca, cb)
-            small = min((ca.x1 - ca.x0) * (ca.y1 - ca.y0), (cb.x1 - cb.x0) * (cb.y1 - cb.y0))
-            if area > 0 and area >= OVERLAP_MIN_AREA * small:
+            small_area = min((ca.x1 - ca.x0) * (ca.y1 - ca.y0), (cb.x1 - cb.x0) * (cb.y1 - cb.y0))
+            if area > 0 and area >= OVERLAP_MIN_AREA * small_area:
                 return True
     return False
 
 
-def _overlaps(lines: list[Joined]) -> list[dict[str, Any]]:
+def _overlaps(lines: list[Joined]) -> tuple[list[dict[str, Any]], bool]:
+    """The overlapping pairs of ``lines`` (the caller passes at most ``MAX_LINES``) and whether
+    the list is cut short: the pass has a budget of comparisons for the page, and keeps at most
+    ``MAX_OVERLAP_FOUND`` pairs, at most ``MAX_OVERLAPS`` of which leave."""
     found: list[dict[str, Any]] = []
+    work = _Work(MAX_OVERLAP_WORK)
+    cut = False
     order = sorted(range(len(lines)), key=lambda i: lines[i].box[0])
-    for position, i in enumerate(order):
-        a = lines[i]
-        for j in order[position + 1 :]:
-            b = lines[j]
-            if b.box[0] > a.box[2]:
-                break
-            low_y, high_y = max(a.box[1], b.box[1]), min(a.box[3], b.box[3])
-            if low_y >= high_y or not _crossed(a, b):
-                continue
-            first, second = sorted((i, j))
-            box = [
-                _round(max(a.box[0], b.box[0])),
-                _round(low_y),
-                _round(min(a.box[2], b.box[2])),
-                _round(high_y),
-            ]
-            found.append({"a": first, "b": second, "box": box})
+    try:
+        for position, i in enumerate(order):
+            a = lines[i]
+            for j in order[position + 1 :]:
+                work.spend()
+                b = lines[j]
+                if b.box[0] > a.box[2]:
+                    break
+                low_y, high_y = max(a.box[1], b.box[1]), min(a.box[3], b.box[3])
+                if low_y >= high_y:
+                    continue
+                if not a.by_x:
+                    _index(a)
+                if not b.by_x:
+                    _index(b)
+                if not _crossed(a, b, work):
+                    continue
+                first, second = sorted((i, j))
+                box = [
+                    _round(max(a.box[0], b.box[0])),
+                    _round(low_y),
+                    _round(min(a.box[2], b.box[2])),
+                    _round(high_y),
+                ]
+                found.append({"a": first, "b": second, "box": box})
+                if len(found) >= MAX_OVERLAP_FOUND:
+                    raise _OutOfWork
+    except _OutOfWork:
+        cut = True
     found.sort(key=lambda o: (o["a"], o["b"]))
-    return found[:MAX_OVERLAPS]
+    return found[:MAX_OVERLAPS], cut or len(found) > MAX_OVERLAPS
 
 
 def _hex(color: int) -> str:
@@ -578,11 +671,13 @@ def _quad(joined: Joined, ux: float, uy: float, start: float, end: float) -> lis
     return out
 
 
-def _line_json(index: int, joined: Joined, span_ids: list[int]) -> dict[str, Any]:
+def _line_json(
+    index: int, joined: Joined, span_ids: list[int], with_chars: bool = True
+) -> dict[str, Any]:
     ux, uy, start, end = _line_axes(joined)
     angle = math.degrees(math.atan2(-joined.dy, joined.dx)) % FULL_TURN
     chars = []
-    for c in joined.chars:
+    for c in joined.chars if with_chars else ():
         values = [
             x * ux + y * uy for x, y in ((c.x0, c.y0), (c.x1, c.y1), (c.x0, c.y1), (c.x1, c.y0))
         ]
@@ -658,12 +753,20 @@ def from_rawdict(raw: dict[str, Any], matrix: Any, fonts: list[FontInfo]) -> Tex
             cleaned.append(kept)
     suspect = _suspect_names(fonts)
     lines, result.garbled, result.garbled_chars = _pass_garbled(_joined_lines(cleaned), suspect)
-    result.overlaps = _overlaps(lines)
+    kept_lines = lines[:MAX_LINES]
+    result.overlaps, overlaps_cut = _overlaps(kept_lines)
+    if overlaps_cut:
+        result.truncated.append("overlaps")
     font_ids: dict[str, int] = {}
     for position, font in enumerate(fonts):
         font_ids.setdefault(font.name, position)
-    budget = MAX_SPAN_CHARS
-    for index, joined in enumerate(lines[:MAX_LINES]):
+    budget = MAX_SPAN_CHARS  # characters carried with boxes: spans' and lines', each its own
+    line_budget = MAX_SPAN_CHARS
+    emitted = 0
+    for index, joined in enumerate(kept_lines):
+        if len(result.spans) + len(joined.spans) > MAX_SPANS:
+            result.truncated.append("spans")
+            break
         ids = []
         for span in joined.spans:
             with_chars = len(span.chars) <= budget
@@ -672,10 +775,17 @@ def from_rawdict(raw: dict[str, Any], matrix: Any, fonts: list[FontInfo]) -> Tex
                 result.truncated.append("chars")
             ids.append(len(result.spans))
             result.spans.append(_span_json(len(result.spans), span, font_ids, suspect, with_chars))
-        result.lines.append(_line_json(index, joined, ids))
+        line_chars = len(joined.chars) <= line_budget
+        line_budget -= len(joined.chars) if line_chars else 0
+        if not line_chars and "line_chars" not in result.truncated:
+            result.truncated.append("line_chars")
+        if joined.text_cut and "line_text" not in result.truncated:
+            result.truncated.append("line_text")
+        result.lines.append(_line_json(index, joined, ids, line_chars))
+        emitted += 1
     if len(lines) > MAX_LINES:
         result.truncated.append("lines")
-    result.overlaps = [o for o in result.overlaps if o["a"] < MAX_LINES and o["b"] < MAX_LINES]
+    result.overlaps = [o for o in result.overlaps if o["a"] < emitted and o["b"] < emitted]
     cjk = {s.font for j in lines for s in j.spans if any(_in(ord(c.c[0]), _CJK) for c in s.chars)}
     result.fonts = font_table(fonts, cjk)
     return result
