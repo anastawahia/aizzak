@@ -47,12 +47,20 @@ promise a width, so the code does):
 * ``xobject`` and ``mc`` index the ``groups`` table (0 = none); both are 0 on every row, and the
   page JSON says ``attribution: "unavailable"``, when the scan could not vouch for the membership.
 
-Tables: ``styles`` ([width, stroke rgb or -1, fill rgb or -1, dash, cap, join, opacity] per
-style), ``layers`` (OCG names, index 0 is "none" = ""), ``groups`` ([kind, path] pairs, index 0 is
-"none"). ``kind`` is "x" (Form XObject path) or "m" (marked-content path). A ``path`` joins the
-names of the forms (or tags) from the outermost to the innermost with ``/``; a name never holds
-a ``/`` itself (it was replaced by U+2215) and has been through ``contract.clean``. A form invoked
-inside ``BDC ... EMC`` carries that tag in its marked-content path.
+Tables: ``styles`` (one row per distinct style, ``[width, stroke, fill, dash, cap, join,
+opacity]``: ``width`` the line width in points rounded to 4 decimals, 0.0 when the path is not
+stroked; ``stroke`` and ``fill`` a colour as a 24-bit RGB integer ``(red << 16) | (green << 8) |
+blue`` with each channel 0..255, a gray or CMYK colour converted to it, and -1 for "no such
+paint"; ``dash`` PyMuPDF dash text, ``"[ a b ] p"`` (dash array in points, then the phase), ``""``
+for a solid line, cleaned and cut to 64 characters; ``cap`` and ``join`` the PDF line cap and
+join numbers (cap 0 butt, 1 round, 2 square; join 0 miter, 1 round, 2 bevel); ``opacity`` the
+stroke opacity of a path that is stroked (``s``, ``fs``) and the fill opacity of one that is only
+filled (``f``), 0..1 rounded to 4 decimals), ``layers`` (OCG names, index 0 is "none" = ""),
+``groups`` ([kind, path] pairs, index 0 is "none"). ``kind`` is "x" (Form XObject path) or "m"
+(marked-content path). A ``path`` joins the names of the forms (or tags) from the outermost to
+the innermost with ``/``; a name never holds a ``/`` itself (it was replaced by U+2215) and has
+been through ``contract.clean``. A form invoked inside ``BDC ... EMC`` carries that tag in its
+marked-content path.
 
 Two indexes of the page JSON are NOT the same number: ``xobjects[].g`` is the row of the bundle's
 ``groups`` table (kind "x"); ``groups[].n`` (reuse groups, ``reuse.py``) is the position of the
@@ -98,6 +106,17 @@ RGB_MAX: Final = 255
 GRAY_LEN: Final = 1
 CMYK_LEN: Final = 4
 PATH_TYPES: Final = frozenset({"f", "s", "fs"})
+_STYLE_KEYS: Final = (
+    "type",
+    "width",
+    "color",
+    "fill",
+    "dashes",
+    "lineCap",
+    "lineJoin",
+    "stroke_opacity",
+    "fill_opacity",
+)
 
 
 # (name, array typecode): the column order of the bundle
@@ -169,14 +188,20 @@ class Table:
         default_factory=lambda: {name: array(code) for name, code in COLUMNS}
     )
     owner: array[int] = field(default_factory=lambda: array("I"))  # path index, not serialised
-    styles: list[list[Any]] = field(default_factory=Interned)
-    layers: list[str] = field(default_factory=lambda: Interned([""]))
+    styles: Interned = field(default_factory=Interned)
+    layers: Interned = field(default_factory=lambda: Interned([""]))
     groups: list[list[str]] = field(default_factory=lambda: [["", ""]])
     attribution: str = "unavailable"
+    styles_seen: dict[Any, int] = field(default_factory=dict)  # raw path style -> its row
+    layers_seen: dict[str, int] = field(default_factory=dict)  # raw layer name -> its row
+    pushers: tuple[Any, ...] = field(init=False)  # the ``append`` of each column, in order
+
+    def __post_init__(self) -> None:
+        self.pushers = tuple(self.columns[name].append for name, _code in COLUMNS)
 
     @property
     def count(self) -> int:
-        return len(self.columns["kind"])
+        return len(self.owner)
 
 
 def _rgb(color: Any) -> int:
@@ -264,7 +289,7 @@ Shape = tuple[int, list[Point], int]
 
 def _line_shape(item: Any, m: Matrix6, box: Box) -> Shape | None:
     a, b = _move(m, item[1]), _move(m, item[2])
-    bounds = _bounds([a, b])
+    bounds = (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
     if _apart(bounds, box):
         return None
     if _inside(bounds, box):
@@ -317,38 +342,23 @@ def _shape(item: Any, m: Matrix6, box: Box) -> Shape | None:
     return _other_shape(item, m, box)
 
 
-_PLAIN_INDEXES: dict[int, tuple[list[Any], dict[Any, int]]] = {}
-_PLAIN_INDEXES_MAX: Final = 4
-
-
-def _intern(table: list[Any], value: Any) -> int:
-    """The position of ``value`` in ``table``, appended when it is new. A hash index (the
-    ``Interned`` table's own, or for a plain list a small identity-keyed one) keeps N distinct
-    values at O(N), not O(N squared)."""
-    if isinstance(table, Interned):
-        index = table.lookup
-    else:
-        entry = _PLAIN_INDEXES.get(id(table))
-        if entry is None or entry[0] is not table or len(entry[1]) != len(table):
-            if len(_PLAIN_INDEXES) >= _PLAIN_INDEXES_MAX:
-                _PLAIN_INDEXES.clear()
-            entry = (table, {_key(v): i for i, v in enumerate(table)})
-            _PLAIN_INDEXES[id(table)] = entry
-        index = entry[1]
+def _intern(table: Interned, value: Any) -> int:
+    """The position of ``value`` in ``table``, appended when it is new. The table's own hash
+    index keeps N distinct values at O(N), not O(N squared)."""
     key = _key(value)
-    found = index.get(key)
+    found = table.lookup.get(key)
     if found is not None:
         return found
     if len(table) >= MAX_TABLE:
         raise TooComplex("table")
     table.append(value)
-    index[key] = len(table) - 1
+    table.lookup[key] = len(table) - 1
     return len(table) - 1
 
 
-def _push(table: Table, row: dict[str, int], owner: int) -> None:
-    for name, _code in COLUMNS:
-        table.columns[name].append(row.get(name, 0))
+def _push(table: Table, row: tuple[int, ...], owner: int) -> None:
+    for append, value in zip(table.pushers, row, strict=True):
+        append(value)
     table.owner.append(owner)
 
 
@@ -356,6 +366,8 @@ def _hundredths(value: float) -> tuple[int, bool]:
     """``value`` in hundredths of a point as an i32 and whether it had to be clamped (a coordinate
     past 2.1e7 pt, or not a number, cannot be carried: it is held at the edge of the range)."""
     scaled = value * HUNDREDTHS
+    if I32_MIN < scaled < I32_MAX:
+        return round(scaled), False
     if math.isnan(scaled):
         return 0, True
     if scaled >= I32_MAX:
@@ -374,22 +386,30 @@ class _View:
     scan: content_ops.Scan | None
 
 
+_PathValues = tuple[int, int, int, int, int, int]  # seq, style, layer, xobject, mc, flags
+
+
 def _row(
-    path_row: dict[str, int], tag: int, number: int, points: list[Point], flags: int
-) -> dict[str, int]:
-    row = {**path_row, "kind": tag, "item": number, "flags": path_row["flags"] | flags}
-    corners = (("x0", "y0"), ("x1", "y1"), ("cx0", "cy0"), ("cx1", "cy1"))
-    for names, point in zip(corners, points, strict=False):
-        row[names[0]], held_x = _hundredths(point[0])
-        row[names[1]], held_y = _hundredths(point[1])
+    path: _PathValues, tag: int, number: int, points: list[Point], flags: int
+) -> tuple[int, ...]:
+    """One row of the table, in ``COLUMNS`` order."""
+    seq, style, layer, xobject, mc, path_flags = path
+    corners = [0] * 8
+    for position, point in enumerate(points[:4]):
+        x, y = point[0] * HUNDREDTHS, point[1] * HUNDREDTHS
+        if I32_MIN < x < I32_MAX and I32_MIN < y < I32_MAX:  # the common case, no clamping
+            corners[2 * position], corners[2 * position + 1] = round(x), round(y)
+            continue
+        corners[2 * position], held_x = _hundredths(point[0])
+        corners[2 * position + 1], held_y = _hundredths(point[1])
         if held_x or held_y:
-            row["flags"] |= FLAG_CLIPPED
-    return row
+            flags |= FLAG_CLIPPED
+    return (tag, seq, number, *corners, style, layer, xobject, mc, 0, path_flags | flags)
 
 
-def _closed_marker(path_row: dict[str, int], number: int, bounds: list[Point]) -> dict[str, int]:
+def _closed_marker(path: _PathValues, number: int, bounds: list[Point]) -> tuple[int, ...]:
     low_x, low_y, high_x, high_y = _bounds(bounds)
-    return _row(path_row, KIND_CLOSED, number, [(low_x, low_y), (high_x, high_y)], 0)
+    return _row(path, KIND_CLOSED, number, [(low_x, low_y), (high_x, high_y)], 0)
 
 
 def _is_closed(items: Any) -> bool:
@@ -401,20 +421,40 @@ def _is_closed(items: Any) -> bool:
     return bool(abs(first[0] - last[0]) < CLOSE_EPSILON and abs(first[1] - last[1]) < CLOSE_EPSILON)
 
 
+def _style_index(table: Table, path: dict[str, Any]) -> int:
+    """The row of the path style; equal raw styles (the common case) are looked up."""
+    raw = tuple(map(path.get, _STYLE_KEYS))
+    try:
+        known = table.styles_seen.get(raw)
+    except TypeError:  # an unhashable value: build it the long way
+        return _intern(table.styles, _style(path))
+    if known is None:
+        known = table.styles_seen[raw] = _intern(table.styles, _style(path))
+    return known
+
+
+def _layer_index(table: Table, raw: Any) -> int:
+    if not raw:
+        return 0
+    known = table.layers_seen.get(raw)
+    if known is None:
+        name = contract.clean(raw, MAX_NAME_CHARS)
+        known = table.layers_seen[raw] = _intern(table.layers, name) if name else 0
+    return known
+
+
 def _emit(table: Table, path: dict[str, Any], index: int, view: _View) -> None:
-    style_index = _intern(table.styles, _style(path))
-    layer = contract.clean(path.get("layer") or "", MAX_NAME_CHARS)
     kind = str(path.get("type", ""))
     flags = (FLAG_FILL if "f" in kind else 0) | (FLAG_STROKE if "s" in kind else 0)
     flags |= FLAG_EVEN_ODD if path.get("even_odd") else 0
-    path_row = {
-        "seq": int(path.get("seqno", 0)),
-        "style": style_index,
-        "layer": _intern(table.layers, layer) if layer else 0,
-        "xobject": view.scan.x[index] if view.scan else 0,
-        "mc": view.scan.m[index] if view.scan else 0,
-        "flags": flags,
-    }
+    values: _PathValues = (
+        int(path.get("seqno", 0)),
+        _style_index(table, path),
+        _layer_index(table, path.get("layer")),
+        view.scan.x[index] if view.scan else 0,
+        view.scan.m[index] if view.scan else 0,
+        flags,
+    )
     items = path.get("items", ())
     bounds: list[Point] = []
     for number, item in enumerate(items):
@@ -423,9 +463,9 @@ def _emit(table: Table, path: dict[str, Any], index: int, view: _View) -> None:
             continue
         tag, points, clipped = shape
         bounds.extend(points)
-        _push(table, _row(path_row, tag, number, points, clipped), index)
+        _push(table, _row(values, tag, number, points, clipped), index)
     if bounds and (path.get("closePath") or _is_closed(items)):
-        _push(table, _closed_marker(path_row, len(items), bounds), index)
+        _push(table, _closed_marker(values, len(items), bounds), index)
 
 
 def build(document: Any, page: Any, budget: ExtractBudget) -> tuple[Table, content_ops.Scan]:
