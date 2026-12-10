@@ -134,12 +134,21 @@ def _page_argument(text: str) -> int:
 
 
 def _write_part(out: Path, name: str, data: bytes) -> None:
-    """Write one part under ``out``; a symbolic link in the way is refused, never followed."""
-    target = out / name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.parent != out and target.parent.is_symlink():  # ``out`` itself is the operator's
-        raise OSError("a directory under the output is a symbolic link")
-    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    """Write one part under ``out``. Every directory of its name below ``out`` is checked before
+    it is entered, and the file is opened without following a link: a symbolic link anywhere
+    in the way is refused, never followed (``out`` itself is the operator's choice)."""
+    segments = name.split("/")
+    if not name or name.startswith("/") or any(part in ("", ".", "..") for part in segments):
+        raise OSError("a part name is not a plain relative path")
+    directory = out
+    for segment in segments[:-1]:
+        directory = directory / segment
+        if directory.is_symlink():
+            raise OSError("a directory under the output is a symbolic link")
+        directory.mkdir(exist_ok=True)
+    descriptor = os.open(
+        directory / segments[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644
+    )
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
 
