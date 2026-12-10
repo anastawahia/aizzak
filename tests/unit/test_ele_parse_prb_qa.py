@@ -649,7 +649,7 @@ def test_ac6_far_away_lines_and_rectangles_are_cut_not_overflowed(tmp_path: Path
 
 
 def test_ac6_distinct_styles_are_interned_in_constant_time() -> None:
-    table: list[Any] = []
+    table = primitives.Interned()
     started = time.process_time()
     for i in range(20_000):
         primitives._intern(table, [round(0.001 + i * 0.0001, 4), 0, -1, "[] 0", 0, 0, 1.0])

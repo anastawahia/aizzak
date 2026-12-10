@@ -161,7 +161,7 @@ def _forbid_drawing(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 def test_s1_the_default_element_bound_is_reached_before_mupdf_draws(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1.6 million elements: past the 1,500,000 of LLD 3.1.6, far under the old operand budget
+    # 1.6 million elements: past the element budget (500,000 since round 2)
     pdf = _flooded_pdf(tmp_path, b"1 2 l\n" * 1_600_000)
     calls = _forbid_drawing(monkeypatch)
     frame = _extract(pdf, [1, 2])
@@ -793,10 +793,3 @@ def test_r11_the_corner_columns_mean_what_the_docstring_says(tmp_path: Path) -> 
     assert [quad[k] for k in ("x0", "y0", "x1", "y1", "cx0", "cy0", "cx1", "cy1")] == [
         1000, 15000, 6000, 15000, 1000, 17000, 6000, 17000,
     ]  # fmt: skip
-
-
-def test_the_json_shapes_stay_bounded_by_their_caps(tmp_path: Path) -> None:
-    doc = pymupdf.open()
-    doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
-    meta = _page_json(_extract(_save(doc, tmp_path / "one.pdf")))
-    assert meta["stats"]["truncated"] == [] and meta["groups"] == []

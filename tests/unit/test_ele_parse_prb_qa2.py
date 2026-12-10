@@ -237,7 +237,6 @@ def test_qa_a_name_with_an_escaped_slash_is_one_name_and_exact(tmp_path: Path) -
 
 
 # ------------------------------------------------------------------------------ new defects
-@_bug(8, "a name with non-ASCII bytes (UTF-8 escaped) is read as latin-1: the form is not found")
 def test_qa8_a_form_named_with_utf8_bytes_is_followed(tmp_path: Path) -> None:
     doc = pymupdf.open()
     page = _raw_page(doc, b"/#E5#9B#BE Do")
