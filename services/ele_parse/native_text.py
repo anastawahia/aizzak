@@ -34,7 +34,10 @@ Caps (each cut is named in ``stats.truncated``, never silent): ``lines`` (more t
 ``spans`` (a page of at most 10,000 span entries: the lines that would pass it are dropped),
 ``chars`` (spans' characters beyond 20,000 lose their boxes), ``line_chars`` (likewise for the
 characters of ``lines``), ``line_text`` (a line text cut at 4,096 characters) and ``overlaps``
-(the overlap pass spent its comparisons, or more than 512 pairs). A lone surrogate becomes U+FFFD.
+(the overlap pass spent its comparisons, or more than 512 pairs), ``chars_raw`` (more than
+200,000 characters on the page: the rest are not read) and ``overlay`` (the doubled-character
+pass spent its comparisons: the characters after that point are kept as they are). A lone
+surrogate becomes U+FFFD.
 
 Line geometry. ``angle`` is the direction of the text in degrees, counter-clockwise as the page
 is shown, in [0, 360). ``box`` is the axis-aligned box; ``quad`` is the oriented box (start-top,
@@ -58,6 +61,9 @@ MAX_SPAN_CHARS: Final = 20_000  # characters carried with their boxes (spans, an
 MAX_SPANS: Final = 10_000  # span entries of one page
 MAX_LINES: Final = 1_500
 MAX_OVERLAP_WORK: Final = 2_000_000  # comparisons the overlap pass may make on one page
+MAX_OVERLAY_WORK: Final = 2_000_000  # comparisons of the doubled-character pass on one page
+MAX_RAW_CHARS: Final = 200_000  # characters read from MuPDF's raw text before any pass runs
+MIN_OVERLAY_CELL: Final = 1e-3  # pt: the grid of the doubled-character pass is never finer
 MAX_OVERLAP_FOUND: Final = 5_000  # overlapping pairs it keeps before it stops looking
 MAX_REGIONS: Final = 64
 MAX_OVERLAPS: Final = 512
@@ -235,7 +241,7 @@ def _no_surrogates(text: str) -> str:
     return "".join("\ufffd" if unicodedata.category(c) == "Cs" else c for c in text)
 
 
-def _read_span(raw: dict[str, Any], dx: float, dy: float, wmode: int, m: Any) -> Span:
+def _read_span(raw: dict[str, Any], dx: float, dy: float, wmode: int, m: Any, limit: int) -> Span:
     span = Span(
         font=_norm(str(raw.get("font", ""))),
         size=float(raw.get("size", 0.0)),
@@ -244,7 +250,7 @@ def _read_span(raw: dict[str, Any], dx: float, dy: float, wmode: int, m: Any) ->
         dx=dx,
         dy=dy,
     )
-    for char in raw.get("chars", ()):
+    for char in raw.get("chars", ())[: max(limit, 0)]:
         x0, y0, x1, y1 = char["bbox"]
         corners = [_apply(m, x, y) for x in (x0, x1) for y in (y0, y1)]
         ox, oy = _apply(m, *char["origin"])
@@ -262,20 +268,36 @@ def _read_span(raw: dict[str, Any], dx: float, dy: float, wmode: int, m: Any) ->
     return span
 
 
-def _read(raw: dict[str, Any], m: Any) -> list[list[Span]]:
-    """Raw lines as lists of spans, directions moved to displayed space."""
+def _read_bounded(raw: dict[str, Any], m: Any) -> tuple[list[list[Span]], bool]:
+    """Raw lines as lists of spans, directions moved to displayed space, and whether the read
+    stopped at ``MAX_RAW_CHARS`` characters (the rest of the page's text is not read)."""
     lines: list[list[Span]] = []
+    left = MAX_RAW_CHARS
+    cut = False
     for block in raw.get("blocks", ()):
         if block.get("type", 0) != 0:
             continue
         for line in block.get("lines", ()):
+            if left <= 0:
+                return lines, True
             dx, dy = line.get("dir", (1.0, 0.0))
             dx, dy = _apply((m[0], m[1], m[2], m[3], 0.0, 0.0), dx, dy)
             wmode = int(line.get("wmode", 0))
-            spans = [_read_span(s, dx, dy, wmode, m) for s in line.get("spans", ())]
+            spans = []
+            for raw_span in line.get("spans", ()):
+                if len(raw_span.get("chars", ())) > left:
+                    cut = True
+                span = _read_span(raw_span, dx, dy, wmode, m, left)
+                left -= len(span.chars)
+                spans.append(span)
             if any(s.chars for s in spans):
                 lines.append(spans)
-    return lines
+    return lines, cut
+
+
+def _read(raw: dict[str, Any], m: Any) -> list[list[Span]]:
+    """Raw lines as lists of spans (see ``_read_bounded``)."""
+    return _read_bounded(raw, m)[0]
 
 
 def _reading(span: Span) -> tuple[float, float]:
@@ -284,29 +306,39 @@ def _reading(span: Span) -> tuple[float, float]:
     return (span.dx, span.dy) if span.wmode == 0 else (-span.dy, span.dx)
 
 
-def _drop_overlay(lines: list[list[Span]]) -> None:
+def _drop_overlay(lines: list[list[Span]]) -> bool:
     """A character with the same code as an earlier one at almost the same origin is that
-    character drawn twice (simulated bold): the later copy goes."""
+    character drawn twice (simulated bold): the later copy goes. The grid is never finer than
+    ``MIN_OVERLAY_CELL`` and the comparisons are bounded (``MAX_OVERLAY_WORK``): True when they
+    ran out, the characters after that point stay as they are."""
     seen: dict[tuple[str, int, int], list[tuple[float, float]]] = {}
-    for spans in lines:
-        for span in spans:
-            reach = OVERLAY_EM * span.size
-            cell = max(reach, 0.5)
-            kept: list[Char] = []
-            for char in span.chars:
-                gx, gy = int(char.ox // cell), int(char.oy // cell)
-                near = [
-                    origin
-                    for dx in (-1, 0, 1)
-                    for dy in (-1, 0, 1)
-                    for origin in seen.get((char.c, gx + dx, gy + dy), ())
-                    if math.hypot(origin[0] - char.ox, origin[1] - char.oy) <= reach
-                ]
-                if near and char.c not in _SPACES:
-                    continue
-                seen.setdefault((char.c, gx, gy), []).append((char.ox, char.oy))
-                kept.append(char)
-            span.chars = kept
+    work = _Work(MAX_OVERLAY_WORK)
+    try:
+        for spans in lines:
+            for span in spans:
+                reach = OVERLAY_EM * span.size
+                cell = max(reach, MIN_OVERLAY_CELL)
+                kept: list[Char] = []
+                for char in span.chars:
+                    gx, gy = int(char.ox // cell), int(char.oy // cell)
+                    near = False
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            origins = seen.get((char.c, gx + dx, gy + dy))
+                            if origins:
+                                work.spend(len(origins))
+                                near = near or any(
+                                    math.hypot(o[0] - char.ox, o[1] - char.oy) <= reach
+                                    for o in origins
+                                )
+                    if near and char.c not in _SPACES:
+                        continue
+                    seen.setdefault((char.c, gx, gy), []).append((char.ox, char.oy))
+                    kept.append(char)
+                span.chars = kept
+    except _OutOfWork:
+        return True
+    return False
 
 
 def _strip_hidden(lines: list[list[Span]]) -> int:
@@ -730,6 +762,24 @@ def _span_json(
     }
 
 
+def _cleaned(raw: dict[str, Any], m: Any, result: TextResult) -> list[list[Span]]:
+    """The raw lines read (at most ``MAX_RAW_CHARS`` characters), stripped of hidden characters
+    and of doubled ones, each line in logical order; the cuts are named in ``result``."""
+    raw_lines, raw_cut = _read_bounded(raw, m)
+    if raw_cut:
+        result.truncated.append("chars_raw")
+    result.hidden = _strip_hidden(raw_lines)
+    if _drop_overlay(raw_lines):
+        result.truncated.append("overlay")
+    cleaned = []
+    for spans in raw_lines:
+        kept = [s for s in spans if s.chars]
+        if kept:
+            _orient(kept)
+            cleaned.append(kept)
+    return cleaned
+
+
 def from_rawdict(raw: dict[str, Any], matrix: Any, fonts: list[FontInfo]) -> TextResult:
     """The text of a page: ``raw`` is ``page.get_text("rawdict")``, ``matrix`` the page's
     ``rotation_matrix`` and ``fonts`` its ``font_infos``."""
@@ -741,16 +791,8 @@ def from_rawdict(raw: dict[str, Any], matrix: Any, fonts: list[FontInfo]) -> Tex
         float(matrix.e),
         float(matrix.f),
     )
-    raw_lines = _read(raw, m)
     result = TextResult()
-    result.hidden = _strip_hidden(raw_lines)
-    _drop_overlay(raw_lines)
-    cleaned = []
-    for spans in raw_lines:
-        kept = [s for s in spans if s.chars]
-        if kept:
-            _orient(kept)
-            cleaned.append(kept)
+    cleaned = _cleaned(raw, m, result)
     suspect = _suspect_names(fonts)
     lines, result.garbled, result.garbled_chars = _pass_garbled(_joined_lines(cleaned), suspect)
     kept_lines = lines[:MAX_LINES]
