@@ -997,6 +997,22 @@ def test_contract_the_file_is_one_pair_of_ids_and_nothing_else(name: Any) -> Non
     assert (raised.value.status, raised.value.code) == (400, "bad_path")
 
 
+def _status_of_a_declared_length(port: int, path: str, length: int) -> int:
+    """The status of a request that DECLARES ``length`` bytes and sends none of them: a refusal is
+    answered from the header alone, so no body is ever written to a socket the server has already
+    answered on (a body of 16,385 bytes to a threaded server that answers 400 early is a
+    connection-reset race, which made the earlier version of this test flaky)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    try:
+        conn.putrequest("POST", path)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(length))
+        conn.endheaders()
+        return int(conn.getresponse().status)
+    finally:
+        conn.close()
+
+
 def test_contract_the_body_limits_are_exact_at_the_boundary(server: Any) -> None:
     port = server[1]
 
@@ -1004,16 +1020,19 @@ def test_contract_the_body_limits_are_exact_at_the_boundary(server: Any) -> None
         base = _body(**over)
         return base + b" " * (size - len(base))
 
-    # a body of exactly the limit is read (then the missing file is a 404); one byte more is not
+    # a body of exactly the limit is read (then the missing file is a 404): the whole body is sent
+    # and read, so there is nothing to race with
     assert _call(port, "/v1/documents/extract", sized(16_384))[0] == 404
     assert _call(port, "/v1/documents/render", sized(16_384, levels=[2], pages=None))[0] in (
         400,
         404,
     )
-    assert _call(port, "/v1/documents/extract", sized(16_385))[0] == 400
     summary = json.dumps({"file": FILE}).encode()
     assert _call(port, "/v1/documents/summary", summary + b" " * (4_096 - len(summary)))[0] == 404
-    assert _call(port, "/v1/documents/summary", summary + b" " * (4_097 - len(summary)))[0] == 400
+    # one byte more is refused from the declared length alone
+    assert _status_of_a_declared_length(port, "/v1/documents/extract", 16_385) == 400
+    assert _status_of_a_declared_length(port, "/v1/documents/render", 16_385) == 400
+    assert _status_of_a_declared_length(port, "/v1/documents/summary", 4_097) == 400
 
 
 @pytest.mark.parametrize("length", ["-1", "abc", "1e3", " ", "99999999999999999999"])
