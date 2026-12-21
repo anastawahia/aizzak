@@ -1,6 +1,7 @@
 """QA re-check 2 of INC-2 ``PR-B`` (rework round 2): over-blocking and the seven blind spots.
 
-The round lowered the scan budgets (500,000 elements, 4,000,000 tokens, 100,000 text bytes) and
+The round lowered the scan budgets (500,000 elements, 4,000,000 tokens; the text budget was
+100,000 bytes and is 300,000 since the owner's decision of 2026-12-21) and
 closed seven blind spots by failing closed. The risk that is left is a LEGITIMATE page judged
 ``too_complex``. This file:
 
@@ -169,7 +170,7 @@ def _dense_page(
 
 
 def test_legit_a_dense_a1_page_is_read_exactly_with_its_neighbour(tmp_path: Path) -> None:
-    """~190,000 elements, 9,000 labels of 8 characters (90,190 text bytes counted: 90% of the
+    """~190,000 elements, 9,000 labels of 8 characters (90,190 text bytes counted: 30% of the
     budget), a form used 300 times, annotations and images with alpha: NOT ``too_complex``,
     attribution ``exact``, the neighbour returned, in a fraction of the page wall."""
     doc = pymupdf.open()
@@ -179,12 +180,45 @@ def test_legit_a_dense_a1_page_is_read_exactly_with_its_neighbour(tmp_path: Path
     scan = content_ops.scan_page(reopened, reopened[0], content_ops.ScanBudget())
     assert scan.exhausted is None
     assert 150_000 < scan.elements < 300_000
-    assert 80_000 < scan.text_bytes < 100_000
+    assert 80_000 < scan.text_bytes < 100_000  # 30% of the 300,000 budget
     metas, elapsed = _read(path, [1, 2])
     assert "failed" not in metas[0] and metas[0]["attribution"] == "exact"
     assert metas[0]["stats"]["primitives"] > 150_000
     assert "failed" not in metas[1] and metas[1]["stats"]["primitives"] == 1
     assert elapsed < _WALL * 0.5, elapsed
+
+
+@pytest.mark.parametrize(("labels", "label_len"), [(12_000, 8), (15_000, 6)])
+def test_legit_dense_label_pages_over_the_old_text_budget_are_read(
+    tmp_path: Path, labels: int, label_len: int
+) -> None:
+    """12,000 labels of 8 characters and 15,000 of 6 (about 120,000 text bytes counted, past the
+    old 100,000 budget, 40% of the new one) are READ with their geometry, not ``too_complex``."""
+    doc = pymupdf.open()
+    _dense_page(doc, paths=30_000, labels=labels, label_len=label_len)
+    path = _save(doc, tmp_path / "labels.pdf")
+    reopened = pymupdf.open(str(path))
+    scan = content_ops.scan_page(reopened, reopened[0], content_ops.ScanBudget())
+    assert scan.exhausted is None
+    assert 100_000 < scan.text_bytes < 300_000
+    metas, elapsed = _read(path, [1, 2])
+    assert "failed" not in metas[0] and metas[0]["stats"]["primitives"] > 30_000
+    assert "failed" not in metas[1]
+    assert elapsed < _WALL * 0.5, elapsed
+
+
+def test_an_over_budget_text_page_is_refused_before_get_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One show past the 300,000-byte budget is ``too_complex`` and ``get_text`` is never called."""
+    doc = pymupdf.open()
+    _labels_page(doc, [b"(%s) Tj" % (b"a" * 49_000)] * 7)  # 7 x 49,002 = 343,014
+    _neighbour(doc)
+    path = _save(doc, tmp_path / "over.pdf")
+    _NoDrawing(monkeypatch)
+    metas, _ = _read(path, [1, 2])
+    assert metas[0] == {"page_no": 1, "failed": "too_complex"}
+    assert "failed" not in metas[1]
 
 
 def test_legit_a_page_with_every_unusual_feature_is_read_and_says_unavailable(
@@ -252,12 +286,12 @@ def test_qa10_a_kerned_label_counts_its_characters_not_its_delimiters() -> None:
 
 @pytest.mark.xfail(
     strict=True,
-    reason="QA-B-10: 11,000 labels of 8 bytes (88,000, under the budget) are judged too complex",
+    reason="QA-B-10: 33,000 labels of 8 bytes (264,000, under the budget) are judged too complex",
 )
-def test_qa10_88000_bytes_of_labels_are_under_a_budget_of_100000(tmp_path: Path) -> None:
+def test_qa10_264000_bytes_of_labels_are_under_a_budget_of_300000(tmp_path: Path) -> None:
     doc = pymupdf.open()
     _labels_page(
-        doc, [b"1 0 0 1 %d %d Tm (abcdefgh) Tj" % (i % 2300, (i * 3) % 1600) for i in range(11_000)]
+        doc, [b"1 0 0 1 %d %d Tm (abcdefgh) Tj" % (i % 2300, (i * 3) % 1600) for i in range(33_000)]
     )
     metas, _ = _read(_save(doc, tmp_path / "labels.pdf"), [1])
     assert "failed" not in metas[0]
@@ -403,12 +437,12 @@ def test_the_text_budget_is_a_hard_edge() -> None:
     font = f"<</Font<</F1 {_FONT}>>>>"
     one = b"(%s) Tj " % (b"a" * 98)
     cost = _scan_text([one])
-    count = 100_000 // cost
+    count = 300_000 // cost
 
     def shows(times: int) -> bytes:
         return b"BT /F1 6 Tf " + one * times + b"ET"
 
     under, _ = _timed_scan(shows(count), font)
-    assert under.exhausted is None and under.text_bytes == count * cost <= 100_000
-    over, _ = _timed_scan(shows(100_000 // cost + 1), font)
+    assert under.exhausted is None and under.text_bytes == count * cost <= 300_000
+    over, _ = _timed_scan(shows(300_000 // cost + 1), font)
     assert over.exhausted == content_ops.REASON_TEXT

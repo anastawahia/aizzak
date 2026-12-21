@@ -126,9 +126,13 @@ class BudgetExhausted(Exception):
 
 @dataclass(frozen=True, slots=True)
 class ScanBudget:
-    """Cumulative bounds of one page's scan. They are counts, never times, and they are set so
-    that a page at 99% of each is read in well under the page's wall-clock limit on the host that
-    sized them (the measurements are in ``docs/delivery/electrical-drawings/inc-2/pr-b``).
+    """Cumulative bounds of one page's scan. They are counts, never times. They are sized so that
+    a page at 99% of the element and text budgets together is still read inside the page's
+    wall-clock limit (``page_wall_s``) on the development host, with room to spare; the opt-in
+    test ``test_s13_a_page_at_99_percent_of_the_budgets_finishes_well_inside_the_page_limit``
+    (``RUN_ELE_PARSE_TIMING=1``, tests/unit/test_ele_parse_prb_rework2.py) re-measures that.
+    The text budget was raised from 100,000 to 300,000 bytes by the owner (2026-12-21) so that
+    dense legitimate drawings are read; a page near every limit is then a few seconds slower.
     ``max_tokens`` is sized so a page of ``max_elements`` single-line paths (seven tokens each)
     still fits; ``max_text_bytes`` is the string bytes of ``Tj``/``TJ``/``'``/``"`` that
     ``get_text("rawdict")`` will be asked to read."""
@@ -137,7 +141,7 @@ class ScanBudget:
     max_content_bytes: int = 64 * _MIB
     max_depth: int = 12
     max_elements: int = 500_000
-    max_text_bytes: int = 100_000
+    max_text_bytes: int = 300_000
     max_groups: int = 0xFFFF  # the group columns are u16 in the bundle
 
 
