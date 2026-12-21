@@ -1,4 +1,9 @@
-"""The ele-parse JSON contract (schema 1): names, bounds and validators. Pure: no PyMuPDF, no I/O.
+"""The ele-parse JSON contract (schema 1 and 2): names, bounds and validators. Pure: no PyMuPDF,
+no I/O.
+
+Schema 1 is ``summary`` and ``pages`` (INC-1, unchanged); schema 2 is ``extract`` and ``render``
+(INC-2, LLD 3.1): their requests are JSON up to 16 KiB and their answers are binary frames
+(``frames.py``). ``scan`` (schema 2 too) belongs to a later change.
 
 The client (``drawings/adapters/ele_parse_client.py``) reads these shapes and the test double
 (``tests/unit/support_electrical.py``) replays them; this module is the service's side of the
@@ -8,13 +13,27 @@ gives the same bytes on every run (FR-ING-05).
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Final
 
 SCHEMA: Final = 1
+SCHEMAS: Final = (1, 2)
+SCHEMA_V2: Final = 2
 MAX_BODY_BYTES: Final = 4_096
+MAX_BODY_BYTES_V2: Final = 16_384  # extract / render (LLD 3.1.1)
+MAX_EXTRACT_PAGES: Final = 8
+MAX_PAGE_NUMBER: Final = 1_000_000
+MAX_OPTION_KEYS: Final = 64
+MAX_OPTION_KEY_CHARS: Final = 64
+MAX_ANGLES: Final = 8
+FULL_TURN: Final = 360
+MAX_OPTION_VALUE: Final = 1e9
+# the level sets ``render`` accepts: 0 and 1 come from one drawing, 2 (the deep one) alone
+RENDER_LEVEL_SETS: Final = ((0, 1), (2,))
 MAX_RANGE_PAGES: Final = 1_000
 MAX_FONTS: Final = 32
 MAX_TOKEN_CHARS: Final = 32
@@ -35,11 +54,29 @@ MAX_STDERR_BYTES: Final = 4 * 1024
 _UUID: Final = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 FILE_PATTERN: Final = re.compile(rf"{_UUID}/{_UUID}\.pdf", re.ASCII)
 
+# the primitive bundle's kind column and flag bits (``primitives.py``, ``reuse.py``)
+KIND_LINE: Final = 1
+KIND_CURVE: Final = 2
+KIND_RECT: Final = 3
+KIND_QUAD: Final = 4
+KIND_CLOSED: Final = 5
+FLAG_CLIPPED: Final = 1
+FLAG_FILL: Final = 2
+FLAG_STROKE: Final = 4
+FLAG_EVEN_ODD: Final = 8
+FLAG_REUSED: Final = 16
+
 # error codes of a 422: the file is refused
 NOT_PDF: Final = "not_pdf"
 CORRUPT: Final = "corrupt"
 ENCRYPTED: Final = "encrypted"
 BAD_RANGE: Final = "bad_range"
+# a page judged too heavy to read: a verdict on the page inside the frame, never an HTTP code
+TOO_COMPLEX: Final = "too_complex"
+# a page that could not be read at all (MuPDF or the extraction failed on it): also a verdict
+# inside the frame, so that one page does not fail its neighbours
+PARSE_ERROR: Final = "parse_error"
+RECOGNIZER_UNAVAILABLE: Final = "recognizer_unavailable"
 
 
 class ContractError(Exception):
@@ -57,6 +94,22 @@ class PagesRequest:
     file: str
     first_page: int
     last_page: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractRequest:
+    file: str
+    pages: tuple[int, ...]
+    recognize: bool
+    lines: dict[str, float]
+    angles: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RenderRequest:
+    file: str
+    page: int
+    levels: tuple[int, ...]
 
 
 def parse_file(body: object) -> str:
@@ -87,6 +140,89 @@ def parse_pages(body: object) -> PagesRequest:
     return PagesRequest(file=name, first_page=first, last_page=last)
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def page_number(value: object) -> int:
+    """One page number: an integer from 1 (a bound the child and the command line share)."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_PAGE_NUMBER:
+        raise ContractError(422, BAD_RANGE, "a page is an integer from 1")
+    return value
+
+
+def check_pages(pages: object) -> tuple[int, ...]:
+    """``pages`` of ``extract``: 1 to 8 ascending integers from 1 (``ContractError`` otherwise)."""
+    if not isinstance(pages, list | tuple) or not 1 <= len(pages) <= MAX_EXTRACT_PAGES:
+        raise ContractError(
+            422, BAD_RANGE, f"pages is a list of 1 to {MAX_EXTRACT_PAGES} page numbers"
+        )
+    numbers = tuple(page_number(page) for page in pages)
+    if any(later <= earlier for earlier, later in pairwise(numbers)):
+        raise ContractError(422, BAD_RANGE, "pages must ascend with no repeat")
+    return numbers
+
+
+def parse_extract(body: object) -> ExtractRequest:
+    """``{file, pages: [1..8 ascending integers], recognize: bool, options: {lines, angles}}``.
+    ``options`` carries what the profile says about reading drawn text; an unknown key is a
+    ``400`` (the contract grows by version, not by accident)."""
+    name = parse_file(body)
+    assert isinstance(body, dict)
+    unknown = set(body) - {"file", "pages", "recognize", "options"}
+    if unknown:
+        raise ContractError(400, "bad_request", "unknown field in the request")
+    numbers = check_pages(body.get("pages"))
+    recognize = body.get("recognize", False)
+    if not isinstance(recognize, bool):
+        raise ContractError(400, "bad_request", "recognize must be a boolean")
+    options = body.get("options", {})
+    if not isinstance(options, dict) or set(options) - {"lines", "angles"}:
+        raise ContractError(400, "bad_request", "options holds lines and angles only")
+    lines = options.get("lines", {})
+    if not isinstance(lines, dict) or len(lines) > MAX_OPTION_KEYS:
+        raise ContractError(400, "bad_request", "options.lines is a small object of numbers")
+    for key, value in lines.items():
+        if (
+            not isinstance(key, str)
+            or len(key) > MAX_OPTION_KEY_CHARS
+            or isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not math.isfinite(value)
+            or abs(value) > MAX_OPTION_VALUE
+        ):
+            raise ContractError(400, "bad_request", "options.lines holds bounded numbers")
+    angles = options.get("angles", [0, 90])
+    if (
+        not isinstance(angles, list)
+        or not 1 <= len(angles) <= MAX_ANGLES
+        or not all(_is_int(angle) and 0 <= angle < FULL_TURN for angle in angles)
+    ):
+        raise ContractError(400, "bad_request", "options.angles is up to 8 angles in 0..359")
+    return ExtractRequest(
+        file=name,
+        pages=numbers,
+        recognize=recognize,
+        lines={str(key): float(value) for key, value in sorted(lines.items())},
+        angles=tuple(angles),
+    )
+
+
+def parse_render(body: object) -> RenderRequest:
+    """``{file, page, levels: [0, 1] | [2]}``."""
+    name = parse_file(body)
+    assert isinstance(body, dict)
+    if set(body) - {"file", "page", "levels"}:
+        raise ContractError(400, "bad_request", "unknown field in the request")
+    page = page_number(body.get("page"))
+    levels = body.get("levels")
+    if not isinstance(levels, list) or tuple(levels) not in RENDER_LEVEL_SETS:
+        raise ContractError(400, "bad_request", "levels is [0, 1] or [2]")
+    if not all(_is_int(level) for level in levels):
+        raise ContractError(400, "bad_request", "levels is [0, 1] or [2]")
+    return RenderRequest(file=name, page=page, levels=tuple(levels))
+
+
 def clip(text: str | None, limit: int) -> str | None:
     """A metadata string cut to ``limit`` characters; empty is ``None``."""
     if text is None:
@@ -95,9 +231,13 @@ def clip(text: str | None, limit: int) -> str | None:
     return text[:limit] if text else None
 
 
+_DROPPED: Final = frozenset({"Cc", "Cf", "Cs"})
+
+
 def clean(text: object, limit: int) -> str:
-    """A string from the PDF as the contract carries it: control and format characters (Cc, Cf:
-    line breaks, bidi marks, zero-width characters) dropped, then cut to ``limit``. The cut comes
+    """A string from the PDF as the contract carries it: control, format and lone-surrogate
+    characters (Cc, Cf, Cs: line breaks, bidi marks, zero-width characters, halves of a surrogate
+    pair that no UTF-8 text can hold) dropped, then cut to ``limit``. The cut comes
     last, so the result never holds more than ``limit`` characters."""
-    kept = "".join(c for c in str(text) if unicodedata.category(c) not in ("Cc", "Cf"))
+    kept = "".join(c for c in str(text) if unicodedata.category(c) not in _DROPPED)
     return kept[:limit]

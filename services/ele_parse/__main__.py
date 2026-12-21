@@ -1,21 +1,28 @@
-"""``python -m services.ele_parse``: serve (default) or ``inspect <file.pdf>`` (LLD 3.3.10).
+"""``python -m services.ele_parse``: serve (default), ``inspect``, ``extract`` or ``render``.
 
 ``inspect`` is the mode that works OFF the stack: it runs the same limited child over any local
 PDF and prints ``{"schema": 1, "summary": ..., "pages": [...]}`` on stdout. The characterization
 tool and the pinned test files are built from it, and the owner's samples are inspected with it
 on a throwaway container with no network (INC1 section 1.4).
+
+``extract <file.pdf> --pages 1-8 --out DIR`` and ``render <file.pdf> --page N --levels 0,1 --out
+DIR`` run the schema-2 operations the same way (the limited child, the frame checked) and write
+what they return into DIR: one file per part (``p3.json``, ``p3.epp1``, ``L0/r000c000.png``) and
+``frame.json``, the frame header. They too work off the stack.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from services.ele_parse import contract, sandbox
+from services.ele_parse import contract, frames, sandbox
 from services.ele_parse.app import Config, make_server
+from services.ele_parse.contract import ContractError
 
 _CHUNK_PAGES = 200
 _RANGE_FAILURES = {(504, "timeout"): "parse_timeout", (507, "memory_limit"): "memory_limit"}
@@ -96,13 +103,116 @@ def inspect_file(path: Path, config: Config) -> dict[str, object]:
     return report
 
 
+def _pages_argument(text: str) -> list[int]:
+    """``3`` or ``1-8`` or ``1,3,5``: ascending page numbers, validated like the request of the
+    service (1 to 8 pages, each from 1). The range is checked before it is expanded."""
+    numbers: set[int] = set()
+    for piece in text.split(","):
+        low_text, _dash, high_text = piece.partition("-")
+        try:
+            low, high = int(low_text), int(high_text or low_text)
+            if high < low or high - low + 1 > contract.MAX_EXTRACT_PAGES:
+                raise ContractError(422, contract.BAD_RANGE, "bad range")
+            numbers.update(range(low, high + 1))
+            if len(numbers) > contract.MAX_EXTRACT_PAGES:
+                raise ContractError(422, contract.BAD_RANGE, "too many pages")
+        except (ValueError, ContractError):
+            raise argparse.ArgumentTypeError(
+                f"pages are 1 to {contract.MAX_EXTRACT_PAGES} page numbers from 1, e.g. 1-8"
+            ) from None
+    try:
+        return list(contract.check_pages(sorted(numbers)))
+    except ContractError as exc:
+        raise argparse.ArgumentTypeError(exc.detail) from None
+
+
+def _page_argument(text: str) -> int:
+    try:
+        return contract.page_number(int(text))
+    except (ValueError, ContractError):
+        raise argparse.ArgumentTypeError("a page is an integer from 1") from None
+
+
+def _write_part(out: Path, name: str, data: bytes) -> None:
+    """Write one part under ``out``. Every directory of its name below ``out`` is checked before
+    it is entered, and the file is opened without following a link: a symbolic link anywhere
+    in the way is refused, never followed (``out`` itself is the operator's choice)."""
+    segments = name.split("/")
+    if not name or name.startswith("/") or any(part in ("", ".", "..") for part in segments):
+        raise OSError("a part name is not a plain relative path")
+    directory = out
+    for segment in segments[:-1]:
+        directory = directory / segment
+        if directory.is_symlink():
+            raise OSError("a directory under the output is a symbolic link")
+        directory.mkdir(exist_ok=True)
+    descriptor = os.open(
+        directory / segments[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644
+    )
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
+
+
+def _run_frame_command(op: str, request: dict[str, object], units: int, out: Path) -> int:
+    """Run ``op`` for the local file in ``request`` and write the parts into ``out``."""
+    limits = sandbox.OP_LIMITS[op]
+    timeout_s = limits.timeout_for(units)
+    try:
+        blob = sandbox.run_child_frame(
+            request,
+            timeout_s=timeout_s,
+            limits=limits.limits_for(timeout_s),
+            answer_bytes=limits.answer_bytes,
+        )
+        frame = frames.decode(blob, max_bytes=limits.answer_bytes, op=op)
+        if any(part.name == "frame.json" for part in frame.parts):
+            raise frames.FrameError("a part is named like the header file")
+        out.mkdir(parents=True, exist_ok=True)
+        _write_part(out, "frame.json", json.dumps(frame.header, sort_keys=True, indent=1).encode())
+        for part in frame.parts:
+            _write_part(out, part.name, part.data)
+    except (contract.ContractError, frames.FrameError) as exc:
+        detail = exc.detail if isinstance(exc, contract.ContractError) else str(exc)
+        sys.stderr.write(f"{getattr(exc, 'code', 'bad_frame')}: {detail}\n")
+        return 2
+    except OSError as exc:
+        sys.stderr.write(f"cannot_write: {type(exc).__name__}\n")
+        return 2
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m services.ele_parse")
     commands = parser.add_subparsers(dest="command")
     inspect_parser = commands.add_parser("inspect", help="inspect one local PDF, JSON on stdout")
     inspect_parser.add_argument("pdf", type=Path)
+    extract_parser = commands.add_parser("extract", help="extract pages of one local PDF")
+    extract_parser.add_argument("pdf", type=Path)
+    extract_parser.add_argument("--pages", type=_pages_argument, required=True)
+    extract_parser.add_argument("--out", type=Path, required=True)
+    render_parser = commands.add_parser("render", help="render one page of one local PDF")
+    render_parser.add_argument("pdf", type=Path)
+    render_parser.add_argument("--page", type=_page_argument, required=True)
+    render_parser.add_argument("--levels", choices=("0,1", "2"), default="0,1")
+    render_parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     config = Config.from_env()
+    if args.command == "extract":
+        request: dict[str, object] = {
+            "op": "extract",
+            "path": str(args.pdf.resolve()),
+            "pages": args.pages,
+        }
+        return _run_frame_command("extract", request, len(args.pages), args.out)
+    if args.command == "render":
+        levels = [int(level) for level in args.levels.split(",")]
+        request = {
+            "op": "render",
+            "path": str(args.pdf.resolve()),
+            "page": args.page,
+            "levels": levels,
+        }
+        return _run_frame_command("render", request, len(levels), args.out)
     if args.command == "inspect":
         try:
             report = inspect_file(args.pdf, config)

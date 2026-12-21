@@ -1,12 +1,14 @@
 """The ele-parse HTTP server (standard library only, ``INC1-D-8``).
 
-``GET /health`` and the two ``POST /v1/documents/{summary,pages}`` operations of the contract
-(``contract.py``). The server itself never opens a PDF: it validates the request, resolves the
-named file inside ``ELE_PARSE_STAGE_ROOT``, and hands the work to a fresh limited child
-(``sandbox.py``). A body over 4 KiB is refused unread; a path that is not
-``<uuid>/<uuid>.pdf``, resolves outside the root, is a symlink or is not a regular file is
-``400``/``404``. At most ``ELE_PARSE_MAX_CHILDREN`` children run at once; the next request is
-``503 busy`` with ``Retry-After``.
+``GET /health`` and the ``POST /v1/documents/{summary,pages,extract,render}`` operations of the
+contract (``contract.py``): ``summary`` and ``pages`` answer JSON (schema 1), ``extract`` and
+``render`` a binary frame (schema 2, ``frames.py``). The server itself never opens a PDF: it
+validates the request, resolves the named file inside ``ELE_PARSE_STAGE_ROOT``, and hands the
+work to a fresh limited child (``sandbox.py``). A body over 4 KiB (16 KiB for ``extract`` and
+``render``) is refused unread; a path that is not ``<uuid>/<uuid>.pdf``, resolves outside the
+root, is a symlink or is not a regular file is ``400``/``404``. At most
+``ELE_PARSE_MAX_CHILDREN`` children run at once; the next request is ``503 busy`` with
+``Retry-After``.
 
 No secret, no DSN, no network client: the service is configured by five non-secret variables
 and reads one read-only volume (DEC-04).
@@ -27,6 +29,7 @@ from typing import Any, Final
 from services.ele_parse import SERVICE_VERSION, contract, sandbox
 
 PYMUPDF_VERSION_KEY: Final = "pymupdf_version"
+FRAME_TYPE: Final = "application/octet-stream"
 RETRY_AFTER_S: Final = 5
 SOCKET_TIMEOUT_S: Final = 30.0
 
@@ -75,6 +78,9 @@ def resolve(stage_root: Path, name: str) -> Path:
     return resolved
 
 
+_FRAME_PATHS: Final = frozenset({"/v1/documents/extract", "/v1/documents/render"})
+
+
 class EleParseServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -110,42 +116,81 @@ class _Handler(BaseHTTPRequestHandler):
                 "service_version": SERVICE_VERSION,
                 PYMUPDF_VERSION_KEY: version,
                 "schema": contract.SCHEMA,
+                "schemas": list(contract.SCHEMAS),
+                "recognizer": recognizer_status(),
             },
         )
 
     def do_POST(self) -> None:
         try:
-            body = self._read_json()
+            limit = (
+                contract.MAX_BODY_BYTES_V2 if self.path in _FRAME_PATHS else contract.MAX_BODY_BYTES
+            )
+            body = self._read_json(limit)
             if self.path == "/v1/documents/summary":
-                name = contract.parse_file(body)
-                self._send(
-                    200, self._run(name, {"op": "summary"}, self.server.config.page_timeout_s)
-                )
+                self._summary(body)
             elif self.path == "/v1/documents/pages":
-                request = contract.parse_pages(body)
-                pages = request.last_page - request.first_page + 1
-                self._send(
-                    200,
-                    self._run(
-                        request.file,
-                        {
-                            "op": "pages",
-                            "first": request.first_page,
-                            "last": request.last_page,
-                            "token_sample": self.server.config.token_sample,
-                        },
-                        self.server.config.timeout_for(pages),
-                    ),
-                )
+                self._pages(body)
+            elif self.path == "/v1/documents/extract":
+                self._extract(body)
+            elif self.path == "/v1/documents/render":
+                self._render(body)
             else:
                 self._send(404, {"code": "not_found"})
         except contract.ContractError as exc:
             headers = (
                 {"Retry-After": str(RETRY_AFTER_S)}
-                if exc.status == HTTPStatus.SERVICE_UNAVAILABLE
+                if exc.status == HTTPStatus.SERVICE_UNAVAILABLE and exc.code == "busy"
                 else {}
             )
             self._send(exc.status, {"code": exc.code, "detail": exc.detail}, headers)
+
+    def _summary(self, body: object) -> None:
+        name = contract.parse_file(body)
+        self._send(200, self._run(name, {"op": "summary"}, self.server.config.page_timeout_s))
+
+    def _pages(self, body: object) -> None:
+        request = contract.parse_pages(body)
+        pages = request.last_page - request.first_page + 1
+        self._send(
+            200,
+            self._run(
+                request.file,
+                {
+                    "op": "pages",
+                    "first": request.first_page,
+                    "last": request.last_page,
+                    "token_sample": self.server.config.token_sample,
+                },
+                self.server.config.timeout_for(pages),
+            ),
+        )
+
+    def _extract(self, body: object) -> None:
+        request = contract.parse_extract(body)
+        if request.recognize and recognizer_status() is None:
+            raise contract.ContractError(
+                503, contract.RECOGNIZER_UNAVAILABLE, "no text recogniser is installed"
+            )
+        op = sandbox.OP_LIMITS["extract"]
+        frame = self._run_frame(
+            request.file,
+            {"op": "extract", "pages": list(request.pages)},
+            op,
+            op.timeout_for(len(request.pages)),
+        )
+        self._send_frame(frame)
+
+    def _render(self, body: object) -> None:
+        request = contract.parse_render(body)
+        op = sandbox.OP_LIMITS["render"]
+        frame = self._run_frame(
+            request.file,
+            {"op": "render", "page": request.page, "levels": list(request.levels)},
+            op,
+            op.timeout_for(len(request.levels)),
+        )
+        self._send_frame(frame)
 
     # -- the work ------------------------------------------------------------------
     def _run(self, name: str, request: dict[str, Any], timeout_s: float) -> dict[str, Any]:
@@ -161,22 +206,44 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             self.server.children.release()
 
+    def _run_frame(
+        self, name: str, request: dict[str, Any], op: sandbox.OpLimits, timeout_s: float
+    ) -> bytes:
+        config = self.server.config
+        path = resolve(config.stage_root, name)
+        if not self.server.children.acquire(blocking=False):
+            raise contract.ContractError(503, "busy", "all inspection slots are in use")
+        try:
+            return sandbox.run_child_frame(
+                {**request, "path": str(path)},
+                timeout_s=timeout_s,
+                limits=op.limits_for(timeout_s),
+                answer_bytes=op.answer_bytes,
+            )
+        finally:
+            self.server.children.release()
+
     # -- http plumbing -------------------------------------------------------------
-    def _read_json(self) -> object:
+    def _read_json(self, limit: int) -> object:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise contract.ContractError(400, "bad_request", "bad Content-Length") from None
-        if length < 0 or length > contract.MAX_BODY_BYTES:
+        if length < 0 or length > limit:
             self.close_connection = True  # the body is not read: do not reuse the connection
-            raise contract.ContractError(
-                400, "bad_request", f"the body is at most {contract.MAX_BODY_BYTES} bytes"
-            )
+            raise contract.ContractError(400, "bad_request", f"the body is at most {limit} bytes")
         raw = self.rfile.read(length)
         try:
             return json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested past the parser's depth
             raise contract.ContractError(400, "bad_request", "the body is not JSON") from None
+
+    def _send_frame(self, frame: bytes) -> None:
+        self.send_response(200, HTTPStatus(200).phrase)
+        self.send_header("Content-Type", FRAME_TYPE)
+        self.send_header("Content-Length", str(len(frame)))
+        self.end_headers()
+        self.wfile.write(frame)
 
     def _send(
         self, status: int, payload: dict[str, Any], headers: dict[str, str] | None = None
@@ -199,6 +266,13 @@ class _Handler(BaseHTTPRequestHandler):
         path = (getattr(self, "path", None) or "-").split("?")[0]
         status = args[1] if len(args) > 1 else ""
         print(f"ele-parse {command} {path} {status}", flush=True)
+
+
+def recognizer_status() -> dict[str, Any] | None:
+    """The text recogniser this image carries, for ``/health``; ``None`` while there is none (a
+    request for recognition is then ``503 recognizer_unavailable``). The recogniser is a later
+    change: this is its one seam."""
+    return None
 
 
 def _pymupdf_version() -> str:

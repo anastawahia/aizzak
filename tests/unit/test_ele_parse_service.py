@@ -18,11 +18,11 @@ import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pymupdf
 import pytest
-from services.ele_parse import SERVICE_VERSION, app, child, contract, sandbox
+from services.ele_parse import SERVICE_VERSION, app, child, contract, frames, sandbox
 from services.ele_parse import inspect as ele_inspect
 from services.ele_parse.__main__ import inspect_file, main
 
@@ -225,8 +225,9 @@ def test_rework_s3_a_long_word_never_takes_the_sample_past_its_cap() -> None:
     assert next(pieces) == "20XYZ10AB000"  # a generator: nothing is built ahead
 
 
-def test_f3_the_service_and_the_pipeline_versions_moved_with_the_new_sample() -> None:
-    assert SERVICE_VERSION == "1.1.0" and PIPELINE_VERSION == "1.3.0"
+def test_the_service_version_is_2_and_the_pipeline_version_is_unchanged() -> None:
+    # INC-2 PR-B: schema 2 operations arrive, so the major version moves (LLD 6.1)
+    assert SERVICE_VERSION == "2.0.0" and PIPELINE_VERSION == "1.3.0"
 
 
 def test_two_inspections_of_one_file_are_the_same_bytes(tmp_path: Path) -> None:
@@ -639,3 +640,317 @@ def test_the_cli_writes_the_report_on_stdout(
 ) -> None:
     assert main(["inspect", str(vector_pdf(tmp_path / "v.pdf", pages=1))]) == 0
     assert json.loads(capsys.readouterr().out)["summary"]["page_count"] == 1
+
+
+# ======================================================================================
+# INC-2 PR-B: the schema-2 operations (extract, render), their limits and their refusals
+# ======================================================================================
+EXTRACT_FILE = f"{WS_ID}/{DOC_ID}.pdf"
+
+
+def _extract_body(**over: Any) -> dict[str, Any]:
+    return {"file": EXTRACT_FILE, "pages": [1], "recognize": False, "options": {}, **over}
+
+
+def test_extract_request_is_validated_by_the_contract() -> None:
+    ok = contract.parse_extract(
+        _extract_body(pages=[1, 3, 8], options={"lines": {"max_stroke_pt": 6}, "angles": [0, 90]})
+    )
+    assert ok.pages == (1, 3, 8) and ok.recognize is False
+    assert ok.lines == {"max_stroke_pt": 6.0} and ok.angles == (0, 90)
+    assert contract.parse_extract({"file": EXTRACT_FILE, "pages": [2]}).angles == (0, 90)
+    for pages in ([], list(range(1, 10)), [2, 2], [3, 1], [0], ["1"], [True], [1.5], "1", None):
+        with pytest.raises(contract.ContractError) as raised:
+            contract.parse_extract(_extract_body(pages=pages))
+        assert (raised.value.status, raised.value.code) == (422, "bad_range"), pages
+    for body in (
+        _extract_body(recognize="yes"),
+        _extract_body(options={"model": "x"}),
+        _extract_body(options={"lines": {"a": "b"}}),
+        _extract_body(options={"lines": {"a": float("inf")}}),
+        _extract_body(options={"lines": {"a": True}}),
+        _extract_body(options={"angles": [360]}),
+        _extract_body(options={"angles": []}),
+        _extract_body(options=[]),
+        {**_extract_body(), "extra": 1},
+    ):
+        with pytest.raises(contract.ContractError) as raised:
+            contract.parse_extract(body)
+        assert (raised.value.status, raised.value.code) == (400, "bad_request"), body
+    with pytest.raises(contract.ContractError) as bad_path:
+        contract.parse_extract({"file": "../x", "pages": [1]})
+    assert bad_path.value.code == "bad_path"
+
+
+def test_render_request_is_validated_by_the_contract() -> None:
+    for levels in ([0, 1], [2]):
+        parsed = contract.parse_render({"file": EXTRACT_FILE, "page": 3, "levels": levels})
+        assert parsed.levels == tuple(levels) and parsed.page == 3
+    for levels in ([0], [1], [0, 2], [1, 0], [2, 2], [], [False, True], "2", None, [0, 1, 2]):
+        with pytest.raises(contract.ContractError) as raised:
+            contract.parse_render({"file": EXTRACT_FILE, "page": 1, "levels": levels})
+        assert (raised.value.status, raised.value.code) == (400, "bad_request"), levels
+    for page in (0, -1, "1", None, True, 1.5):
+        with pytest.raises(contract.ContractError) as raised:
+            contract.parse_render({"file": EXTRACT_FILE, "page": page, "levels": [2]})
+        assert (raised.value.status, raised.value.code) == (422, "bad_range"), page
+
+
+def test_the_limits_per_operation_are_the_ones_of_the_design() -> None:
+    limits = sandbox.OP_LIMITS
+    assert set(limits) == {"summary", "pages", "extract", "render"}
+    assert (limits["summary"].memory_mb, limits["summary"].page_wall_s) == (1024, 10.0)
+    assert (limits["pages"].memory_mb, limits["pages"].range_cap_s) == (1024, 300.0)
+    extract = limits["extract"]
+    assert (extract.memory_mb, extract.page_wall_s, extract.range_cap_s) == (1536, 15.0, 300.0)
+    assert extract.nofile == 64 and extract.answer_bytes == 64 * 1024 * 1024
+    render = limits["render"]
+    assert (render.memory_mb, render.page_wall_s, render.range_cap_s) == (1024, 30.0, 60.0)
+    assert render.answer_bytes == 64 * 1024 * 1024
+    assert extract.timeout_for(8) == 120.0 and extract.timeout_for(1000) == 300.0
+    assert render.timeout_for(2) == 60.0 and render.timeout_for(5) == 60.0
+    assert extract.limits_for(120.0) == sandbox.Limits(1536, 120, 64)
+    with pytest.raises(TypeError):
+        cast(Any, limits)["x"] = extract  # a read-only mapping
+
+
+def test_the_child_environment_pins_one_thread_per_numeric_library_and_leaks_nothing() -> None:
+    env = sandbox.child_env()
+    assert env["OMP_NUM_THREADS"] == env["OPENBLAS_NUM_THREADS"] == env["MKL_NUM_THREADS"] == "1"
+    assert set(env) == {
+        "PATH", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONHASHSEED", "LANG",
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+    }  # fmt: skip
+
+
+def test_the_real_child_answers_an_extract_with_a_frame_under_its_limits(tmp_path: Path) -> None:
+    pdf = vector_pdf(tmp_path / "v.pdf", pages=2)
+    op = sandbox.OP_LIMITS["extract"]
+    blob = sandbox.run_child_frame(
+        {"op": "extract", "path": str(pdf), "pages": [1, 2]},
+        timeout_s=60,
+        limits=op.limits_for(60),
+        answer_bytes=op.answer_bytes,
+    )
+    frame = frames.decode(blob)
+    assert [(p.page, p.kind) for p in frame.parts] == [
+        (1, "page_json"),
+        (1, "primitives"),
+        (2, "page_json"),
+        (2, "primitives"),
+    ]
+    assert frame.header["service_version"] == SERVICE_VERSION == "2.0.0"
+    assert json.loads(frame.parts[0].data)["attribution"] == "exact"
+
+
+def test_the_real_extract_child_runs_under_rlimit_as(tmp_path: Path) -> None:
+    pdf = vector_pdf(tmp_path / "v.pdf")
+    with pytest.raises(contract.ContractError) as raised:
+        sandbox.run_child_frame(
+            {"op": "extract", "path": str(pdf), "pages": [1]},
+            timeout_s=30,
+            limits=sandbox.Limits(16, 30),  # far less than the interpreter and PyMuPDF need
+        )
+    assert raised.value.status in (500, 507)
+
+
+def test_a_child_with_the_extract_limits_cannot_write_a_file(tmp_path: Path) -> None:
+    op = sandbox.OP_LIMITS["extract"]
+    target = tmp_path / "x"
+    code = (
+        "import signal, sys; from services.ele_parse import sandbox; "
+        f"sandbox.apply_limits(sandbox.OP_LIMITS['extract'].limits_for(30)); "
+        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+        "try:\n"
+        f"    with open({str(target)!r}, 'wb') as handle:\n"
+        "        handle.write(b'x' * 4096)\n"
+        "except OSError:\n    sys.exit(0)\n"
+        "sys.exit(9)\n"
+    )
+    process = subprocess.run(
+        _stub(code), cwd=ROOT, env={"PYTHONPATH": str(ROOT)}, capture_output=True, check=False
+    )
+    assert process.returncode == 0, process.stderr  # the write raised OSError: no bytes land
+    assert target.stat().st_size == 0 and op.nofile == 64
+
+
+def test_an_answer_past_the_operations_cap_kills_the_child_and_is_a_500() -> None:
+    marker = "import os, sys, time; sys.stdout.buffer.write(b'EPF1' + b'x' * 200000); "
+    with pytest.raises(contract.ContractError) as raised:
+        sandbox.run_child_frame(
+            {},
+            timeout_s=30,
+            limits=sandbox.Limits(256, 30),
+            argv=_stub(marker + "sys.stdout.flush(); time.sleep(60)"),
+            answer_bytes=1_000,
+        )
+    assert (raised.value.status, raised.value.code) == (500, "parse_error")
+
+
+def test_a_frame_within_its_cap_is_forwarded_untouched() -> None:
+    blob = frames.encode("extract", [frames.Part(1, "page_json", "p1.json", b"{}")], "2.0.0")
+    code = f"import sys; sys.stdout.buffer.write({blob!r})"
+    got = sandbox.run_child_frame(
+        {}, timeout_s=30, limits=sandbox.Limits(256, 30), argv=_stub(code), answer_bytes=10_000
+    )
+    assert got == blob
+
+
+def test_a_refusal_in_json_from_a_frame_operation_is_a_422_and_junk_is_a_500() -> None:
+    with pytest.raises(contract.ContractError) as refused:
+        sandbox.run_child_frame(
+            {},
+            timeout_s=30,
+            limits=sandbox.Limits(256, 30),
+            argv=_stub('print(\'{"ok": false, "code": "encrypted"}\')'),
+        )
+    assert (refused.value.status, refused.value.code) == (422, "encrypted")
+    for program in ("print('hello')", "pass", 'print(\'{"ok": true, "result": {}}\')'):
+        with pytest.raises(contract.ContractError) as junk:
+            sandbox.run_child_frame(
+                {}, timeout_s=30, limits=sandbox.Limits(256, 30), argv=_stub(program)
+            )
+        assert (junk.value.status, junk.value.code) == (500, "parse_error"), program
+
+
+def test_health_lists_the_schemas_and_no_recogniser_yet(server: Any) -> None:
+    _, conn = server
+    conn.request("GET", "/health")
+    body = json.loads(conn.getresponse().read())
+    assert body["schema"] == 1 and body["schemas"] == [1, 2]
+    assert body["recognizer"] is None and body["service_version"] == "2.0.0"
+    assert app.recognizer_status() is None
+
+
+def _read_frame(conn: http.client.HTTPConnection, path: str, body: Any) -> tuple[int, Any, Any]:
+    conn.request("POST", path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    response = conn.getresponse()
+    return response.status, response.read(), response
+
+
+def test_the_server_answers_extract_and_render_with_frames(server: Any, tmp_path: Path) -> None:
+    _staged(tmp_path)
+    _, conn = server
+    status, data, response = _read_frame(conn, "/v1/documents/extract", _extract_body(pages=[1, 2]))
+    assert status == 200 and response.getheader("Content-Type") == "application/octet-stream"
+    assert response.getheader("Content-Length") == str(len(data))
+    frame = frames.decode(data)
+    assert frame.header["op"] == "extract" and len(frame.parts) == 4
+
+    status, data, response = _read_frame(
+        conn, "/v1/documents/render", {"file": EXTRACT_FILE, "page": 1, "levels": [0, 1]}
+    )
+    assert status == 200 and response.getheader("Content-Type") == "application/octet-stream"
+    frame = frames.decode(data)
+    assert frame.header["op"] == "render" and {p.kind for p in frame.parts} == {"tile"}
+    assert [lv["level"] for lv in frame.header["levels"]] == [0, 1]
+
+
+def test_the_server_refuses_what_the_schema_2_contract_refuses(server: Any, tmp_path: Path) -> None:
+    _staged(tmp_path)
+    _, conn = server
+    cases: list[tuple[str, Any, int, str]] = [
+        ("/v1/documents/extract", _extract_body(pages=[3]), 422, "bad_range"),  # past the document
+        ("/v1/documents/extract", _extract_body(pages=[2, 1]), 422, "bad_range"),
+        ("/v1/documents/extract", _extract_body(file="../x"), 400, "bad_path"),
+        ("/v1/documents/extract", b"nope", 400, "bad_request"),
+        (
+            "/v1/documents/render",
+            {"file": EXTRACT_FILE, "page": 5, "levels": [2]},
+            422,
+            "bad_range",
+        ),
+        (
+            "/v1/documents/render",
+            {"file": EXTRACT_FILE, "page": 1, "levels": [1]},
+            400,
+            "bad_request",
+        ),
+    ]
+    for path, body, status, code in cases:
+        got, answer, _ = _post(conn, path, body)
+        assert (got, answer["code"]) == (status, code), (path, body)
+
+
+def test_extract_with_recognition_is_a_503_recognizer_unavailable_without_a_model(
+    server: Any, tmp_path: Path
+) -> None:
+    _staged(tmp_path)
+    _, conn = server
+    status, answer, response = _post(conn, "/v1/documents/extract", _extract_body(recognize=True))
+    assert (status, answer["code"]) == (503, "recognizer_unavailable")
+    assert response.getheader("Retry-After") is None  # waiting does not bring a model
+    # and the same request without recognition is served
+    status, _data, _ = _read_frame(conn, "/v1/documents/extract", _extract_body())
+    assert status == 200
+
+
+def test_the_body_limit_is_4_kib_for_the_old_operations_and_16_kib_for_the_new(
+    server: Any,
+) -> None:
+    srv, _ = server
+    padded = json.dumps(_extract_body()).encode() + b" " * 6000  # valid JSON, 6 KiB
+
+    def ask(path: str, body: bytes) -> tuple[int, str]:
+        # a refused body is left unread, so the server closes that connection: one each
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=60)
+        try:
+            status, answer, _ = _post(conn, path, body)
+        finally:
+            conn.close()
+        return status, answer["code"]
+
+    assert ask("/v1/documents/extract", padded) == (404, "not_found")  # read, then no such file
+    assert ask("/v1/documents/summary", padded) == (400, "bad_request")  # refused unread
+    # a body that DECLARES more than 16 KiB is refused before a byte of it is read
+    conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=60)
+    try:
+        conn.putrequest("POST", "/v1/documents/extract")
+        conn.putheader("Content-Length", "20000")
+        conn.endheaders()
+        response = conn.getresponse()
+        assert response.status == 400 and json.loads(response.read())["code"] == "bad_request"
+    finally:
+        conn.close()
+    assert contract.MAX_BODY_BYTES == 4_096 and contract.MAX_BODY_BYTES_V2 == 16_384
+
+
+def test_extract_and_render_are_busy_like_the_other_operations(server: Any, tmp_path: Path) -> None:
+    _staged(tmp_path)
+    srv, conn = server
+    assert srv.children.acquire(blocking=False)
+    try:
+        status, answer, response = _post(conn, "/v1/documents/extract", _extract_body())
+    finally:
+        srv.children.release()
+    assert (status, answer["code"]) == (503, "busy") and response.getheader("Retry-After") == "5"
+
+
+def test_the_cli_extract_and_render_write_the_parts_of_the_frame(tmp_path: Path) -> None:
+    pdf = vector_pdf(tmp_path / "v.pdf", pages=2)
+    env = {"PYTHONPATH": str(ROOT), "PATH": "/usr/bin:/bin"}
+    out = tmp_path / "extract-out"
+    subprocess.run(
+        [sys.executable, "-m", "services.ele_parse", "extract", str(pdf), "--pages", "1-2",
+         "--out", str(out)],
+        cwd=ROOT, env=env, check=True, capture_output=True,
+    )  # fmt: skip
+    assert json.loads((out / "frame.json").read_text())["op"] == "extract"
+    assert json.loads((out / "p2.json").read_text())["page_no"] == 2
+    assert (out / "p1.epp1").read_bytes()[:4] == b"EPP1"
+    drawn = tmp_path / "render-out"
+    subprocess.run(
+        [sys.executable, "-m", "services.ele_parse", "render", str(pdf), "--page", "1",
+         "--levels", "0,1", "--out", str(drawn)],
+        cwd=ROOT, env=env, check=True, capture_output=True,
+    )  # fmt: skip
+    assert (drawn / "L1" / "r000c000.png").read_bytes()[:4] == b"\x89PNG"
+    assert (drawn / "L0" / "r000c000.png").exists()
+
+
+def test_the_cli_exits_2_when_extract_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = corrupt_pdf(tmp_path / "c.pdf")
+    assert main(["extract", str(bad), "--pages", "1", "--out", str(tmp_path / "o")]) == 2
+    assert "corrupt" in capsys.readouterr().err
