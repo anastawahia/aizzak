@@ -56,6 +56,11 @@
 - Plan and status are kept apart: `capacity-plan.md` is the plan, `capacity-status.md` is the status. Every capacity status change also updates `docs/capacity-summary.html`.
 - Each alert has a section in `docs/runbooks/alerts.md`.
 - Delivery docs go in `docs/delivery/<slug>/`.
+- `docs/delivery/<slug>/status.md` holds the present only, so a new session can read it in one go (owner decision, 2026-12-22):
+  - It has the current cycle's stage table, its rework rounds and decisions, the open follow-ups, and one line per closed cycle.
+  - A stage note is one or two sentences plus a link to the report. Findings, gate output and measurements stay in `review.md`, `security-review.md`, `test-plan.md` and `acceptance.md`.
+  - A feature delivered in several cycles keeps its history in `inc-<n>/log.md`. After a cycle's PR is merged, move its table, rework rounds and decisions there unchanged, leave one line in "الدورات المغلقة", and carry what is still open into "المتابعات المفتوحة".
+  - Example: `docs/delivery/electrical-drawings/`.
 
 ## Writing docs and PR bodies
 - Write and edit docs with the Write and Edit tools, not from the shell (`cat > file <<EOF`, `echo >>`). The approval gate and the data-engineer guard read the whole Bash command text but only the path of a Write/Edit, so doc text inside a shell command triggers needless approval prompts.
