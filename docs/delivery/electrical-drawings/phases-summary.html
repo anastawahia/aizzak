@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مراحل وكيل المخططات الكهربائية</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600&display=swap">
+<style>
+  :root{
+    color-scheme:light dark;
+    --ground:#F1F4F1; --surface:#FFFFFF; --ink:#15211E; --ink-2:#4E5D59; --line:#D6DED8;
+    --accent:#0F6B62;
+    --done:#256647; --done-soft:#E2EFE7;
+    --partial:#7D570B; --partial-soft:#F6EDD6;
+    --pending:#55635F; --pending-soft:#E7EBE9;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --ground:#0E1513; --surface:#161E1B; --ink:#E6EDE9; --ink-2:#A9B8B3; --line:#293430;
+      --accent:#54B8AA;
+      --done:#6FC495; --done-soft:#18291F;
+      --partial:#DDB252; --partial-soft:#2A2416;
+      --pending:#A3B1AC; --pending-soft:#1E2523;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--ground);color:var(--ink);
+    font:400 16px/1.8 "IBM Plex Sans Arabic","Segoe UI",Tahoma,sans-serif}
+  main{max-width:900px;margin:0 auto;padding:40px 20px 64px}
+  h1{font-size:28px;line-height:1.4;font-weight:600;margin:0 0 8px;text-wrap:balance}
+  h2{font-size:19px;line-height:1.5;font-weight:600;margin:0}
+  h3{font-size:16px;font-weight:600;margin:20px 0 8px}
+  p{margin:0}
+  bdi{white-space:nowrap}
+  a{color:var(--accent)}
+  a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .lead{color:var(--ink-2);max-width:65ch}
+  .now{margin:24px 0;padding:16px 20px;background:var(--surface);border:1px solid var(--line);border-radius:8px}
+  .now ul{margin:0;padding-inline-start:20px}
+  .index{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;
+    list-style:none;margin:0 0 32px;padding:0}
+  .index a{display:block;height:100%;padding:8px 12px;border-radius:6px;text-decoration:none;font-size:14px;line-height:1.6}
+  .index a:hover{text-decoration:underline}
+  .index b{display:block;font-weight:600}
+  .done{color:var(--done);background:var(--done-soft)}
+  .partial{color:var(--partial);background:var(--partial-soft)}
+  .pending{color:var(--pending);background:var(--pending-soft)}
+  article{background:var(--surface);border:1px solid var(--line);border-radius:8px;
+    padding:20px;margin-bottom:16px;scroll-margin-top:16px}
+  article header{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-bottom:8px}
+  .id{color:var(--ink-2);font-weight:500;white-space:nowrap}
+  .status{margin-inline-start:auto;padding:2px 12px;border-radius:6px;font-size:14px;font-weight:600}
+  dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:16px 0 0;font-size:15px}
+  dt{color:var(--ink-2)}
+  dd{margin:0;min-width:0}
+  .scroll{overflow-x:auto}
+  table{border-collapse:collapse;width:100%;min-width:520px;font-size:15px}
+  th,td{text-align:start;vertical-align:top;padding:8px 12px;border-bottom:1px solid var(--line)}
+  th{color:var(--ink-2);font-weight:500}
+  td:first-child{white-space:nowrap}
+  .tag{padding:1px 8px;border-radius:6px;font-size:14px;white-space:nowrap}
+  footer{margin-top:32px;color:var(--ink-2);font-size:14px}
+  @media (max-width:560px){
+    .status{margin-inline-start:0}
+    dl{grid-template-columns:1fr;gap:0}
+    dd{margin-bottom:8px}
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>مراحل وكيل المخططات الكهربائية</h1>
+  <p class="lead">ملخص كل مرحلة وحالتها، من <bdi>INC‑0</bdi> إلى <bdi>INC‑10</bdi>. الحالة كما هي في <bdi dir="ltr">2026-12-22</bdi>.</p>
+
+  <section class="now" aria-label="الوضع الآن">
+    <ul>
+      <li><strong>اكتمل:</strong> <bdi>INC‑0</bdi> و<bdi>INC‑1</bdi>.</li>
+      <li><strong>قيد البناء:</strong> <bdi>INC‑2</bdi>، ودُمج منها جزءان من عشرة.</li>
+      <li><strong>لم يبدأ:</strong> <bdi>INC‑3</bdi> إلى <bdi>INC‑10</bdi>، ومعها <bdi>INC‑8P</bdi>.</li>
+      <li><strong>الخطوة التالية:</strong> تصميم الجزء <bdi>PR‑B2</bdi> من <bdi>INC‑2</bdi>، ويبدأ بأمر المالك.</li>
+    </ul>
+  </section>
+
+  <nav aria-label="المراحل">
+    <ul class="index">
+      <li><a class="done" href="#inc-0"><b><bdi>INC‑0</bdi></b>مكتملة</a></li>
+      <li><a class="done" href="#inc-1"><b><bdi>INC‑1</bdi></b>مكتملة</a></li>
+      <li><a class="partial" href="#inc-2"><b><bdi>INC‑2</bdi></b>قيد البناء</a></li>
+      <li><a class="pending" href="#inc-3"><b><bdi>INC‑3</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-4"><b><bdi>INC‑4</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-5"><b><bdi>INC‑5</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-6"><b><bdi>INC‑6</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-7"><b><bdi>INC‑7</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-8"><b><bdi>INC‑8</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-8p"><b><bdi>INC‑8P</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-9"><b><bdi>INC‑9</bdi></b>لم تبدأ</a></li>
+      <li><a class="pending" href="#inc-10"><b><bdi>INC‑10</bdi></b>لم تبدأ</a></li>
+    </ul>
+  </nav>
+
+  <article id="inc-0">
+    <header><span class="id"><bdi>INC‑0</bdi></span><h2>تمهيد المنصة</h2><span class="status done">مكتملة</span></header>
+    <p>جهّزت المنصة قبل بناء الوكيل: رفع الملفات الكبيرة على أجزاء، وصلاحيات خاصة بالمخططات، وهيكل الوحدة الكهربائية الفارغ وقواعد عزلها، وفحص تراخيص المكتبات.</p>
+    <dl>
+      <dt>الإنجاز</dt><dd>قُبلت معايير القبول الثلاثة عشر كلها، ودُمجت في <bdi dir="ltr">2026-10-30</bdi> (<a href="https://github.com/anastawahia/aizzak/pull/26">PR #26</a>).</dd>
+      <dt>تعتمد على</dt><dd>لا شيء</dd>
+    </dl>
+  </article>
+
+  <article id="inc-1">
+    <header><span class="id"><bdi>INC‑1</bdi></span><h2>النواة والتسجيل والفحص</h2><span class="status done">مكتملة</span></header>
+    <p>بنت أساس الوكيل: المشاريع والوثائق ومهام المعالجة، واستبدال الملف القديم بالجديد عند تطابق الاسم، وخدمة معزولة تفحص ملفات PDF، وقواعد قراءة معرّفات الأجهزة والأطراف والأسلاك.</p>
+    <dl>
+      <dt>الإنجاز</dt><dd>أربعة أجزاء دُمجت بين <bdi dir="ltr">2026-11-01</bdi> و<bdi dir="ltr">2026-11-06</bdi> (<bdi>PR #29</bdi> إلى <bdi>#32</bdi>).</dd>
+      <dt>بعد الدمج</dt><dd>كشف الفحص على العيّنات الحقيقية أن 74 صفحة من 76 بلا نص، لأن حروفها مرسومة خطوطاً. فأُصلح الفاحص (<bdi>PR #33</bdi>)، وعُدّلت الخطة (<bdi>PR #36</bdi>)، ووُسّعت قواعد المعرّفات (<bdi>PR #38</bdi> و<bdi>#48</bdi>).</dd>
+      <dt>المتبقي</dt><dd>بقية تقرير العيّنات: توزيع مجموعة الاختبار المرجعية، وترتيب مكتبات الرموز. تنتظر عيّنات أوسع.</dd>
+      <dt>تعتمد على</dt><dd><bdi>INC‑0</bdi></dd>
+    </dl>
+  </article>
+
+  <article id="inc-2">
+    <header><span class="id"><bdi>INC‑2</bdi></span><h2>استخراج النص والرسم وعرض الصفحات</h2><span class="status partial">قيد البناء</span></header>
+    <p>تقرأ محتوى كل صفحة: الخطوط والنص، ومنه النص المرسوم خطوطاً. ثم تحدد نوع الصفحة وكتلة العنوان والأسطورة، وتستخرج المعرّفات بمواضعها وتعرضها على الصفحة.</p>
+    <dl>
+      <dt>عند اكتمالها</dt><dd>أول نتيجة مفيدة على مخططات المالك: معرّفات كل صفحة ظاهرة في مكانها.</dd>
+      <dt>التصميم</dt><dd>مُقَرّ منذ <bdi dir="ltr">2026-11-25</bdi> (<a href="https://github.com/anastawahia/aizzak/pull/50">PR #50</a>).</dd>
+      <dt>تعتمد على</dt><dd><bdi>INC‑1</bdi></dd>
+    </dl>
+    <h3>أجزاء البناء</h3>
+    <div class="scroll" tabindex="0" role="region" aria-label="أجزاء بناء INC‑2">
+      <table>
+        <thead><tr><th scope="col">الجزء</th><th scope="col">المحتوى</th><th scope="col">الحالة</th></tr></thead>
+        <tbody>
+          <tr><td><bdi>PR‑A</bdi></td><td>توسيع قواعد المعرّفات والكميات</td><td><span class="tag done">دُمج <bdi dir="ltr">2026-12-05</bdi></span></td></tr>
+          <tr><td><bdi>PR‑B</bdi></td><td>استخراج الخطوط والنص من PDF، وتصيير الصفحات صوراً</td><td><span class="tag done">دُمج <bdi dir="ltr">2026-12-21</bdi></span></td></tr>
+          <tr><td><bdi>PR‑B2</bdi></td><td>عزل كل صفحة حتى لا يُسقط عطلها بقية الصفحات، ومنع نسبة عنصر إلى مصدر خاطئ</td><td><span class="tag partial">التالي</span></td></tr>
+          <tr><td><bdi>PR‑C</bdi></td><td>قراءة النص المرسوم خطوطاً</td><td><span class="tag pending">لم يبدأ</span></td></tr>
+          <tr><td><bdi>PR‑D</bdi></td><td>جداول قاعدة البيانات لنتائج الصفحات</td><td><span class="tag pending">لم يبدأ</span></td></tr>
+          <tr><td><bdi>PR‑E</bdi></td><td>معالجة الصفحات وعرضها والبحث بالموضع</td><td><span class="tag pending">لم يبدأ</span></td></tr>
+          <tr><td><bdi>PR‑F</bdi></td><td>تثبيت نموذج القراءة وتشغيله</td><td><span class="tag pending">لم يبدأ</span></td></tr>
+          <tr><td><bdi>PR‑G</bdi></td><td>نوع الصفحة وكتلة العنوان والأسطورة</td><td><span class="tag pending">لم يبدأ</span></td></tr>
+          <tr><td><bdi>PR‑H</bdi></td><td>معرّفات كل صفحة مع دليلها</td><td><span class="tag pending">لم يبدأ</span></td></tr>
+          <tr><td><bdi>PR‑I</bdi></td><td>قياس الدقة والأداء</td><td><span class="tag pending">لم يبدأ</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3>موافقات المالك المطلوبة</h3>
+    <ul>
+      <li>قبل دمج <bdi>PR‑C</bdi>: مراجعة تراخيص مكتبات القراءة.</li>
+      <li>قبل <bdi>PR‑F</bdi>: قبول قياس دقة النموذج وزمنه. يحتاج وسم 14 صفحة إضافية على الأقل.</li>
+      <li>بعد <bdi>PR‑F</bdi> و<bdi>PR‑H</bdi>: تشغيل أول نتيجة على العيّنات الحقيقية.</li>
+    </ul>
+  </article>
+
+  <article id="inc-3">
+    <header><span class="id"><bdi>INC‑3</bdi></span><h2>الصفحات المصوّرة والنص الصيني</h2><span class="status pending">لم تبدأ</span></header>
+    <p>تقرأ الصفحات الممسوحة ضوئياً، والنص الصيني المرسوم أو المشوّه الترميز. وتُضاف خدمة على كرت الشاشة فقط إن أثبت القياس أن المعالج لا يكفي.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑2</bdi>، وعيّنات فيها صفحات مصوّرة أو نص صيني</dd>
+    </dl>
+  </article>
+
+  <article id="inc-4">
+    <header><span class="id"><bdi>INC‑4</bdi></span><h2>الرموز والتوصيلات</h2><span class="status pending">لم تبدأ</span></header>
+    <p>تتعرّف على الرموز الكهربائية بالمعيارين الدولي والصيني، وتتبّع الأسلاك لمعرفة ما يتصل بماذا. والرمز غير المعروف يعلّمه المستخدم مرة واحدة.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑2</bdi>. ويمكن بناؤها بالتوازي مع <bdi>INC‑3</bdi></dd>
+    </dl>
+  </article>
+
+  <article id="inc-5">
+    <header><span class="id"><bdi>INC‑5</bdi></span><h2>المراجع والتقارير والجودة</h2><span class="status pending">لم تبدأ</span></header>
+    <p>تربط الإحالات بين الصفحات، وتقرأ جداول التقارير وتقارنها بالرسم لكشف التناقض. وتعطي مؤشرات جودة، وتتيح للمستخدم مراجعة الأخطاء وتصحيحها.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑4</bdi>، وتستفيد من <bdi>INC‑3</bdi></dd>
+    </dl>
+  </article>
+
+  <article id="inc-6">
+    <header><span class="id"><bdi>INC‑6</bdi></span><h2>النموذج الكهربائي الموحّد</h2><span class="status pending">لم تبدأ</span></header>
+    <p>تجمع كل صفحات المشروع في نموذج واحد للدائرة، وتجيب عن أسئلة مثل: «ما الذي يغذي هذا الطرف؟» عبر الصفحات.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑5</bdi></dd>
+    </dl>
+  </article>
+
+  <article id="inc-7">
+    <header><span class="id"><bdi>INC‑7</bdi></span><h2>المحاكاة وحقن الأعطال</h2><span class="status pending">لم تبدأ</span></header>
+    <p>تحاكي عمل الدائرة، وتُدخل فيها عطلاً افتراضياً لمعرفة أثره على بقية الأجهزة.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑6</bdi></dd>
+    </dl>
+  </article>
+
+  <article id="inc-8">
+    <header><span class="id"><bdi>INC‑8</bdi></span><h2>الفهرسة والبحث الموحّد</h2><span class="status pending">لم تبدأ</span></header>
+    <p>تفهرس المخططات بالإنجليزية والصينية، وتبحث فيها وفي الأدلة الفنية معاً، وتربط النتائج بالجهاز المطلوب.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑6</bdi>. ويمكن بناؤها بالتوازي مع <bdi>INC‑7</bdi></dd>
+    </dl>
+  </article>
+
+  <article id="inc-8p">
+    <header><span class="id"><bdi>INC‑8P</bdi></span><h2>دعم الصينية في وحدة المعرفة</h2><span class="status pending">لم تبدأ</span></header>
+    <p>مرحلة جانبية في المنصة نفسها: تجعل وحدة المعرفة تقرأ الوثائق الصينية وتبحث فيها.</p>
+    <dl>
+      <dt>تنتظر</dt><dd>قراراً من المالك في ترقية نموذج التضمين (<bdi>DEC‑07</bdi>)</dd>
+      <dt>تعتمد على</dt><dd><bdi>INC‑0</bdi> فقط</dd>
+    </dl>
+  </article>
+
+  <article id="inc-9">
+    <header><span class="id"><bdi>INC‑9</bdi></span><h2>التشخيص</h2><span class="status pending">لم تبدأ</span></header>
+    <p>تستنتج الأعطال المحتملة من الأعراض والقياسات، وتقترح القياس التالي الذي يفصل بينها، وتتأكد أن كل إجابة لها دليل.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑7</bdi> و<bdi>INC‑8</bdi></dd>
+    </dl>
+  </article>
+
+  <article id="inc-10">
+    <header><span class="id"><bdi>INC‑10</bdi></span><h2>الوكيل</h2><span class="status pending">لم تبدأ</span></header>
+    <p>الوكيل الذي يحادثه المستخدم: يفهم البلاغ بثلاث لغات، ويستعمل ما بُني قبله ليجيب ويشخّص، مع حد أدنى من قواعد السلامة. يعمل بنموذج محلي افتراضياً، وبنموذج سحابي عند ضبطه.</p>
+    <dl>
+      <dt>تعتمد على</dt><dd><bdi>INC‑8</bdi> و<bdi>INC‑9</bdi></dd>
+    </dl>
+  </article>
+
+  <footer>
+    <p>بعد هذه المراحل تأتي <bdi>INC‑11</bdi>: التقييم الكامل والتشغيل والقبول النهائي.</p>
+    <p>المصادر: <a href="docs/hld.md">خارطة التسليم (القسم 16)</a>، و<a href="docs/lld-inc-2.md">تصميم <bdi>INC‑2</bdi> (القسم 6)</a>، و<a href="status.md">سجل الحالة</a>.</p>
+  </footer>
+</main>
+</body>
+</html>
