@@ -13,6 +13,7 @@ gives the same bytes on every run (FR-ING-05).
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import unicodedata
@@ -76,6 +77,17 @@ TOO_COMPLEX: Final = "too_complex"
 # a page that could not be read at all (MuPDF or the extraction failed on it): also a verdict
 # inside the frame, so that one page does not fail its neighbours
 PARSE_ERROR: Final = "parse_error"
+# the other verdicts of a page (the child per page, LLD 3.1.1): its deadline or CPU limit, its
+# memory, a crash of the library, and a page the answer or the request had no room left for
+TIMEOUT: Final = "timeout"
+MEMORY_LIMIT: Final = "memory_limit"
+CRASHED: Final = "crashed"
+NOT_ATTEMPTED: Final = "not_attempted"
+PAGE_VERDICTS: Final = frozenset(
+    {TOO_COMPLEX, PARSE_ERROR, TIMEOUT, MEMORY_LIMIT, CRASHED, NOT_ATTEMPTED}
+)
+# the staged file was replaced while its pages were being read (503: the caller asks again)
+SOURCE_CHANGED: Final = "source_changed"
 RECOGNIZER_UNAVAILABLE: Final = "recognizer_unavailable"
 
 
@@ -241,3 +253,11 @@ def clean(text: object, limit: int) -> str:
     last, so the result never holds more than ``limit`` characters."""
     kept = "".join(c for c in str(text) if unicodedata.category(c) not in _DROPPED)
     return kept[:limit]
+
+
+def failed_page(number: int, verdict: str) -> bytes:
+    """The page JSON of a page that was judged and not read (LLD 3.1.1): the verdict alone, one of
+    ``PAGE_VERDICTS``, no reason a file could shape, so that one page never fails its
+    neighbours."""
+    record = {"page_no": number, "failed": verdict}
+    return json.dumps(record, sort_keys=True, separators=(",", ":")).encode()

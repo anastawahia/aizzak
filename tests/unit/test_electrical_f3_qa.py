@@ -1021,7 +1021,7 @@ def test_tokens_a_page_of_five_thousand_words_stays_in_reading_order() -> None:
 def test_tokens_the_service_version_moved_with_the_fill_order() -> None:
     # 1.1.0 carried the fill order; INC-2 PR-B (schema 2: extract, render) made it 2.0.0, and the
     # tokens' behaviour is what the tests below pin
-    assert SERVICE_VERSION == "2.0.0"
+    assert SERVICE_VERSION == "2.1.0"
 
 
 # --- re-test 1: ratings inside groups, the text flags on members, the tally budget -----------

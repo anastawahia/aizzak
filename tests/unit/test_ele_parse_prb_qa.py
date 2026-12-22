@@ -47,10 +47,13 @@ from services.ele_parse import (
     content_ops,
     contract,
     frames,
+    page_runner,
     primitives,
     render,
     sandbox,
 )
+
+from tests.unit.support_ele_parse import extract as _extract
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICE = ROOT / "services" / "ele_parse"
@@ -88,12 +91,6 @@ def _form(doc: Any, content: bytes, resources: str = "") -> int:
     )
     doc.update_stream(xref, content)
     return xref
-
-
-def _extract(path: Path, pages: list[int] | None = None) -> frames.Frame:
-    answer = child.handle({"op": "extract", "path": str(path), "pages": pages or [1]})
-    assert isinstance(answer, bytes), answer
-    return frames.decode(answer)
 
 
 def _page_json(frame: frames.Frame, number: int = 1) -> dict[str, Any]:
@@ -354,7 +351,7 @@ def test_ac3_ac7_two_processes_under_different_hash_seeds_give_the_same_bytes(
     pdf = _dense_pdf(tmp_path)
     seen: set[tuple[str, str, str]] = set()
     for seed in ("0", "1", "random"):
-        blob = _child_blob({"op": "extract", "path": str(pdf), "pages": [1]}, 1536, seed)
+        blob = _child_blob({"op": "extract", "path": str(pdf), "page": 1}, 1536, seed)
         frame = frames.decode(blob)
         meta = json.loads(frame.parts[0].data)
         meta["stats"]["extract_ms"] = 0  # the one timing field: deviation 2 of the developer
@@ -602,7 +599,7 @@ def test_ac6_a_real_child_judges_a_page_past_the_content_cap_and_serves_its_neig
     assert MARKER.encode() not in data
 
 
-def test_ac6_a_decompression_bomb_in_a_filter_chain_is_a_page_verdict_or_a_507(
+def test_ac6_a_decompression_bomb_in_a_filter_chain_is_a_page_verdict(
     stage: Path,
 ) -> None:
     doc = pymupdf.open()
@@ -611,29 +608,18 @@ def test_ac6_a_decompression_bomb_in_a_filter_chain_is_a_page_verdict_or_a_507(
     doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
     path = stage / WS_ID / f"{DOC_ID}.pdf"
     doc.save(str(path))
-    op = sandbox.OP_LIMITS["extract"]
-    try:
-        blob = sandbox.run_child_frame(
-            {"op": "extract", "path": str(path), "pages": [1, 2]},
-            timeout_s=60,
-            limits=op.limits_for(60),
-            answer_bytes=op.answer_bytes,
-        )
-    except contract.ContractError as exc:
-        assert exc.status == 507, (exc.status, exc.code)  # the memory path of LLD 3.1.6
-        return
-    assert _page_json(frames.decode(blob), 1).get("failed") == "too_complex"
+    frame = frames.decode(page_runner.extract(path, [1, 2]))
+    # the neighbour is returned whatever became of the bomb's child
+    assert _page_json(frame, 1).get("failed") in ("too_complex", "memory_limit", "crashed")
+    assert _page_json(frame, 2)["stats"]["primitives"] == 1
 
 
 def test_ac6_a_curve_with_absurd_control_points_does_not_crash_the_page(tmp_path: Path) -> None:
     doc = pymupdf.open()
     _raw_page(doc, b"10 10 m 30000000 5 20 40000000 50 50 c S")
     doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
-    answer = child.handle(
-        {"op": "extract", "path": str(_save(doc, tmp_path / "far.pdf")), "pages": [1, 2]}
-    )
-    assert isinstance(answer, bytes)
-    assert _page_json(frames.decode(answer), 2)["stats"]["primitives"] == 1
+    frame = _extract(_save(doc, tmp_path / "far.pdf"), [1, 2])
+    assert _page_json(frame, 2)["stats"]["primitives"] == 1
 
 
 def test_ac6_far_away_lines_and_rectangles_are_cut_not_overflowed(tmp_path: Path) -> None:
@@ -686,7 +672,7 @@ def test_ac6_the_answer_cap_is_enforced_on_the_real_child(tmp_path: Path) -> Non
     started = time.monotonic()
     with pytest.raises(contract.ContractError) as raised:
         sandbox.run_child_frame(
-            {"op": "extract", "path": str(pdf), "pages": [1]},
+            {"op": "extract", "path": str(pdf), "page": 1},
             timeout_s=60,
             limits=op.limits_for(60),
             answer_bytes=2_000,  # the real answer is ~40 KB
@@ -1168,5 +1154,5 @@ def test_ac29_nothing_of_the_service_reaches_into_the_platform() -> None:
 def test_ac29_the_import_contracts_and_the_service_version_moved_together() -> None:
     config = (ROOT / ".importlinter").read_text()
     assert config.count("[importlinter:contract:") == 9
-    assert SERVICE_VERSION == "2.0.0" and contract.SCHEMAS == (1, 2)
-    assert set(sandbox.OP_LIMITS) == {"summary", "pages", "extract", "render"}
+    assert SERVICE_VERSION == "2.1.0" and contract.SCHEMAS == (1, 2)
+    assert set(sandbox.OP_LIMITS) == {"summary", "pages", "open", "extract", "render"}

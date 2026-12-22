@@ -17,7 +17,9 @@ from typing import Any
 
 import pymupdf
 import pytest
-from services.ele_parse import child, content_ops, frames, primitives
+from services.ele_parse import content_ops, frames, primitives
+
+from tests.unit.support_ele_parse import extract as _extract
 
 
 def _bug(number: int, why: str) -> Any:
@@ -49,12 +51,6 @@ def _use_forms(doc: Any, page: Any, forms: dict[str, int]) -> None:
 def _save(doc: Any, path: Path) -> Path:
     pymupdf.open("pdf", doc.tobytes()).save(str(path))
     return path
-
-
-def _extract(path: Path, pages: list[int] | None = None) -> frames.Frame:
-    answer = child.handle({"op": "extract", "path": str(path), "pages": pages or [1]})
-    assert isinstance(answer, bytes), answer
-    return frames.decode(answer, op="extract")
 
 
 def _page_json(frame: frames.Frame, number: int = 1) -> dict[str, Any]:

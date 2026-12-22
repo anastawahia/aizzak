@@ -19,6 +19,8 @@ import pymupdf
 import pytest
 from services.ele_parse import child, content_ops, contract, frames, native_text, primitives
 
+from tests.unit.support_ele_parse import extract
+
 FONT = pymupdf.Font("cjk").buffer
 
 
@@ -44,12 +46,6 @@ def _raw_page(
     doc.update_stream(xref, content, compress=compress)
     page.set_contents(xref)
     return page
-
-
-def extract(path: Path, pages: list[int] | None = None) -> frames.Frame:
-    answer = child.handle({"op": "extract", "path": str(path), "pages": pages or [1]})
-    assert isinstance(answer, bytes), answer
-    return frames.decode(answer)
 
 
 def page_json(frame: frames.Frame, number: int = 1) -> dict[str, Any]:
@@ -718,26 +714,27 @@ def test_ac6_the_content_is_measured_in_chunks_without_holding_the_decoded_bytes
 def test_ac6_a_frame_whose_pages_would_pass_the_answer_cap_fails_only_the_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(frames, "MAX_EXTRACT_ANSWER", 300)
     doc = pymupdf.open()
     for _ in range(2):
         doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
-    frame_bytes = child.handle(
-        {"op": "extract", "path": str(_save(doc, tmp_path / "cap.pdf")), "pages": [1, 2]}
-    )
-    assert isinstance(frame_bytes, bytes)
-    frame = frames.decode(frame_bytes)
-    assert [(p.page, p.kind) for p in frame.parts][-1][1] == "page_json"
-    assert any(page_json(frame, n).get("failed") == "too_complex" for n in (1, 2))
+    path = _save(doc, tmp_path / "cap.pdf")
+    first = sum(len(p.data) for p in extract(path, [1]).parts)
+    reserved = frames.MAX_HEADER_BYTES + len(frames.MAGIC) + 4
+    monkeypatch.setattr(frames, "MAX_EXTRACT_ANSWER", reserved + first + 100)
+    frame = extract(path, [1, 2])
+    assert "failed" not in page_json(frame, 1)
+    assert page_json(frame, 2) == {"page_no": 2, "failed": "not_attempted"}
 
 
 def test_ac6_a_page_number_past_the_document_is_bad_range(tmp_path: Path) -> None:
     doc = pymupdf.open()
     doc.new_page()
-    answer = child.handle(
-        {"op": "extract", "path": str(_save(doc, tmp_path / "one.pdf")), "pages": [3]}
-    )
+    path = _save(doc, tmp_path / "one.pdf")
+    answer = child.handle({"op": "extract", "path": str(path), "page": 3})
     assert answer == {"ok": False, "code": "bad_range", "detail": "the PDF has 1 pages"}
+    with pytest.raises(contract.ContractError) as raised:
+        extract(path, [3])
+    assert (raised.value.status, raised.value.code) == (422, "bad_range")
 
 
 def test_the_contract_names_every_part_of_the_page_json(tmp_path: Path) -> None:

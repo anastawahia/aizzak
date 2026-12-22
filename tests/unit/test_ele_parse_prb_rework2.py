@@ -29,10 +29,13 @@ from services.ele_parse import (
     contract,
     frames,
     native_text,
+    page_runner,
     primitives,
     reuse,
     sandbox,
 )
+
+from tests.unit.support_ele_parse import extract as _extract
 
 
 # ------------------------------------------------------------------------------ helpers
@@ -67,12 +70,6 @@ def _lines(count: int) -> bytes:
 def _save(doc: Any, path: Path) -> Path:
     pymupdf.open("pdf", doc.tobytes()).save(str(path))
     return path
-
-
-def _extract(path: Path, pages: list[int] | None = None) -> frames.Frame:
-    answer = child.handle({"op": "extract", "path": str(path), "pages": pages or [1]})
-    assert isinstance(answer, bytes), answer
-    return frames.decode(answer, op="extract")
 
 
 def _page_json(frame: frames.Frame, number: int = 1) -> dict[str, Any]:
@@ -345,17 +342,10 @@ def _read_near_budget(tmp_path: Path, percent: int) -> tuple[Any, Any, float]:
     _near_budget_page(doc, percent)
     doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
     path = _save(doc, tmp_path / "near.pdf")
-    limits = sandbox.OP_LIMITS["extract"]
-    timeout = limits.timeout_for(2)
     started = time.monotonic()
-    blob = sandbox.run_child_frame(
-        {"op": "extract", "path": str(path), "pages": [1, 2]},
-        timeout_s=timeout,
-        limits=limits.limits_for(timeout),
-        answer_bytes=limits.answer_bytes,
-    )
+    blob = page_runner.extract(path, [1, 2])
     elapsed = time.monotonic() - started
-    frame = frames.decode(blob, max_bytes=limits.answer_bytes, op="extract")
+    frame = frames.decode(blob, op="extract")
     return _page_json(frame, 1), _page_json(frame, 2), elapsed
 
 
@@ -594,7 +584,7 @@ def test_s15_an_ordinary_failure_is_not_one(exc: Exception) -> None:
 @pytest.mark.parametrize(
     "exc", [_system_error_from_memory(), _fz_system("code=2: realloc (999 bytes) failed")]
 )
-def test_s15_extract_ends_the_request_instead_of_judging_the_page(
+def test_s15_extract_ends_the_page_child_instead_of_judging_the_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exc: Exception
 ) -> None:
     doc = pymupdf.open()
@@ -606,10 +596,10 @@ def test_s15_extract_ends_the_request_instead_of_judging_the_page(
 
     monkeypatch.setattr(primitives, "extract_page", boom)
     with pytest.raises(type(exc)):
-        child.handle({"op": "extract", "path": str(path), "pages": [1]})
+        child.handle({"op": "extract", "path": str(path), "page": 1})
 
 
-def test_s15_a_failure_that_is_not_memory_is_still_the_pages_verdict(
+def test_s15_a_failure_that_is_not_memory_is_not_read_as_memory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     doc = pymupdf.open()
@@ -620,7 +610,10 @@ def test_s15_a_failure_that_is_not_memory_is_still_the_pages_verdict(
         raise _fz_system("code=7: syntax error in content stream")
 
     monkeypatch.setattr(primitives, "extract_page", boom)
-    assert _page_json(_extract(path)) == {"page_no": 1, "failed": "parse_error"}
+    with pytest.raises(Exception) as raised:
+        child.handle({"op": "extract", "path": str(path), "page": 1})
+    # ``child.main`` exits 4, which the parent reads as ``parse_error`` for this page
+    assert not child.is_allocation_failure(raised.value)
 
 
 # ------------------------------------------------------------------------------ QA-B-8 (guard)

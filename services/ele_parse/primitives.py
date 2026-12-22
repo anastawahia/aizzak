@@ -612,10 +612,3 @@ def extract_page(
     if len(bundle) > frames.MAX_PRIMITIVES_BYTES:
         raise TooComplex("primitives")
     return body, bundle
-
-
-def failed_page(number: int, verdict: str = contract.TOO_COMPLEX) -> bytes:
-    """The page JSON of a page that was judged and not read (LLD 3.1.1): the verdict alone, no
-    reason a file could shape. ``too_complex`` is a bound of LLD 3.1.6; ``parse_error`` is a page
-    MuPDF or the extraction itself could not read, so that it does not fail its neighbours."""
-    return _json_bytes({"page_no": number, "failed": verdict})

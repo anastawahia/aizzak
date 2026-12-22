@@ -30,11 +30,14 @@ from services.ele_parse import (
     frames,
     links,
     native_text,
+    page_runner,
     primitives,
     render,
     reuse,
     sandbox,
 )
+
+from tests.unit.support_ele_parse import extract as _extract
 
 
 # ------------------------------------------------------------------------------ helpers
@@ -63,12 +66,6 @@ def _use_forms(doc: Any, page: Any, forms: dict[str, int]) -> None:
 def _save(doc: Any, path: Path) -> Path:
     pymupdf.open("pdf", doc.tobytes()).save(str(path))
     return path
-
-
-def _extract(path: Path, pages: list[int] | None = None) -> frames.Frame:
-    answer = child.handle({"op": "extract", "path": str(path), "pages": pages or [1]})
-    assert isinstance(answer, bytes), answer
-    return frames.decode(answer, op="extract")
 
 
 def _page_json(frame: frames.Frame, number: int = 1) -> dict[str, Any]:
@@ -437,21 +434,30 @@ def test_r6_the_attribution_of_an_exported_style_page_is_exact(tmp_path: Path) -
 
 
 # ------------------------------------------------------------------------------ review #7, S-7
-def test_r7_the_frame_never_passes_the_answer_cap_even_when_pages_fill_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    body, bundle = b"j" * frames.MAX_PAGE_JSON_BYTES_V2, b"p" * frames.MAX_PRIMITIVES_BYTES
-    monkeypatch.setattr(primitives, "extract_page", lambda *_a, **_k: (body, bundle))
-    document = types.SimpleNamespace(page_count=8)
-    blob = child._extract(document, {"pages": [1, 2, 3, 4, 5]})
+def test_r7_the_frame_never_passes_the_answer_cap_even_when_pages_fill_it(tmp_path: Path) -> None:
+    body, bundle = b"j" * frames.MAX_PAGE_JSON_BYTES_V2, b"EPP1" + b"p" * (12 * 1024 * 1024 - 4)
+
+    def run(request: Any, **_kwargs: Any) -> sandbox.ChildResult:
+        if request["op"] == "open":
+            return sandbox.ChildResult(sandbox.Outcome.OK, b'{"ok":true,"result":{"page_count":8}}')
+        number = request["page"]
+        parts = [
+            frames.Part(number, "page_json", f"p{number}.json", body),
+            frames.Part(number, "primitives", f"p{number}.epp1", bundle),
+        ]
+        return sandbox.ChildResult(sandbox.Outcome.OK, frames.encode("extract", parts, "x"))
+
+    path = tmp_path / "any.pdf"
+    path.write_bytes(b"%PDF-")
+    blob = page_runner.extract(path, [1, 2, 3, 4, 5], run=run)
     assert len(blob) <= frames.MAX_EXTRACT_ANSWER  # 1,361 bytes over before
     got = frames.decode(blob)
     verdicts = {
         p.page: json.loads(p.data) for p in got.parts if p.kind == "page_json" and p.page > 3
     }
     assert verdicts == {
-        4: {"page_no": 4, "failed": "too_complex"},
-        5: {"page_no": 5, "failed": "too_complex"},
+        4: {"page_no": 4, "failed": "not_attempted"},
+        5: {"page_no": 5, "failed": "not_attempted"},
     }
     assert {p.page for p in got.parts if p.kind == "primitives"} == {1, 2, 3}
 
@@ -548,7 +554,7 @@ def test_r9_a_very_wide_page_renders_at_a_lower_scale_and_says_so(tmp_path: Path
 def test_r10_page_zero_is_refused_by_the_child() -> None:
     document = types.SimpleNamespace(page_count=3)
     with pytest.raises(contract.ContractError) as caught:
-        child._extract(document, {"pages": [0, 1]})
+        child._extract(document, {"page": 0})
     assert (caught.value.status, caught.value.code) == (422, contract.BAD_RANGE)
     with pytest.raises(contract.ContractError):
         child._render(document, {"page": 0, "levels": [0, 1]})
@@ -583,9 +589,10 @@ def _fake_frame(names: list[str]) -> bytes:
 def test_s10_a_part_named_like_the_header_file_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(sandbox, "run_child_frame", lambda *_a, **_k: _fake_frame(["frame.json"]))
+    monkeypatch.setattr(page_runner, "extract", lambda *_a, **_k: _fake_frame(["frame.json"]))
     out = tmp_path / "out"
-    assert cli._run_frame_command("extract", {"op": "extract", "pages": [1]}, 1, out) == 2
+    request: dict[str, object] = {"op": "extract", "path": "x.pdf", "pages": [1]}
+    assert cli._run_frame_command("extract", request, 1, out) == 2
     assert not (out / "frame.json").exists()
 
 
@@ -662,18 +669,14 @@ def test_qa4_a_huge_media_box_does_not_overflow_a_clipped_line(tmp_path: Path) -
     page = _raw_page(doc, b"0 0 m 3e7 3e7 l S 10 10 m 20 20 l S", width=200, height=200)
     doc.xref_set_key(page.xref, "MediaBox", "[0 0 3e7 3e7]")
     doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
-    answer = child.handle(
-        {"op": "extract", "path": str(_save(doc, tmp_path / "huge.pdf")), "pages": [1, 2]}
-    )
-    assert isinstance(answer, bytes)
-    frame = frames.decode(answer)
+    frame = _extract(_save(doc, tmp_path / "huge.pdf"), [1, 2])
     assert _page_json(frame, 2)["stats"]["primitives"] == 1
     assert "failed" not in _page_json(frame, 1) or _page_json(frame, 1)["failed"] == "too_complex"
 
 
 # ------------------------------------------------------------------------------ QA-B-5
 def test_qa5_one_page_that_fails_does_not_fail_its_neighbours(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     real = primitives.extract_page
 
@@ -685,22 +688,36 @@ def test_qa5_one_page_that_fails_does_not_fail_its_neighbours(
     doc = pymupdf.open()
     for _ in range(2):
         doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
+    path = _save(doc, tmp_path / "two.pdf")
     monkeypatch.setattr(primitives, "extract_page", flaky)
-    frame = frames.decode(child._extract(doc, {"pages": [1, 2]}))
+
+    def run(request: Any, **_kwargs: Any) -> sandbox.ChildResult:
+        try:  # the failure ends the page's child (exit 4); the parent gives the verdict
+            answer = child.handle(dict(request))
+        except RuntimeError:
+            return sandbox.ChildResult(sandbox.Outcome.FAILED)
+        data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+        return sandbox.ChildResult(sandbox.Outcome.OK, data)
+
+    frame = frames.decode(page_runner.extract(path, [1, 2], run=run))
     assert _page_json(frame, 1) == {"page_no": 1, "failed": "parse_error"}
     assert _page_json(frame, 2)["stats"]["primitives"] == 1
 
 
 @pytest.mark.parametrize("error", [MemoryError(), RuntimeError("code=2: realloc (9 bytes) failed")])
-def test_qa5_a_memory_failure_still_ends_the_request(
-    monkeypatch: pytest.MonkeyPatch, error: Exception
+def test_qa5_a_memory_failure_ends_the_pages_child_as_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
     def fail(*_a: Any, **_k: Any) -> Any:
         raise error
 
+    doc = pymupdf.open()
+    doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
+    path = _save(doc, tmp_path / "one.pdf")
     monkeypatch.setattr(primitives, "extract_page", fail)
     with pytest.raises(type(error)):
-        child._extract(types.SimpleNamespace(page_count=2), {"pages": [1]})
+        child.handle({"op": "extract", "path": str(path), "page": 1})
+    assert child.is_allocation_failure(error)  # ``child.main`` exits 3 for it
 
 
 # ------------------------------------------------------------------------------ S-4

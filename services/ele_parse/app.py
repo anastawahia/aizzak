@@ -4,7 +4,8 @@
 contract (``contract.py``): ``summary`` and ``pages`` answer JSON (schema 1), ``extract`` and
 ``render`` a binary frame (schema 2, ``frames.py``). The server itself never opens a PDF: it
 validates the request, resolves the named file inside ``ELE_PARSE_STAGE_ROOT``, and hands the
-work to a fresh limited child (``sandbox.py``). A body over 4 KiB (16 KiB for ``extract`` and
+work to a fresh limited child (``sandbox.py``), or for ``extract`` to one child per page
+(``page_runner.py``). A body over 4 KiB (16 KiB for ``extract`` and
 ``render``) is refused unread; a path that is not ``<uuid>/<uuid>.pdf``, resolves outside the
 root, is a symlink or is not a regular file is ``400``/``404``. At most
 ``ELE_PARSE_MAX_CHILDREN`` children run at once; the next request is ``503 busy`` with
@@ -18,6 +19,8 @@ from __future__ import annotations
 
 import json
 import os
+import select
+import socket
 import threading
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -26,7 +29,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Final
 
-from services.ele_parse import SERVICE_VERSION, contract, sandbox
+from services.ele_parse import SERVICE_VERSION, contract, page_runner, sandbox
 
 PYMUPDF_VERSION_KEY: Final = "pymupdf_version"
 FRAME_TYPE: Final = "application/octet-stream"
@@ -172,13 +175,17 @@ class _Handler(BaseHTTPRequestHandler):
             raise contract.ContractError(
                 503, contract.RECOGNIZER_UNAVAILABLE, "no text recogniser is installed"
             )
-        op = sandbox.OP_LIMITS["extract"]
-        frame = self._run_frame(
-            request.file,
-            {"op": "extract", "pages": list(request.pages)},
-            op,
-            op.timeout_for(len(request.pages)),
-        )
+        path = resolve(self.server.config.stage_root, request.file)
+        if not self.server.children.acquire(blocking=False):
+            raise contract.ContractError(503, "busy", "all inspection slots are in use")
+        try:
+            # one slot, one child at a time in it, however many pages (``page_runner``)
+            frame = page_runner.extract(path, request.pages, cancelled=self._client_gone)
+        except sandbox.Cancelled:
+            self.close_connection = True  # nobody is left to answer
+            return
+        finally:
+            self.server.children.release()
         self._send_frame(frame)
 
     def _render(self, body: object) -> None:
@@ -224,6 +231,18 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.children.release()
 
     # -- http plumbing -------------------------------------------------------------
+    def _client_gone(self) -> bool:
+        """Whether the client closed its side. ``poll`` first: with a socket timeout set, ``recv``
+        on a socket with nothing to read would wait instead of saying so."""
+        poller = select.poll()
+        try:
+            poller.register(self.connection, select.POLLIN)
+            if not poller.poll(0):
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
     def _read_json(self, limit: int) -> object:
         try:
             length = int(self.headers.get("Content-Length", "0"))

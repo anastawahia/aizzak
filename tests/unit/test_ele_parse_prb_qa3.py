@@ -27,7 +27,9 @@ from typing import Any
 
 import pymupdf
 import pytest
-from services.ele_parse import child, content_ops, frames, sandbox
+from services.ele_parse import content_ops, sandbox
+
+from tests.unit.support_ele_parse import extract
 
 _FONT = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
 _FORM = "<</Type/XObject/Subtype/Form/BBox[0 0 2400 1700]>>"
@@ -70,10 +72,8 @@ def _save(doc: Any, path: Path) -> Path:
 
 def _read(path: Path, pages: list[int]) -> tuple[list[dict[str, Any]], float]:
     started = time.monotonic()
-    answer = child.handle({"op": "extract", "path": str(path), "pages": pages})
+    frame = extract(path, pages)
     elapsed = time.monotonic() - started
-    assert isinstance(answer, bytes)
-    frame = frames.decode(answer, op="extract")
     metas = [json.loads(p.data) for p in frame.parts if p.kind == "page_json"]
     return metas, elapsed
 
