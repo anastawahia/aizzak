@@ -235,7 +235,7 @@ def test_rework_s3_a_long_word_never_takes_the_sample_past_its_cap() -> None:
 
 def test_the_service_version_is_2_and_the_pipeline_version_is_unchanged() -> None:
     # INC-2 PR-B: schema 2 operations arrive, so the major version moves (LLD 6.1)
-    assert SERVICE_VERSION == "2.1.0" and PIPELINE_VERSION == "1.3.0"
+    assert SERVICE_VERSION == "2.1.0" and PIPELINE_VERSION == "1.4.0"
 
 
 def test_two_inspections_of_one_file_are_the_same_bytes(tmp_path: Path) -> None:
