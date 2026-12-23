@@ -677,6 +677,7 @@ def test_no_vulnerability_exception_is_left_to_hide_a_pip_advisory() -> None:
     """The real policy, the real checker: pip with an advisory is a violation, not excepted."""
     policy = base.sc.load_policy(_DIR / "license-policy.toml")
     audit = base._audit(("pip", "25.0.1", [base._vuln("PYSEC-2026-3721", ["26.2"])]))
-    report = base.sc.check_vulnerabilities(audit, ["pip==25.0.1"], policy, base._TODAY)
+    today = base._day_in_force(policy)
+    report = base.sc.check_vulnerabilities(audit, ["pip==25.0.1"], policy, today)
     assert report.violations
     assert report.excepted == 0
