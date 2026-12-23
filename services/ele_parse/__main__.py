@@ -240,6 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         sys.stdout.write(json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n")
         return 0
+    sandbox.forbid_dumping()  # a child of the same user must not reach the server's pipes
     server = make_server(config)
     try:
         server.serve_forever()

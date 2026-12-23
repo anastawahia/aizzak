@@ -41,3 +41,18 @@ def trusted(scan: content_ops.Scan, paths: int) -> bool:
     paths. (``content_ops.attribution`` adds the witness and the annotations.)"""
     covered = scan.exhausted is None and scan.unattributed is None
     return covered and scan.paints == paths == len(scan.x)
+
+
+def add_stream(doc: Any, content: bytes, dictionary: str = "<<>>", *, compress: bool = True) -> int:
+    """A new stream object of ``doc``."""
+    xref: int = doc.get_new_xref()
+    doc.update_object(xref, dictionary)
+    doc.update_stream(xref, content, compress=compress)
+    return xref
+
+
+def add_object(doc: Any, text: str) -> int:
+    """A new object of ``doc``, written as ``text``."""
+    xref: int = doc.get_new_xref()
+    doc.update_object(xref, text)
+    return xref

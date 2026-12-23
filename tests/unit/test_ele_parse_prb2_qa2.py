@@ -13,6 +13,7 @@ Synthetic PDFs only, generated in ``tmp_path`` or in memory.
 
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import random
@@ -24,24 +25,16 @@ import pymupdf
 import pytest
 from services.ele_parse import content_ops, inspect, primitives
 
+from tests.unit.support_ele_parse import add_object as _object
+from tests.unit.support_ele_parse import add_stream
+
 _BOX: Final = "/Type/XObject/Subtype/Form/BBox[0 0 300 200]"
 _JUNK: Final = (
     b"/P1 /X1 /F1 /C1 /Pattern 1 0 [ ] << >> (x) <41> true null q Q cm Do gs scn sc cs Tf Tj TJ "
     b"BT ET BDC BMC EMC BX EX d n h W re m l S f 1e3 1.2.3 --1 { } BI ID EI ' sh DP MP d0 )"
 ).split()
 
-
-def _stream(doc: Any, content: bytes, dictionary: str = "<<>>") -> int:
-    xref: int = doc.get_new_xref()
-    doc.update_object(xref, dictionary)
-    doc.update_stream(xref, content, compress=False)
-    return xref
-
-
-def _object(doc: Any, text: str) -> int:
-    xref: int = doc.get_new_xref()
-    doc.update_object(xref, text)
-    return xref
+_stream = functools.partial(add_stream, compress=False)
 
 
 def _open(doc: Any) -> Any:

@@ -7,8 +7,8 @@ hostile PDF does is bounded to this process.
 Schema-2 operations (``extract``, ``render``) answer with a BINARY frame (``frames.py``) instead,
 written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
 
-Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile`` (the limits it applies to itself
-first). Request: ``{"op": "open", "path": ...}``, ``{"op": "summary", "path": ...}``,
+Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile``, ``--nproc`` (the limits it applies
+to itself first). Request: ``{"op": "open", "path": ...}``, ``{"op": "summary", "path": ...}``,
 ``{"op": "pages", "path": ..., "first": n, "last": m, "token_sample": k}``, ``{"op": "extract",
 "path": ..., "page": n, "outline": bool}`` (ONE page, ``page_runner.py``) or ``{"op": "render",
 "path": ..., "page": n, "levels": [...]}``. (The request of ``extract`` will also carry
@@ -185,9 +185,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--memory-mb", type=int, required=True)
     parser.add_argument("--cpu-seconds", type=int, required=True)
     parser.add_argument("--nofile", type=int, default=64)
+    parser.add_argument("--nproc", type=int, default=0)
     args = parser.parse_args(argv)
     # The limits come first: nothing below touches a PDF or imports PyMuPDF before they hold.
-    sandbox.apply_limits(sandbox.Limits(args.memory_mb, args.cpu_seconds, args.nofile))
+    sandbox.apply_limits(sandbox.Limits(args.memory_mb, args.cpu_seconds, args.nofile, args.nproc))
     # A write to a regular file would raise SIGXFSZ under RLIMIT_FSIZE=0 and kill us; make it
     # an ordinary error instead. Nothing here writes a file anyway (no bytecode, read-only fs).
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)

@@ -2,12 +2,15 @@
 
 Every request gets its own ``python -m services.ele_parse.child``, which calls ``apply_limits``
 as the FIRST thing it does -- before it imports PyMuPDF or opens the file: ``RLIMIT_AS``
-(memory), ``RLIMIT_CPU``, ``RLIMIT_FSIZE = 0`` (no file writes) and ``RLIMIT_NOFILE``. The limits
+(memory), ``RLIMIT_CPU``, ``RLIMIT_FSIZE = 0`` (no file writes), ``RLIMIT_NOFILE`` and
+``RLIMIT_NPROC`` (no new process or thread). Neither the child nor the server can be read through
+``/proc`` by another process of the same user (``forbid_dumping``). The limits
 travel as arguments of the child. (``subprocess``'s ``preexec_fn`` would set them one step
 earlier, between ``fork`` and ``exec``, but Python documents it as unsafe in a threaded parent
 -- this server is threaded -- so the child sets its own, which costs nothing the file could
 exploit: the PDF is not touched until they are in force.) The parent waits with a timeout and
-kills the whole process group when it runs out.
+kills the whole process group when it runs out. Nothing reads a child's pipe after ``run`` has
+returned: each reader thread owns its descriptor and is stopped and joined first.
 
 ``run`` says how the child ended (``Outcome``); it never raises for what the child did. The
 schema-1 operations and ``render`` turn an outcome into the contract's status (``run_child``,
@@ -26,6 +29,7 @@ import json
 import math
 import os
 import resource
+import select
 import signal
 import subprocess
 import sys
@@ -53,7 +57,7 @@ _REJECTION_TEXT: Final = {
     contract.BAD_RANGE: "the page range is outside the document",
 }
 _READ_CHUNK: Final = 64 * 1024
-_JOIN_S: Final = 5.0
+_DRAIN_S: Final = 1.0  # what is left in a pipe of a child that has exited is read within this
 _CANCEL_POLL_S: Final = 0.25  # how often a running child's caller is asked whether it still waits
 _PR_SET_DUMPABLE: Final = 4
 _MAX_REFUSAL_BYTES: Final = 4 * 1024  # a refusal is a short JSON object, never a result
@@ -90,11 +94,20 @@ class Cancelled(Exception):
     """The client left while the child was working; the child is already killed."""
 
 
+class NotStarted(contract.ContractError):
+    """No child could be started (no memory, processes, descriptors or threads): the service is
+    busy, and nothing is known about the file."""
+
+    def __init__(self) -> None:
+        super().__init__(503, "busy", "no child process could be started")
+
+
 @dataclass(frozen=True, slots=True)
 class Limits:
     memory_mb: int
     cpu_seconds: int
     nofile: int = _NOFILE
+    nproc: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +119,9 @@ class OpLimits:
     memory_mb: int  # RLIMIT_AS
     page_wall_s: float
     nofile: int = _NOFILE  # RLIMIT_NOFILE
+    # RLIMIT_NPROC: 0 refuses every fork and thread. The kernel compares it with the processes
+    # and threads of the whole USER, so another value must count the server and the other child.
+    nproc: int = 0
     answer_bytes: int = contract.MAX_ANSWER_BYTES
     range_cap_s: float = 300.0
 
@@ -113,7 +129,7 @@ class OpLimits:
         return min(self.page_wall_s * units, self.range_cap_s)
 
     def limits_for(self, timeout_s: float) -> Limits:
-        return Limits(self.memory_mb, cpu_seconds_for(timeout_s), self.nofile)
+        return Limits(self.memory_mb, cpu_seconds_for(timeout_s), self.nofile, self.nproc)
 
 
 # summary and pages keep today's numbers (``app.Config`` can still override them from the
@@ -125,7 +141,7 @@ OP_LIMITS: Final[Mapping[str, OpLimits]] = MappingProxyType(
     {
         "summary": OpLimits(memory_mb=1024, page_wall_s=10.0),
         "pages": OpLimits(memory_mb=1024, page_wall_s=10.0),
-        "open": OpLimits(memory_mb=1024, page_wall_s=10.0),
+        "open": OpLimits(memory_mb=1024, page_wall_s=10.0, answer_bytes=_MAX_REFUSAL_BYTES),
         "extract": OpLimits(memory_mb=1280, page_wall_s=25.0, answer_bytes=PAGE_ANSWER_BYTES),
         "render": OpLimits(
             memory_mb=1024,
@@ -143,21 +159,29 @@ THREAD_ENV: Final = {
 }
 
 
+def forbid_dumping() -> None:
+    """``PR_SET_DUMPABLE = 0``: no core dump, and no other process of this user can open this
+    one's ``/proc`` descriptors or memory. The server calls it at start, a child at its start."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE) failed")
+
+
 def apply_limits(limits: Limits) -> None:
     """Called by the child before it touches any PDF; the limits cannot be raised again by an
     unprivileged process (the hard limit is lowered with the soft one). The CPU hard limit is one
     second above the soft one: at the soft limit the kernel sends SIGXCPU (a timeout), at the hard
     one SIGKILL, which would read as out of memory. The child cannot dump core, neither to a file
-    nor to the pipe program ``core_pattern`` may name (``PR_SET_DUMPABLE``)."""
-    libc = ctypes.CDLL(None, use_errno=True)  # before the address-space limit holds
-    if libc.prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE) failed")
+    nor to the pipe program ``core_pattern`` may name (``forbid_dumping``). With ``nproc`` 0 it
+    cannot fork or start a thread, so nothing of it outlives it (not enforced for root)."""
+    forbid_dumping()  # before the address-space limit holds
     memory = limits.memory_mb * _MIB
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_seconds, limits.cpu_seconds + 1))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (limits.nofile, limits.nofile))
+    resource.setrlimit(resource.RLIMIT_NPROC, (limits.nproc, limits.nproc))
 
 
 def child_argv(limits: Limits) -> list[str]:
@@ -170,6 +194,7 @@ def child_argv(limits: Limits) -> list[str]:
         str(limits.cpu_seconds),
         "--nofile",
         str(limits.nofile),
+        *(("--nproc", str(limits.nproc)) if limits.nproc else ()),  # the child's default is 0
     ]
 
 
@@ -184,44 +209,58 @@ def run(
 ) -> ChildResult:
     """Run one child and say how it ended. ``argv`` replaces the real child (tests use a stub that
     applies the limits itself). ``cancelled`` is asked every ``_CANCEL_POLL_S`` while the child
-    works; when it says yes the child is killed and ``Cancelled`` raised."""
+    works; when it says yes the child is killed and ``Cancelled`` raised. ``NotStarted`` when
+    there is no child to speak of. Returns by the deadline (plus the kill), whatever still holds
+    the child's pipes."""
     started = time.monotonic()
-    process = subprocess.Popen(
-        list(child_argv(limits) if argv is None else argv),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=ROOT,
-        env=child_env(),
-        start_new_session=True,
-        close_fds=True,
-    )
-    assert process.stdin is not None and process.stdout is not None and process.stderr is not None
-    # Both pipes are read with a ceiling: a hostile child cannot fill this server's memory with
-    # an answer (or a diagnostic) of any size; past the ceiling it is killed.
-    out = _BoundedReader(process, process.stdout, answer_bytes)
-    err = _BoundedReader(process, process.stderr, contract.MAX_STDERR_BYTES)
-    out.start()
-    err.start()
+    process: subprocess.Popen[bytes] | None = None
+    readers: list[_BoundedReader] = []
     try:
+        stop_read, stop_write = os.pipe()
+    except OSError as exc:
+        raise NotStarted from exc
+    try:
+        try:
+            process = subprocess.Popen(
+                list(child_argv(limits) if argv is None else argv),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=ROOT,
+                env=child_env(),
+                start_new_session=True,
+                close_fds=True,
+            )
+            assert process.stdin is not None
+            assert process.stdout is not None and process.stderr is not None
+            # Both pipes are read with a ceiling: a hostile child cannot fill this server's
+            # memory with an answer (or a diagnostic) of any size; past it the child is killed.
+            out = _start_reader(process, process.stdout, answer_bytes, stop_read)
+            readers.append(out)
+            err = _start_reader(process, process.stderr, contract.MAX_STDERR_BYTES, stop_read)
+            readers.append(err)
+        except (OSError, RuntimeError) as exc:  # RuntimeError: no thread could be started
+            raise NotStarted from exc
         with contextlib.suppress(OSError):  # a child that is already gone cannot be written to
             process.stdin.write(json.dumps(request).encode())
             process.stdin.close()
-        timed_out = not _wait(process, out, started + timeout_s, cancelled)
-        if timed_out:
-            _kill(process)
-        out.join(_JOIN_S)
-        err.join(_JOIN_S)
-    except BaseException:
-        _kill(process)
-        out.join(_JOIN_S)
-        err.join(_JOIN_S)
-        raise
+        deadline = started + timeout_s
+        timed_out = not _wait(process, out, deadline, cancelled)
+        if not timed_out:  # the diagnostics that are still in their pipe
+            err.join(min(_DRAIN_S, max(0.0, deadline - time.monotonic())))
     finally:
-        # the readers use the descriptors directly: nobody else closes the child's pipes
-        for pipe in (process.stdin, process.stdout, process.stderr):
-            with contextlib.suppress(OSError, ValueError):
-                pipe.close()
+        if process is not None and process.returncode is None:
+            _kill(process)
+        os.write(stop_write, b"\0")  # never read back: it stops every reader
+        for reader in readers:
+            reader.join()
+        os.close(stop_read)
+        os.close(stop_write)
+        if process is not None:
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        pipe.close()
     elapsed = time.monotonic() - started
     if timed_out:
         return ChildResult(Outcome.TIMEOUT, elapsed_s=elapsed)
@@ -364,36 +403,71 @@ def child_env() -> dict[str, str]:
 
 
 class _BoundedReader(threading.Thread):
-    """Reads one pipe of the child up to ``limit`` bytes; on the first byte past it the child's
-    process group is killed and ``overflowed`` is set."""
+    """Reads one pipe of the child up to ``limit`` bytes into one buffer; on the first byte past
+    it the child's process group is killed and ``overflowed`` is set. It reads a descriptor of
+    its OWN (a duplicate, closed by it alone), so its number cannot come to name another child's
+    pipe while it is being read, and it ends when ``stop_fd`` becomes readable even if a process
+    the child left behind still holds the pipe."""
 
-    def __init__(self, process: subprocess.Popen[bytes], stream: Any, limit: int) -> None:
+    def __init__(
+        self, process: subprocess.Popen[bytes], stream: Any, limit: int, stop_fd: int
+    ) -> None:
         super().__init__(daemon=True)
         self._process = process
-        self._fd = stream.fileno()  # taken now: the stream is closed by the caller later
         self._limit = limit
-        self._chunks: list[bytes] = []
+        self._stop_fd = stop_fd
+        self._buffer = bytearray()
         self.overflowed = False
+        self._fd = os.dup(stream.fileno())
+        os.set_blocking(self._fd, False)
+
+    def close(self) -> None:
+        os.close(self._fd)
 
     def run(self) -> None:
-        total = 0
-        fd = self._fd
+        try:
+            self._read()
+        finally:
+            self.close()
+
+    def _read(self) -> None:
+        poller = select.poll()
+        poller.register(self._fd, select.POLLIN)
+        poller.register(self._stop_fd, select.POLLIN)
         while True:
+            if any(fd == self._stop_fd for fd, _event in poller.poll()):
+                return
             try:
-                chunk = os.read(fd, _READ_CHUNK)
+                chunk = os.read(self._fd, _READ_CHUNK)
+            except BlockingIOError:
+                continue
             except OSError:
-                break
+                return
             if not chunk:
-                break
-            total += len(chunk)
-            if total > self._limit:
+                return
+            if len(self._buffer) + len(chunk) > self._limit:
                 self.overflowed = True
                 _kill_group(self._process)
-                break
-            self._chunks.append(chunk)
+                return
+            self._buffer += chunk
 
     def data(self) -> bytes:
-        return b"".join(self._chunks)
+        """What was read, once: the buffer is given up."""
+        data = bytes(self._buffer)
+        self._buffer = bytearray()
+        return data
+
+
+def _start_reader(
+    process: subprocess.Popen[bytes], stream: Any, limit: int, stop_fd: int
+) -> _BoundedReader:
+    reader = _BoundedReader(process, stream, limit, stop_fd)
+    try:
+        reader.start()
+    except BaseException:
+        reader.close()
+        raise
+    return reader
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:

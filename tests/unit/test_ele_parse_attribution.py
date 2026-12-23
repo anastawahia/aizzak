@@ -24,25 +24,14 @@ import pymupdf
 import pytest
 from services.ele_parse import content_ops, primitives, sandbox
 
+from tests.unit.support_ele_parse import add_object as _object
+from tests.unit.support_ele_parse import add_stream as _stream
 from tests.unit.support_ele_parse import extract
 
 _FORM: Final = "<</Type/XObject/Subtype/Form/BBox[0 0 300 200]>>"
 _HELVETICA: Final = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
 # a path in a layer that is off: the scan counts it, MuPDF does not draw it
 _HIDDEN: Final = b"/OC /Off BDC 10 100 m 200 100 l S EMC\n"
-
-
-def _stream(doc: Any, content: bytes, dictionary: str = "<<>>") -> int:
-    xref: int = doc.get_new_xref()
-    doc.update_object(xref, dictionary)
-    doc.update_stream(xref, content, compress=True)
-    return xref
-
-
-def _object(doc: Any, text: str) -> int:
-    xref: int = doc.get_new_xref()
-    doc.update_object(xref, text)
-    return xref
 
 
 def _page(doc: Any, content: bytes, resources: str = "", *, hidden: bool = True) -> Any:

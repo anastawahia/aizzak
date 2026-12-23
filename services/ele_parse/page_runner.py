@@ -35,13 +35,14 @@ _VERDICTS: Final[Mapping[sandbox.Outcome, str]] = {
 Runner = Callable[..., sandbox.ChildResult]
 
 
-def _identity(path: Path) -> tuple[int, int, int, int] | None:
+def _identity(path: Path) -> tuple[int, int, int, int, int] | None:
     """What tells one version of the staged file from another; ``None`` when it is gone."""
     try:
         found = os.stat(path)
     except OSError:
         return None
-    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
+    # ctime too: a writer can put the old mtime back, never the old ctime
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
 
 
 def _page_count(opened: sandbox.ChildResult) -> int:
@@ -104,7 +105,8 @@ def extract(
     changed while it was read (503 ``source_changed``). ``sandbox.Cancelled`` when ``cancelled``
     says the client left. A page's wall is the operation's page wall plus the time the file took
     to open; a page that no longer fits in the range cap, or whose parts no longer fit in the
-    answer, is ``not_attempted`` (the first page is always attempted and always fits)."""
+    answer, or whose child could not be started, is ``not_attempted`` (the first page is always
+    attempted and always fits)."""
     started = time.monotonic()
     identity = _identity(path)
     if identity is None:
@@ -143,7 +145,10 @@ def extract(
                 "page": number,
                 "outline": position == 0,
             }
-            found = page_parts(number, child(request, page_op, wall))
+            try:
+                found = page_parts(number, child(request, page_op, wall))
+            except sandbox.NotStarted:  # the pages already read are not lost with this one
+                found = _verdict(number, contract.NOT_ATTEMPTED)
             later = len(pages) - position - 1
             if sum(len(part.data) for part in found) > room - _VERDICT_ROOM * later:
                 found = _verdict(number, contract.NOT_ATTEMPTED)

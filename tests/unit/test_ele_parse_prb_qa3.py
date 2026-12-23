@@ -28,6 +28,7 @@ import pymupdf
 import pytest
 from services.ele_parse import content_ops, sandbox
 
+from tests.unit.support_ele_parse import add_stream as _stream
 from tests.unit.support_ele_parse import extract
 
 _FONT = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
@@ -42,13 +43,6 @@ def _raw_page(doc: Any, content: bytes, width: float = 300, height: float = 200)
     doc.update_stream(xref, content, compress=True)
     page.set_contents(xref)
     return page
-
-
-def _stream(doc: Any, content: bytes, dictionary: str = "<<>>") -> int:
-    xref = doc.get_new_xref()
-    doc.update_object(xref, dictionary)
-    doc.update_stream(xref, content, compress=True)
-    return xref
 
 
 def _lines(count: int) -> bytes:

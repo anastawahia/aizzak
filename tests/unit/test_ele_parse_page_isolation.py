@@ -36,18 +36,8 @@ from services.ele_parse import (
     sandbox,
 )
 
-
-def _stream(doc: Any, content: bytes, dictionary: str = "<<>>") -> int:
-    xref: int = doc.get_new_xref()
-    doc.update_object(xref, dictionary)
-    doc.update_stream(xref, content, compress=True)
-    return xref
-
-
-def _object(doc: Any, text: str) -> int:
-    xref: int = doc.get_new_xref()
-    doc.update_object(xref, text)
-    return xref
+from tests.unit.support_ele_parse import add_object as _object
+from tests.unit.support_ele_parse import add_stream as _stream
 
 
 def _raw_page(doc: Any, content: bytes, resources: str = "<<>>") -> Any:
