@@ -415,8 +415,15 @@ def test_ac6_no_process_survives_a_request_that_timed_out(tmp_path: Path) -> Non
     )
     assert result.outcome is sandbox.Outcome.TIMEOUT
     status = Path(f"/proc/{int(marker.read_text())}/status")
+
+    def gone() -> bool:
+        try:  # one read: it may be reaped between asking whether it is there and reading it
+            return "State:\tZ" in status.read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+
     for _ in range(100):  # the grandchild is reaped by init, not by us
-        if not status.exists() or "State:\tZ" in status.read_text():
+        if gone():
             break
         time.sleep(0.02)
-    assert not status.exists() or "State:\tZ" in status.read_text()
+    assert gone()
