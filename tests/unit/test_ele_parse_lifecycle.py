@@ -21,6 +21,8 @@ import pymupdf
 import pytest
 from services.ele_parse import app, contract, frames, page_runner, sandbox
 
+from tests.unit.support_ele_parse import same_descriptors
+
 _APPLY: Final = (
     "import os, signal, sys, threading, time; from services.ele_parse import sandbox; "
     "sandbox.apply_limits(sandbox.Limits(256, 30)); sys.stdin.read()\n"
@@ -100,11 +102,11 @@ def test_s23_a_late_writer_takes_nothing_from_the_next_child(
 
 
 def test_s23_no_descriptor_is_left_open() -> None:
-    before = len(os.listdir("/proc/self/fd"))
-    for _ in range(3):
-        assert _run("import sys; sys.stdin.read(); print('ok')").outcome is sandbox.Outcome.OK
-        _run("import time; time.sleep(30)", timeout_s=0.2)
-    assert len(os.listdir("/proc/self/fd")) == before
+    with same_descriptors():
+        for _ in range(3):
+            answered = _run("import sys; sys.stdin.read(); print('ok')")
+            assert answered.outcome is sandbox.Outcome.OK
+            _run("import time; time.sleep(30)", timeout_s=0.2)
 
 
 # ------------------------------------------------------------------ S-24

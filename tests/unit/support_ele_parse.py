@@ -8,7 +8,11 @@ page child (memory, a bug) is raised to the test instead of becoming the page's 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import contextlib
+import gc
+import os
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -49,3 +53,36 @@ def add_object(doc: Any, text: str) -> int:
     xref: int = doc.get_new_xref()
     doc.update_object(xref, text)
     return xref
+
+
+def _descriptors() -> dict[int, str]:
+    """Every open descriptor of this process and what it names."""
+    found: dict[int, str] = {}
+    for name in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):  # the one ``listdir`` itself held
+            found[int(name)] = os.readlink(f"/proc/self/fd/{name}")
+    return found
+
+
+@contextlib.contextmanager
+def same_descriptors(*, settle_s: float = 0.0) -> Iterator[None]:
+    """The body leaves the same descriptors open as it found: none added, none closed, none
+    swapped. What earlier tests left in reference cycles is closed first, and no collection runs
+    while the body does, so that it cannot close one in the middle. ``settle_s`` is how long
+    another thread may still take to close its own."""
+    gc.collect()
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        before = _descriptors()
+        yield
+        deadline = time.monotonic() + settle_s
+        while (after := _descriptors()) != before and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert after == before, (
+            f"opened {sorted(after.items() - before.items())}, "
+            f"closed {sorted(before.items() - after.items())}"
+        )
+    finally:
+        if collecting:
+            gc.enable()

@@ -29,7 +29,7 @@ import pymupdf
 import pytest
 from services.ele_parse import app, frames, membership, primitives, sandbox
 
-from tests.unit.support_ele_parse import add_object, add_stream, extract
+from tests.unit.support_ele_parse import add_object, add_stream, extract, same_descriptors
 
 _FORM: Final = "/Type/XObject/Subtype/Form/BBox[0 0 14000 300]"
 _STEP: Final = 2000  # hundredths between the starts of two writes; a path is at most 500 wide
@@ -357,35 +357,35 @@ def _children() -> set[str]:
 def test_ac6_a_child_that_cannot_be_read_leaves_nothing_behind(
     monkeypatch: pytest.MonkeyPatch, fails: str
 ) -> None:
-    descriptors, children = len(os.listdir("/proc/self/fd")), _children()
-    if fails in ("pipe", "dup"):
+    children = _children()
+    with same_descriptors():
+        if fails in ("pipe", "dup"):
 
-        def refuse(*_args: Any) -> Any:
-            raise OSError(24, "Too many open files")
+            def refuse(*_args: Any) -> Any:
+                raise OSError(24, "Too many open files")
 
-        monkeypatch.setattr(sandbox.os, fails, refuse)
-    else:
-        real, started = threading.Thread.start, []
+            monkeypatch.setattr(sandbox.os, fails, refuse)
+        else:
+            real, started = threading.Thread.start, []
 
-        def start(thread: threading.Thread) -> None:
-            if isinstance(thread, sandbox._BoundedReader):
-                started.append(thread)
-                if len(started) == (1 if fails == "first_reader" else 2):
-                    raise RuntimeError("can't start new thread")
-            real(thread)
+            def start(thread: threading.Thread) -> None:
+                if isinstance(thread, sandbox._BoundedReader):
+                    started.append(thread)
+                    if len(started) == (1 if fails == "first_reader" else 2):
+                        raise RuntimeError("can't start new thread")
+                real(thread)
 
-        monkeypatch.setattr(threading.Thread, "start", start)
-    with pytest.raises(sandbox.NotStarted) as raised:
-        sandbox.run(
-            {},
-            timeout_s=20.0,
-            limits=sandbox.Limits(256, 30),
-            answer_bytes=1024,
-            argv=["/bin/cat"],
-        )
+            monkeypatch.setattr(threading.Thread, "start", start)
+        with pytest.raises(sandbox.NotStarted) as raised:
+            sandbox.run(
+                {},
+                timeout_s=20.0,
+                limits=sandbox.Limits(256, 30),
+                answer_bytes=1024,
+                argv=["/bin/cat"],
+            )
     monkeypatch.undo()
     assert (raised.value.status, raised.value.code) == (503, "busy")
-    assert len(os.listdir("/proc/self/fd")) == descriptors
     assert _children() <= children
     assert not [t for t in threading.enumerate() if isinstance(t, sandbox._BoundedReader)]
 
@@ -399,33 +399,34 @@ def test_ac6_many_requests_at_once_get_an_answer_or_busy_and_give_every_slot_bac
     for _ in range(3):
         doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
     (tmp_path / name).write_bytes(doc.tobytes())
-    server = app.make_server(app.Config(stage_root=tmp_path, port=0), host="127.0.0.1")
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{server.server_address[1]}/v1/documents/extract"
-    body = json.dumps({"file": name, "pages": [1, 2, 3]}).encode()
+    # a handler thread may still be closing its connection when the client has its answer
+    with same_descriptors(settle_s=10.0):
+        server = app.make_server(app.Config(stage_root=tmp_path, port=0), host="127.0.0.1")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1/documents/extract"
+        body = json.dumps({"file": name, "pages": [1, 2, 3]}).encode()
 
-    def ask(_number: int) -> str:
-        request = urllib.request.Request(
-            url, data=body, headers={"Content-Type": "application/json"}
-        )
+        def ask(_number: int) -> str:
+            request = urllib.request.Request(
+                url, data=body, headers={"Content-Type": "application/json"}
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=60) as answer:
+                    frame = frames.decode(answer.read(), op="extract")
+            except urllib.error.HTTPError as error:
+                return str(json.loads(error.read())["code"])
+            pages = [json.loads(p.data) for p in frame.parts if p.kind == "page_json"]
+            return "ok" if [p.get("failed") for p in pages] == [None, None, None] else str(pages)
+
+        children = _children()
         try:
-            with urllib.request.urlopen(request, timeout=60) as answer:
-                frame = frames.decode(answer.read(), op="extract")
-        except urllib.error.HTTPError as error:
-            return str(json.loads(error.read())["code"])
-        pages = [json.loads(p.data) for p in frame.parts if p.kind == "page_json"]
-        return "ok" if [p.get("failed") for p in pages] == [None, None, None] else str(pages)
-
-    descriptors, children = len(os.listdir("/proc/self/fd")), _children()
-    try:
-        with ThreadPoolExecutor(8) as pool:
-            answers = Counter(pool.map(ask, range(8)))
-        assert set(answers) <= {"ok", "busy"} and answers["ok"] >= 1, answers
-        assert ask(0) == "ok"
-        slots = app.Config(stage_root=tmp_path).max_children
-        assert [server.children.acquire(timeout=5) for _ in range(slots)] == [True] * slots
-        assert _children() <= children
-    finally:
-        server.shutdown()
-        server.server_close()
-    assert len(os.listdir("/proc/self/fd")) <= descriptors
+            with ThreadPoolExecutor(8) as pool:
+                answers = Counter(pool.map(ask, range(8)))
+            assert set(answers) <= {"ok", "busy"} and answers["ok"] >= 1, answers
+            assert ask(0) == "ok"
+            slots = app.Config(stage_root=tmp_path).max_children
+            assert [server.children.acquire(timeout=5) for _ in range(slots)] == [True] * slots
+            assert _children() <= children
+        finally:
+            server.shutdown()
+            server.server_close()
