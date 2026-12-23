@@ -29,6 +29,7 @@ from services.ele_parse import (
     contract,
     frames,
     links,
+    membership,
     native_text,
     page_runner,
     primitives,
@@ -38,7 +39,6 @@ from services.ele_parse import (
 )
 
 from tests.unit.support_ele_parse import extract as _extract
-from tests.unit.support_ele_parse import trusted
 
 
 # ------------------------------------------------------------------------------ helpers
@@ -126,11 +126,21 @@ def test_r1_a_property_list_with_many_names_does_not_evict_the_tag(tmp_path: Pat
     _raw_page(
         doc,
         b"/Artifact <</Type /Pagination /Subtype /Header /Attached [/Top /Left] "
-        b"/BBox [0 0 1 1] /O /Layout /A /B /C>> BDC 5 5 m 50 50 l S EMC",
+        b"/BBox [0 0 1 1] /O /Layout /A /B /C /D>> BDC 5 5 m 50 50 l S EMC",
     )
     frame = _extract(_save(doc, tmp_path / "long-dict.pdf"))
     assert _page_json(frame)["attribution"] == "exact"
     assert _path_of(_bundle(frame), "mc", 0) == "Artifact"
+
+
+def test_r1_a_property_list_mupdf_cannot_read_loses_the_name_and_says_so(tmp_path: Path) -> None:
+    """A key with no value is a syntax error: MuPDF drops the whole ``BDC``, and only its ``EMC``
+    is left to tell that a section was there."""
+    doc = pymupdf.open()
+    _raw_page(doc, b"/Artifact <</A /B /C>> BDC 5 5 m 50 50 l S EMC")
+    frame = _extract(_save(doc, tmp_path / "broken-dict.pdf"))
+    assert _page_json(frame)["attribution"] == "unavailable"
+    assert _page_json(frame)["stats"]["unattributed"] == "tag"
 
 
 # ------------------------------------------------------------------------------ review #2, S-1
@@ -420,12 +430,13 @@ def test_r5_one_box_function_serves_the_xobject_and_the_reuse_boxes() -> None:
         b"0 0 m 10 0 l 10 10 l f 0 0 m 10 0 l 10 10 l s",
     ],
 )
-def test_r6_a_fill_then_a_stroke_of_one_path_is_one_path_for_the_scan(content: bytes) -> None:
+def test_r6_a_fill_then_a_stroke_of_one_path_takes_both_paints(content: bytes) -> None:
     doc = pymupdf.open()
     page = _raw_page(doc, content)
-    scan = content_ops.scan_page(doc, page, content_ops.ScanBudget())
     paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES]
-    assert trusted(scan, len(paths)), ([p["type"] for p in paths], scan.paints)
+    member = membership.trace(page, paths, 1_000_000)
+    assert member.reason is None, ([p["type"] for p in paths], member.reason)
+    assert len(member.x) == len(paths)
 
 
 def test_r6_the_attribution_of_an_exported_style_page_is_exact(tmp_path: Path) -> None:
@@ -732,12 +743,15 @@ def test_s4_seventy_thousand_marked_sections_are_not_a_500(tmp_path: Path) -> No
     assert meta.get("failed") == "too_complex" or meta["attribution"] == "unavailable"
 
 
-def test_s4_a_group_table_past_the_column_is_unavailable_not_an_overflow() -> None:
+def test_s4_a_group_table_past_the_column_is_unavailable_not_an_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(membership, "_MAX_GROUPS", 5)
     doc = pymupdf.open()
     page = _raw_page(doc, b"".join(b"/T%d BMC 0 0 m 1 1 l S EMC\n" % i for i in range(20)))
-    scan = content_ops.scan_page(doc, page, content_ops.ScanBudget(max_groups=5))
-    assert scan.exhausted is None and not trusted(scan, 20)
-    assert len(scan.groups) <= 5
+    paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES]
+    member = membership.trace(page, paths, 1_000_000)
+    assert member.reason == "groups" and list(member.m) == []
 
 
 # ------------------------------------------------------------------------------ S-6

@@ -26,7 +26,14 @@ from typing import Any, Final
 
 import pymupdf
 import pytest
-from services.ele_parse import content_ops, contract, frames, page_runner, primitives, sandbox
+from services.ele_parse import (
+    contract,
+    frames,
+    membership,
+    page_runner,
+    primitives,
+    sandbox,
+)
 
 from tests.unit.support_ele_parse import add_object as _object
 from tests.unit.support_ele_parse import add_stream as _stream
@@ -314,16 +321,19 @@ def test_ac3_an_annotation_that_paints_with_a_type3_glyph_is_not_exact(tmp_path:
     assert meta["attribution"] == "unavailable"
 
 
-@pytest.mark.parametrize(("length", "expected"), [(255, "exact"), (256, "unavailable")])
+@pytest.mark.parametrize(("length", "drawn"), [(255, 1), (256, 0)])
 def test_ac3_the_longest_name_mupdf_keeps_is_255_bytes(
-    tmp_path: Path, length: int, expected: str
+    tmp_path: Path, length: int, drawn: int
 ) -> None:
+    """MuPDF cuts a name at 255 bytes, for the drawing and for the tracer alike: at 256 nothing
+    is drawn, and saying so is exact."""
     name = "N" * length
     doc = pymupdf.open()
     form = _stream(doc, b"10 100 m 120 30 l S", f"<<{_FORM}>>")
     _page(doc, f"/{name} Do".encode(), f"/XObject<</{name} {form} 0 R>>")
     meta = json.loads(extract(_save(doc, tmp_path / "page.pdf")).parts[0].data)
-    assert meta["attribution"] == expected, meta["stats"]
+    assert meta["attribution"] == "exact", meta["stats"]
+    assert meta["stats"]["primitives"] == drawn
 
 
 def _transformed_page(seed: int) -> Any:
@@ -354,9 +364,8 @@ def test_ac3_the_witness_does_not_refuse_healthy_transformed_pages(tmp_path: Pat
     for seed in range(60):
         document = pymupdf.open("pdf", _transformed_page(seed).tobytes())
         page = document[0]
-        scan = content_ops.scan_page(document, page, content_ops.ScanBudget())
         paths = [p for p in page.get_cdrawings(extended=True) if p["type"] in ("f", "s", "fs")]
-        reason = content_ops.attribution(page, scan, paths)
+        reason = membership.trace(page, paths, 1_000_000).reason
         if reason is not None:
             refused[seed] = reason
     assert refused == {}

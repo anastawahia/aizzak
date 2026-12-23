@@ -4,7 +4,7 @@ Two kinds, both found from the primitives and nothing else (no symbol is named h
 
 * ``xobject``: the primitives one invocation of a Form XObject painted (the innermost form), when
   at least two invocations of a form of that name painted the same shape up to translation
-  (needs exact attribution, ``content_ops``);
+  (needs exact attribution, ``membership``);
 * ``shape``: a single path of at least ``MIN_SHAPE_PRIMS`` primitives (a circle of four curves,
   a symbol outline) that occurs at least twice with the same shape and style.
 
@@ -21,10 +21,10 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
-from services.ele_parse import content_ops, contract
+from services.ele_parse import contract
 
 if TYPE_CHECKING:  # the table is only annotated here: primitives imports this module
-    from services.ele_parse import primitives
+    from services.ele_parse import membership, primitives
 
 MIN_SHAPE_PRIMS: Final = 3
 MIN_INSTANCES: Final = 2
@@ -79,7 +79,7 @@ def _by_path(table: primitives.Table) -> dict[int, list[int]]:
 
 
 def _collect(
-    table: primitives.Table, scan: content_ops.Scan | None
+    table: primitives.Table, member: membership.Membership | None
 ) -> dict[tuple[str, str, str], list[tuple[list[int], list[int]]]]:
     """``(kind, name, signature) -> [(member positions, box), ...]``."""
     found: dict[tuple[str, str, str], list[tuple[list[int], list[int]]]] = defaultdict(list)
@@ -88,24 +88,24 @@ def _collect(
         if len(members) >= MIN_SHAPE_PRIMS:
             digest, box = _signature(table, members)
             found[("shape", "", digest)].append((members, box))
-    if scan is not None and table.attribution == "exact":
+    if member is not None and table.attribution == "exact":
         instances: dict[int, list[int]] = defaultdict(list)
         names: dict[int, str] = {}
         for owner, members in paths.items():
-            invocation = scan.inv[owner]
+            invocation = member.inv[owner]
             if invocation:
                 instances[invocation].extend(members)
                 # the form that was reused is the innermost one: its own name, not the path
-                names[invocation] = scan.groups[scan.x[owner]][1].rsplit("/", 1)[-1]
+                names[invocation] = member.groups[member.x[owner]][1].rsplit("/", 1)[-1]
         for invocation, members in instances.items():
             digest, box = _signature(table, sorted(members))
             found[("xobject", names[invocation], digest)].append((sorted(members), box))
     return found
 
 
-def detect(table: primitives.Table, scan: content_ops.Scan | None) -> list[dict[str, Any]]:
+def detect(table: primitives.Table, member: membership.Membership | None) -> list[dict[str, Any]]:
     """The reuse groups of the page; sets flag bit 4 on every member primitive."""
-    found = _collect(table, scan)
+    found = _collect(table, member)
     kept = [(key, found[key]) for key in found if len(found[key]) >= MIN_INSTANCES]
     kept.sort(key=lambda item: (-len(item[1]), item[0]))
     groups: list[dict[str, Any]] = []

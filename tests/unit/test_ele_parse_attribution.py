@@ -1,10 +1,9 @@
 """INC-2 ``PR-B2``: membership is ``exact`` only when nothing drawn is unaccounted for
 (``INC2-AC-3``; S-16; design section 3.6).
 
-The old condition was one equality of two counts. A path in a switched-off layer is counted by
-the scan and not drawn by MuPDF; anything MuPDF draws that the scan does not count then makes the
-numbers equal again, and the membership is shifted while it says ``exact``. Each such page here is
-first shown to have equal counts, so that the test cannot pass on a page that only fails to count.
+Membership comes from MuPDF's own interpreter (``membership.py``). Here: one fixed page for every
+way a wrong ``exact`` was found, healthy pages that must stay ``exact``, and the bounds of the
+pre-scan. The generated differential is ``test_ele_parse_membership_diff``.
 
 Synthetic PDFs only, generated in ``tmp_path``.
 """
@@ -12,6 +11,7 @@ Synthetic PDFs only, generated in ``tmp_path``.
 from __future__ import annotations
 
 import json
+import re
 import struct
 import sys
 import time
@@ -22,7 +22,7 @@ from typing import Any, Final
 
 import pymupdf
 import pytest
-from services.ele_parse import content_ops, primitives, sandbox
+from services.ele_parse import content_ops, frames, membership, primitives, sandbox
 
 from tests.unit.support_ele_parse import add_object as _object
 from tests.unit.support_ele_parse import add_stream as _stream
@@ -53,19 +53,6 @@ def _reopen(doc: Any, tmp_path: Path, name: str = "page.pdf") -> Path:
     return path
 
 
-def _counts(path: Path) -> tuple[content_ops.Scan, list[dict[str, Any]], Any]:
-    document = pymupdf.open(path)
-    page = document[0]
-    scan = content_ops.scan_page(document, page, content_ops.ScanBudget())
-    paths = [p for p in page.get_cdrawings(extended=True) if p["type"] in ("f", "s", "fs")]
-    return scan, paths, page
-
-
-def _attribution(path: Path) -> str | None:
-    scan, paths, page = _counts(path)
-    return content_ops.attribution(page, scan, paths)
-
-
 def _meta(path: Path) -> dict[str, Any]:
     part = next(p for p in extract(path).parts if p.kind == "page_json")
     result: dict[str, Any] = json.loads(part.data)
@@ -89,115 +76,289 @@ def _memberships(path: Path) -> list[tuple[str, str]]:
 
 
 # ------------------------------------------------------------------------------ S-16
+# A route page: something that draws, then a path in a layer that is off (the same first point),
+# then a path of section B. Each was once, or could be, a wrong ``exact``.
+_DRAWN: Final = b"10 100 m 120 30 l S"
+_B: Final = b"/B BMC 10 150 m 200 150 l S EMC"
+_PATTERN: Final = (
+    "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 300 200]"
+    "/XStep 300/YStep 200/Resources<<>>>>"
+)
+
+
 def _sections(intruder: bytes) -> bytes:
-    """Two tagged sections around a hidden path, the thing the scan does not count first."""
+    """Two tagged sections around a hidden path."""
     return intruder + _HIDDEN + b"/B BMC 10 150 m 200 150 l S EMC"
 
 
+def _form(doc: Any, content: bytes, resources: str | None = None, extra: str = "") -> int:
+    own = "" if resources is None else f"/Resources<<{resources}>>"
+    return _stream(doc, content, f"<</Type/XObject/Subtype/Form/BBox[0 0 300 200]{extra}{own}>>")
+
+
+def _route(doc: Any, intruder: bytes, resources: str = "", *, compensator: bytes = _HIDDEN) -> Any:
+    body = b"/A BMC " + intruder + b" EMC\n" + compensator + b"\n" + _B
+    return _page(doc, body, resources)
+
+
+def _glyph_font(
+    doc: Any, subtype: str = "/Subtype/Type3", glyph: bytes = _DRAWN, extra: str = "",
+    glyph_resources: str = "",
+) -> int:  # fmt: skip
+    proc = _stream(doc, b"300 0 0 0 300 200 d1 " + glyph, f"<<{glyph_resources}>>")
+    return _object(
+        doc,
+        f"<</Type/Font{subtype}/FontBBox[0 0 300 200]/FontMatrix[1 0 0 1 0 0]"
+        f"/CharProcs<</a {proc} 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>"
+        f"/FirstChar 97/LastChar 97/Widths[1]{extra}>>",
+    )
+
+
+_SHOW_A: Final = b"BT /F1 1 Tf (a) Tj ET"
+
+
+def _mask_state(doc: Any) -> int:
+    mask = _form(doc, _DRAWN, "", "/Group<</S/Transparency/CS/DeviceGray>>")
+    return _object(doc, f"<</Type/ExtGState/SMask<</S/Luminosity/G {mask} 0 R>>>>")
+
+
 def _tiling(doc: Any) -> None:
-    cell = _stream(
-        doc,
-        b"1 1 m 9 9 l S 2 1 m 9 8 l S",
-        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 300 200]"
-        "/XStep 300/YStep 200/Resources<<>>>>",
-    )
-    # the fill itself is counted and not returned; the two paths of its cell are returned
-    _page(
-        doc,
-        _sections(b"/A BMC /Pattern cs /P1 scn 0 0 300 200 re f EMC\n"),
-        f"/Pattern<</P1 {cell} 0 R>>",
-    )
+    cell = _stream(doc, _DRAWN, _PATTERN)
+    _route(doc, b"/Pattern cs /P1 scn 0 0 300 200 re f", f"/Pattern<</P1 {cell} 0 R>>")
+
+
+def _annotate(doc: Any, page: Any, annotation: str) -> None:
+    doc.xref_set_key(page.xref, "Annots", f"[{annotation}]")
 
 
 def _ink(doc: Any) -> None:
-    page = _page(doc, _sections(b""))
-    page.add_ink_annot([[(20, 20), (120, 20)]])
+    page = _route(doc, b"")
+    ink = "<</Type/Annot/Subtype/Ink/Rect[0 0 300 200]/C[0 0 0]/InkList[[10 100 120 30]]>>"
+    _annotate(doc, page, f"{_object(doc, ink)} 0 R")
+
+
+def _square(doc: Any) -> str:
+    appearance = _form(doc, _DRAWN)
+    return f"<</Type/Annot/Subtype/Square/Rect[0 0 300 200]/AP<</N {appearance} 0 R>>>>"
 
 
 def _direct_annotation(doc: Any) -> None:
-    appearance = _stream(doc, b"20 20 m 120 20 l S", _FORM)
-    page = _page(doc, _sections(b""))
-    doc.xref_set_key(
-        page.xref,
-        "Annots",
-        f"[<</Type/Annot/Subtype/Square/Rect[0 0 300 200]/AP<</N {appearance} 0 R>>>>]",
-    )
+    _annotate(doc, _route(doc, b""), _square(doc))
 
 
 def _same_geometry(doc: Any) -> None:
-    """The annotation paints exactly the hidden path, after B's: kind and start of every path the
-    scan counts can then be matched in order only if the hidden one is the last."""
-    appearance = _stream(doc, b"10 100 m 200 100 l S", _FORM)
-    page = _page(doc, b"/A BMC 10 50 m 200 50 l S EMC\n" + _HIDDEN)
-    annot = _object(
-        doc, f"<</Type/Annot/Subtype/Square/Rect[0 0 300 200]/AP<</N {appearance} 0 R>>>>"
-    )
-    doc.xref_set_key(page.xref, "Annots", f"[{annot} 0 R]")
+    square = f"{_object(doc, _square(doc))} 0 R"
+    _annotate(doc, _route(doc, b""), square)
 
 
 def _bad_name(doc: Any) -> None:
-    form = _stream(doc, b"20 20 m 120 20 l S", _FORM)
-    _page(doc, _sections(b"/A#e9 Do\n"), f"/XObject<</A#e9 {form} 0 R>>")
+    _route(doc, b"/A#e9 Do", f"/XObject<</A#e9 {_form(doc, _DRAWN)} 0 R>>")
 
 
 def _gs_type3(doc: Any) -> None:
-    glyph = _stream(doc, b"10 0 0 0 10 10 d1 0 0 m 10 10 l S")
-    font = _object(
-        doc,
-        "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[0.1 0 0 0.1 0 0]"
-        f"/CharProcs<</a {glyph} 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>"
-        "/FirstChar 97/LastChar 97/Widths[10]>>",
-    )
-    state = _object(doc, f"<</Type/ExtGState/Font[{font} 0 R 12]>>")
-    _page(
-        doc,
-        _sections(b"/GS0 gs BT 20 20 Td (a) Tj ET\n"),
-        f"/ExtGState<</GS0 {state} 0 R>>",
-    )
+    state = _object(doc, f"<</Type/ExtGState/Font[{_glyph_font(doc)} 0 R 1]>>")
+    _route(doc, b"/GS0 gs BT (a) Tj ET", f"/ExtGState<</GS0 {state} 0 R>>")
 
 
-_SHIFTED: Final[dict[str, tuple[Callable[[Any], None], str]]] = {
+def _nested(doc: Any, content: bytes, resources: str) -> None:
+    """``content`` in a form with empty ``/Resources``: its names are the page's."""
+    outer = _form(doc, content, "")
+    _route(doc, b"/Out Do", f"/XObject<</Out {outer} 0 R/In {_form(doc, _DRAWN)} 0 R>>{resources}")
+
+
+def _nested_do(doc: Any) -> None:
+    _nested(doc, b"/In Do", "")
+
+
+def _nested_tf(doc: Any) -> None:
+    _nested(doc, _SHOW_A, f"/Font<</F1 {_glyph_font(doc)} 0 R>>")
+
+
+def _nested_gs_font(doc: Any) -> None:
+    state = _object(doc, f"<</Type/ExtGState/Font[{_glyph_font(doc)} 0 R 1]>>")
+    _nested(doc, b"/GS0 gs BT (a) Tj ET", f"/ExtGState<</GS0 {state} 0 R>>")
+
+
+def _nested_gs_smask(doc: Any) -> None:
+    resources = f"/ExtGState<</GS0 {_mask_state(doc)} 0 R>>"
+    _nested(doc, b"/GS0 gs 0 0 9 9 re f", resources)
+
+
+def _pattern_by(operator: bytes) -> Callable[[Any], None]:
+    def build(doc: Any) -> None:
+        cell = _stream(doc, _DRAWN, _PATTERN)
+        content = b"/Pattern cs /P1 " + operator + b" 20 20 50 50 re f"
+        _route(doc, content, f"/Pattern<</P1 {cell} 0 R>>")
+
+    return build
+
+
+_LONG: Final = "A" * 100
+_ESCAPED: Final = ("#41" * 100).encode()
+
+
+def _escaped_long_do(doc: Any) -> None:
+    form = _form(doc, _DRAWN)
+    _route(doc, b"/" + _ESCAPED + b" Do", f"/XObject<</{_LONG} {form} 0 R>>")
+
+
+def _escaped_long_tf(doc: Any) -> None:
+    content = b"BT /" + _ESCAPED + b" 1 Tf (a) Tj ET"
+    _route(doc, content, f"/Font<</{_LONG} {_glyph_font(doc)} 0 R>>")
+
+
+def _charprocs(subtype: str) -> Callable[[Any], None]:
+    def build(doc: Any) -> None:
+        _route(doc, _SHOW_A, f"/Font<</F1 {_glyph_font(doc, subtype)} 0 R>>")
+
+    return build
+
+
+def _glyph_resources(doc: Any) -> None:
+    """The glyph's own dictionary names an empty form; MuPDF takes the font's, which draws."""
+    quiet, loud = _form(doc, b""), _form(doc, _DRAWN)
+    font = _glyph_font(
+        doc,
+        glyph=b"/X Do",
+        extra=f"/Resources<</XObject<</X {loud} 0 R>>>>",
+        glyph_resources=f"/Resources<</XObject<</X {quiet} 0 R>>>>",
+    )
+    _route(doc, _SHOW_A, f"/Font<</F1 {font} 0 R>>")
+
+
+def _inherit(doc: Any, page: Any, levels: int, *, direct: bool = False) -> None:
+    """Move the page's resources ``levels`` nodes up the page tree (``direct``: into a
+    ``/Parent`` written in the page itself)."""
+    resources = doc.xref_get_key(page.xref, "Resources")[1]
+    doc.xref_set_key(page.xref, "Resources", "null")
+    top = int(doc.xref_get_key(page.xref, "Parent")[1].split()[0])
+    if direct:
+        doc.xref_set_key(page.xref, "Parent", f"<</Type/Pages/Resources{resources}>>")
+        return
+    below = page.xref
+    for _level in range(levels):
+        node = _object(doc, "<</Type/Pages/Count 1>>")
+        doc.xref_set_key(below, "Parent", f"{node} 0 R")
+        doc.xref_set_key(node, "Kids", f"[{below} 0 R]")
+        below = node
+    doc.xref_set_key(below, "Parent", f"{top} 0 R")
+    doc.xref_set_key(top, "Kids", f"[{below} 0 R]")
+    doc.xref_set_key(below, "Resources", resources)
+
+
+def _inherited(levels: int, *, mask: bool = False, direct: bool = False) -> Callable[[Any], None]:
+    def build(doc: Any) -> None:
+        if mask:
+            state, content = _mask_state(doc), b"/GS0 gs 0 0 9 9 re f"
+        else:
+            font = _glyph_font(doc)
+            state = _object(doc, f"<</Type/ExtGState/Font[{font} 0 R 1]>>")
+            content = b"/GS0 gs BT (a) Tj ET"
+        page = _route(doc, content, f"/ExtGState<</GS0 {state} 0 R>>")
+        _inherit(doc, page, levels, direct=direct)
+
+    return build
+
+
+def _type3_selected_then_restored(doc: Any) -> None:
+    font = _glyph_font(doc)
+    _route(doc, b"q BT /F1 1 Tf ET Q " + _DRAWN, f"/Font<</F1 {font} 0 R>>")
+
+
+def _compensated(extra: str) -> Callable[[Any], None]:
+    """An annotation draws; a form that MuPDF does not draw stands where the hidden path did."""
+
+    def build(doc: Any, *, intruder: bool = True) -> None:
+        form = _form(doc, b"10 100 m 200 100 l S", None, extra.format(off=_off_layer(doc)))
+        page = _route(
+            doc, b"10 50 m 90 50 l S", f"/XObject<</Fm {form} 0 R>>", compensator=b"/Fm Do"
+        )
+        if intruder:
+            _annotate(doc, page, _square(doc))
+
+    return build
+
+
+def _off_layer(doc: Any) -> str:
+    return f"{doc.add_ocg('off form', on=False)} 0 R"
+
+
+def _path_open_at_do(doc: Any) -> None:
+    form = _form(doc, b"S")
+    _route(doc, b"10 100 m 120 30 l /Fm Do", f"/XObject<</Fm {form} 0 R>>", compensator=b"")
+
+
+def _fill_and_stroke_in_two_tags(doc: Any) -> None:
+    path = b"10 10 m 50 50 l 50 10 l "
+    body = b"/X BMC " + path + b"f EMC /Y BMC " + path + b"S EMC"
+    _route(doc, body, compensator=b"")
+
+
+_form_oc_off: Final = _compensated("/OC {off}")
+_subtype2: Final = _compensated("/Subtype2/PS")
+_ROUTES: Final[dict[str, tuple[Callable[[Any], None], str]]] = {
+    # acceptance.md, item 7
     "tiling": (_tiling, "pattern"),
-    "ink": (_ink, "witness"),
-    "direct_annotation": (_direct_annotation, "witness"),
-    "bad_name": (_bad_name, "name"),
-    "same_geometry": (_same_geometry, "annotation"),
-    "gs_type3": (_gs_type3, "gs_font"),
+    "ink": (_ink, "hidden"),
+    "direct_annotation": (_direct_annotation, "hidden"),
+    "bad_name": (_bad_name, "hidden"),
+    # the first design
+    "same_geometry": (_same_geometry, "hidden"),
+    "gs_type3": (_gs_type3, "type3"),
+    # QA-B2-1, QA-B2-2
+    "nested_do": (_nested_do, "hidden"),
+    "nested_tf": (_nested_tf, "type3"),
+    "nested_gs_font": (_nested_gs_font, "type3"),
+    "nested_gs_smask": (_nested_gs_smask, "soft_mask"),
+    "pattern_by_sc": (_pattern_by(b"sc"), "pattern"),
+    "pattern_by_scn": (_pattern_by(b"scn"), "pattern"),
+    # review.md #1
+    "escaped_long_do": (_escaped_long_do, "hidden"),
+    "escaped_long_tf": (_escaped_long_tf, "type3"),
+    "cidfont0_charprocs": (_charprocs("/Subtype/CIDFontType0"), "type3"),
+    "cidfont2_charprocs": (_charprocs("/Subtype/CIDFontType2"), "type3"),
+    "glyph_resources": (_glyph_resources, "type3"),
+    "direct_parent": (_inherited(0, direct=True), "type3"),
+    "inherited_70_levels": (_inherited(70), "type3"),
+    # S-22
+    "inherited_64_gs_font": (_inherited(64), "type3"),
+    "inherited_71_smask": (_inherited(71, mask=True), "soft_mask"),
+    "form_oc_off": (_form_oc_off, "annotation"),
+    "subtype2": (_subtype2, "annotation"),
+    # this review
+    "type3_selected_then_restored": (_type3_selected_then_restored, "type3"),
+    "path_open_at_do": (_path_open_at_do, "form"),
+    "fill_and_stroke_in_two_tags": (_fill_and_stroke_in_two_tags, "merged"),
 }
 
 
-@pytest.mark.parametrize("way", sorted(_SHIFTED))
-def test_s16_no_exact_when_mupdf_draws_what_the_scan_does_not_count(
-    tmp_path: Path, way: str
-) -> None:
-    build, reason = _SHIFTED[way]
+@pytest.mark.parametrize("way", sorted(_ROUTES))
+def test_s16_a_known_route_is_never_a_wrong_exact(tmp_path: Path, way: str) -> None:
+    build, reason = _ROUTES[way]
     doc = pymupdf.open()
     build(doc)
     path = _reopen(doc, tmp_path)
-    scan, paths, page = _counts(path)
-    assert scan.paints == len(paths) == len(scan.x), "the two counts are equal"
-    assert content_ops.attribution(page, scan, paths) == reason
     meta = _meta(path)
-    assert meta["attribution"] == "unavailable" and meta["stats"]["unattributed"] == reason
+    assert meta["attribution"] == "unavailable"
+    assert meta["stats"]["unattributed"] == reason
     assert meta["xobjects"] == [] and set(_memberships(path)) == {("", "")}
 
 
-@pytest.mark.parametrize("way", sorted(_SHIFTED))
-def test_s16_the_same_page_without_the_hidden_path_is_not_exact_either(
-    tmp_path: Path, way: str
+@pytest.mark.parametrize("build", [_form_oc_off, _subtype2], ids=["form_oc_off", "subtype2"])
+def test_s16_a_form_mupdf_does_not_draw_is_exact_on_its_own(
+    tmp_path: Path, build: Callable[..., None]
 ) -> None:
-    """The vocabulary does not wait for a layer to line the counts up."""
     doc = pymupdf.open()
-    _SHIFTED[way][0](doc)
-    body = doc.xref_stream(doc[0].get_contents()[0]).replace(_HIDDEN, b"")
-    doc.update_stream(doc[0].get_contents()[0], body)
-    assert _attribution(_reopen(doc, tmp_path)) is not None
+    build(doc, intruder=False)
+    path = _reopen(doc, tmp_path)
+    assert _meta(path)["attribution"] == "exact"
+    assert _memberships(path) == [("", "A"), ("", "B")]
 
 
-def test_s16_a_hidden_layer_alone_makes_the_count_differ(tmp_path: Path) -> None:
+def test_s16_a_path_drawn_under_a_layer_that_is_off_is_hidden(tmp_path: Path) -> None:
     doc = pymupdf.open()
-    _page(doc, _sections(b"/A BMC 10 50 m 200 50 l S EMC\n"))
-    assert _attribution(_reopen(doc, tmp_path)) == "count"
+    _route(doc, b"10 50 m 200 50 l S")
+    assert _meta(_reopen(doc, tmp_path))["stats"]["unattributed"] == "hidden"
 
 
 # ------------------------------------------------------------------------------ healthy pages
@@ -226,8 +387,8 @@ def _forms(doc: Any) -> None:
 
 
 def _gstate(doc: Any) -> None:
-    """An ordinary ExtGState (alpha, width, dash, blend), every operator of the closed list that
-    a drawing program writes, marked content with booleans, text and clipping."""
+    """An ordinary ExtGState (alpha, width, dash, blend), every operator that a drawing program
+    writes, marked content with booleans, text and clipping."""
     state = _object(doc, "<</Type/ExtGState/ca 0.5/CA 0.5/LW 2/D[[3 1] 0]/BM/Normal/SMask/None>>")
     _page(
         doc,
@@ -279,6 +440,67 @@ def _escaped_slash(doc: Any) -> None:
     _page(doc, b"/A#2FB Do /Fm#20x Do", f"/XObject<</A#2FB {form} 0 R/Fm#20x {spaced} 0 R>>")
 
 
+def _inline_image(doc: Any) -> None:
+    _page(doc, b"BI /W 1 /H 1 /BPC 8 /CS /G ID x EI " + _PLAIN)
+
+
+def _device_n_nine(doc: Any) -> None:
+    names = "".join(f"/c{i}" for i in range(9))
+    tint = _stream(
+        doc,
+        b"{ 9 { pop } repeat 0 }",
+        f"<</FunctionType 4/Domain[{'0 1 ' * 9}]/Range[0 1]>>",
+    )
+    _page(
+        doc,
+        b"/CS cs " + b"0 " * 9 + b"scn /CS CS " + b"1 " * 9 + b"SCN " + _PLAIN,
+        f"/ColorSpace<</CS[/DeviceN[{names}]/DeviceGray {tint} 0 R]>>",
+    )
+
+
+def _zero_size(doc: Any) -> None:
+    _page(doc, b"10 10 0 0 re f 20 20 m 20 20 l S 30 30 0 0 re S " + _PLAIN)
+
+
+def _paint_without_path(doc: Any) -> None:
+    _page(doc, b"S 1 1 m S h f 2 2 l B m S " + _PLAIN)
+
+
+def _form_in_a_hidden_layer(doc: Any) -> None:
+    form = _stream(
+        doc,
+        b"0 0 m 9 9 l S",
+        f"<</Type/XObject/Subtype/Form/BBox[0 0 300 200]/OC {doc.add_ocg('f', on=False)} 0 R>>",
+    )
+    _page(doc, b"/Fm Do " + _PLAIN, f"/XObject<</Fm {form} 0 R>>")
+
+
+def _fill_then_stroke(doc: Any) -> None:
+    _page(doc, b"10 10 5 5 re f 10 10 5 5 re S q Q 20 20 5 5 re f q Q 20 20 5 5 re h S")
+
+
+def _broken_colour_space(doc: Any) -> None:
+    _page(doc, b"/CS cs 1 sc " + _PLAIN, "/ColorSpace<</CS 99999 0 R>>")
+
+
+def _shadowed_name(doc: Any) -> None:
+    """``/N`` of a form without ``/Resources``: its invoker's and not the page's, to MuPDF when
+    it draws and to the tracer alike."""
+    own = _form(doc, b"10 10 m 20 20 l S")
+    other = _form(doc, b"70 70 m 80 80 l S")
+    inner = _form(doc, b"/N Do")
+    outer = _form(doc, b"/In Do", f"/XObject<</N {own} 0 R/In {inner} 0 R>>")
+    _page(doc, b"/Out Do", f"/XObject<</Out {outer} 0 R/N {other} 0 R>>")
+
+
+def _indirect_subtype(doc: Any) -> None:
+    kind = _object(doc, "/Form")
+    form = _stream(
+        doc, b"20 20 m 120 20 l S", f"<</Type/XObject/Subtype {kind} 0 R/BBox[0 0 300 200]>>"
+    )
+    _page(doc, b"/Fm Do", f"/XObject<</Fm {form} 0 R>>")
+
+
 def _absent_name(doc: Any) -> None:
     _page(doc, b"/Nothing Do /NoState gs " + _PLAIN, "/XObject<<>>")
 
@@ -293,6 +515,15 @@ _HEALTHY: Final[dict[str, Callable[[Any], None]]] = {
     "user_unit": _user_unit,
     "escaped_slash": _escaped_slash,
     "absent_name": _absent_name,
+    "shadowed_name": _shadowed_name,
+    "indirect_subtype": _indirect_subtype,
+    "inline_image": _inline_image,
+    "device_n_nine": _device_n_nine,
+    "zero_size": _zero_size,
+    "paint_without_path": _paint_without_path,
+    "form_in_a_hidden_layer": _form_in_a_hidden_layer,
+    "fill_then_stroke": _fill_then_stroke,
+    "broken_colour_space": _broken_colour_space,
 }
 
 
@@ -315,145 +546,115 @@ def test_s16_healthy_membership_is_the_section_that_drew_the_path(tmp_path: Path
     assert _memberships(_reopen(doc, tmp_path)) == [("", "A"), ("", "OC"), ("", "B")]
 
 
-# ------------------------------------------------------------------------------ the vocabulary
-def _type3_font(doc: Any, subtype: str) -> int:
-    glyph = _stream(doc, b"10 0 0 0 10 10 d1 0 0 m 10 10 l S")
-    return _object(
+# ------------------------------------------------------------------------------ the guards
+def _traced(path: Path, change: Callable[[list[dict[str, Any]]], None] | None = None) -> Any:
+    page = pymupdf.open(path)[0]
+    paths = [p for p in page.get_cdrawings(extended=True) if p["type"] in ("f", "s", "fs")]
+    if change is not None:
+        change(paths)
+    return membership.trace(page, paths, 1_000_000)
+
+
+def test_s16_the_witness_alone_catches_a_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the refusals switched off, equal counts still do not make it exact."""
+    monkeypatch.setattr(membership, "REFUSED_AT_SELECTION", frozenset())
+    doc = pymupdf.open()
+    cell = _stream(doc, _DRAWN, _PATTERN)
+    # one paint recorded, one path returned: the cell's, which starts elsewhere
+    _page(
         doc,
-        f"<</Type/Font{subtype}/FontBBox[0 0 10 10]/FontMatrix[0.1 0 0 0.1 0 0]"
-        f"/CharProcs<</a {glyph} 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>"
-        "/FirstChar 97/LastChar 97/Widths[10]>>",
+        b"/Pattern CS /P1 SCN 10 10 m 200 10 l S",
+        f"/Pattern<</P1 {cell} 0 R>>",
+        hidden=False,
     )
+    assert _traced(_reopen(doc, tmp_path)).reason == "witness"
+
+
+def _as_fill(paths: list[dict[str, Any]]) -> None:
+    paths[0]["type"] = "f"
+
+
+def _moved(x: float) -> Callable[[list[dict[str, Any]]], None]:
+    def change(paths: list[dict[str, Any]]) -> None:
+        tag, start, end = paths[0]["items"][0]
+        paths[0]["items"][0] = (tag, (x, start[1]), end)
+
+    return change
 
 
 @pytest.mark.parametrize(
-    ("content", "reason"),
-    [
-        (b"BX /x unknown EX ", "vocabulary"),
-        (b"d0 ", "vocabulary"),
-        (b"1e3 w ", "vocabulary"),
-        (b") ", "vocabulary"),
-        (b"} ", "vocabulary"),
-        (b"/A /B gs ", "vocabulary"),
-        (b"BI /W 1 /H 1 /BPC 8 /CS /G ID x EI ", "inline_image"),
-        (b"/Pattern cs /None scn ", "pattern"),
-        (b"/#ff gs ", "name"),
-        (b"/A#00 Do ", "name"),
-    ],
-    ids=[
-        "compatibility", "glyph_only", "exponent", "paren", "brace", "two_names", "inline",
-        "pattern", "not_utf8", "nul",
-    ],
-)  # fmt: skip
-def test_s16_an_unknown_operator_is_unavailable(
-    tmp_path: Path, content: bytes, reason: str
-) -> None:
-    doc = pymupdf.open()
-    _page(doc, content + _PLAIN)
-    path = _reopen(doc, tmp_path)
-    assert _attribution(path) == reason
-    assert _meta(path)["attribution"] == "unavailable"
-
-
-@pytest.mark.parametrize("subtype", ["", "/Subtype/Guess", "indirect"])
-def test_s16_a_font_mupdf_would_draw_as_type3_is_unavailable(tmp_path: Path, subtype: str) -> None:
-    """MuPDF draws as Type 3 a font with ``/CharProcs`` whose kind it does not know, and one
-    whose ``/Subtype`` is an object of its own; the scan measures neither."""
-    doc = pymupdf.open()
-    if subtype == "indirect":
-        subtype = f"/Subtype {_object(doc, '/Type3')} 0 R"
-    font = _type3_font(doc, subtype)
-    _page(doc, _sections(b"BT /F1 12 Tf 20 20 Td (a) Tj ET\n"), f"/Font<</F1 {font} 0 R>>")
-    path = _reopen(doc, tmp_path)
-    scan, paths, page = _counts(path)
-    assert scan.paints == len(paths), "MuPDF draws the glyph"
-    assert content_ops.attribution(page, scan, paths) == "type3"
-
-
-def test_s16_a_name_longer_than_mupdf_keeps_is_not_looked_up(tmp_path: Path) -> None:
-    """MuPDF cuts a name at 255 bytes: ``/AAA...`` of 256 draws the form of 255."""
-    doc = pymupdf.open()
-    short = _stream(doc, b"20 20 m 120 20 l S", _FORM)
-    long = _stream(doc, b"1 1 m 2 2 l n", _FORM)
-    resources = f"/XObject<</{'A' * 255} {short} 0 R/{'A' * 256} {long} 0 R>>"
-    _page(doc, _sections(b"/" + b"A" * 256 + b" Do\n"), resources)
-    assert _attribution(_reopen(doc, tmp_path)) == "name"
-
-
-def test_s16_an_xobject_whose_kind_cannot_be_read_is_unavailable(tmp_path: Path) -> None:
-    doc = pymupdf.open()
-    kind = _object(doc, "/Form")
-    form = _stream(
-        doc, b"20 20 m 120 20 l S", f"<</Type/XObject/Subtype {kind} 0 R/BBox[0 0 300 200]>>"
-    )
-    _page(doc, _sections(b"/Fm Do\n"), f"/XObject<</Fm {form} 0 R>>")
-    assert _attribution(_reopen(doc, tmp_path)) is not None
-
-
-@pytest.mark.parametrize("kind", ["mask", "glyph"])
-def test_s16_a_name_in_a_shared_stream_without_resources_is_unavailable(
-    tmp_path: Path, kind: str
-) -> None:
-    """A soft mask or glyph procedure with no ``/Resources`` reads its names from whoever uses
-    it, and is measured once: used first where ``/N`` is harmless, it would be remembered as
-    painting nothing where ``/N`` paints."""
-    doc = pymupdf.open()
-    paint = _stream(doc, b"10 100 m 200 100 l S", _FORM)
-    quiet = _stream(doc, b"", _FORM)
-    if kind == "mask":
-        mask = _stream(
-            doc,
-            b"/N Do",
-            "<</Type/XObject/Subtype/Form/BBox[0 0 300 200]/Group<</S/Transparency>>>>",
-        )
-        state = _object(doc, f"<</Type/ExtGState/SMask<</Type/Mask/S/Luminosity/G {mask} 0 R>>>>")
-        use, resources = b"q /GS gs 0 0 0 0 re f Q", f"/ExtGState<</GS {state} 0 R>>"
-    else:
-        glyph = _stream(doc, b"10 0 0 0 10 10 d1 /N Do")
-        font = _object(
-            doc,
-            "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[0.1 0 0 0.1 0 0]"
-            f"/CharProcs<</a {glyph} 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>"
-            "/FirstChar 97/LastChar 97/Widths[10]>>",
-        )
-        use, resources = b"BT /F1 1 Tf (a) Tj ET", f"/Font<</F1 {font} 0 R>>"
-    first = _stream(
-        doc,
-        use,
-        "<</Type/XObject/Subtype/Form/BBox[0 0 300 200]"
-        f"/Resources<<{resources}/XObject<</N {quiet} 0 R>>>>>>",
-    )
-    body = b"/First Do " + _HIDDEN + use
-    _page(doc, body, f"{resources}/XObject<</First {first} 0 R/N {paint} 0 R>>")
-    path = _reopen(doc, tmp_path)
-    assert _attribution(path) == "name"
-    assert _meta(path)["attribution"] == "unavailable"
-
-
-def test_s16_the_witness_alone_catches_a_shift(tmp_path: Path) -> None:
-    """With the vocabulary's judgement thrown away, equal counts still do not make it exact."""
-    doc = pymupdf.open()
-    _tiling(doc)
-    scan, paths, page = _counts(_reopen(doc, tmp_path))
-    assert scan.unattributed == "pattern" and scan.paints == len(paths)
-    scan.unattributed = None
-    assert content_ops.attribution(page, scan, paths) == "witness"
-
-
-@pytest.mark.parametrize(
-    ("kind", "start"),
-    [("f", (10.0, 100.0)), ("s", (10.2, 100.0)), ("s", (float("nan"), 100.0))],
+    ("change", "reason"),
+    [(_as_fill, "count"), (_moved(10.2), "witness"), (_moved(float("nan")), "witness")],
     ids=["kind", "start", "no_start"],
 )
-def test_s16_a_path_of_another_kind_or_start_is_not_the_scans(
-    tmp_path: Path, kind: str, start: tuple[float, float]
+def test_s16_a_path_of_another_kind_or_start_is_not_the_traced_one(
+    tmp_path: Path, change: Callable[[list[dict[str, Any]]], None], reason: str
 ) -> None:
     doc = pymupdf.open()
     _page(doc, b"10 100 m 200 100 l S", hidden=False)
-    scan, paths, page = _counts(_reopen(doc, tmp_path))
-    assert content_ops.attribution(page, scan, paths) is None
-    scan.kinds[0], scan.starts[0] = kind, start
-    assert content_ops.attribution(page, scan, paths) == "witness"
+    path = _reopen(doc, tmp_path)
+    assert _traced(path).reason is None
+    assert _traced(path, change).reason == reason
+
+
+def test_s16_a_page_with_more_paints_than_the_limit_stops(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    _page(doc, b"1 1 m 2 2 l S " * 50, hidden=False)
+    page = pymupdf.open(_reopen(doc, tmp_path))[0]
+    paths = page.get_cdrawings(extended=True)
+    assert membership.trace(page, paths, 10).reason == "count"
+
+
+def test_s16_the_reason_is_one_of_the_fixed_list(tmp_path: Path) -> None:
+    assert {
+        "pattern", "type3", "soft_mask", "hidden", "form", "merged", "tag", "groups", "count",
+        "witness", "annotation", "interpreter",
+    } == membership.REASONS  # fmt: skip
+    assert {reason for _build, reason in _ROUTES.values()} <= membership.REASONS
+
+
+@pytest.mark.parametrize("failure", ["ValueError", "MemoryError"])
+def test_s16_a_callback_that_fails_is_not_exact(tmp_path: Path, failure: str) -> None:
+    """In a real child, inside nested forms: the answer is a page that is ``unavailable`` (and
+    stderr stays under its bound, or the child would be ``failed``); running out of memory stays
+    a memory verdict."""
+    doc = pymupdf.open()
+    inner = _form(doc, _DRAWN)
+    for _level in range(3):
+        inner = _form(doc, b"/In Do", f"/XObject<</In {inner} 0 R>>")
+    _page(doc, b"/In Do", f"/XObject<</In {inner} 0 R>>", hidden=False)
+    path = _reopen(doc, tmp_path)
+    program = (
+        "import sys\n"
+        "from services.ele_parse import child, membership, sandbox\n"
+        "def broken(*_args):\n"
+        f"    raise {failure}('x' * 10_000)\n"
+        "membership._paint_of = broken\n"
+        "sys.exit(child.main(['--memory-mb', '1024', '--cpu-seconds', '30']))\n"
+    )
+    result = sandbox.run(
+        {"op": "extract", "path": str(path), "page": 1},
+        timeout_s=30,
+        limits=sandbox.Limits(1024, 30),
+        answer_bytes=sandbox.PAGE_ANSWER_BYTES,
+        argv=[sys.executable, "-c", program],
+    )
+    if failure == "MemoryError":
+        assert result.outcome is sandbox.Outcome.MEMORY
+        return
+    assert result.outcome is sandbox.Outcome.OK
+    frame = frames.decode(result.stdout, op="extract")
+    assert json.loads(frame.parts[0].data)["stats"]["unattributed"] == "interpreter"
+
+
+def test_s16_the_verified_release_is_the_pinned_one() -> None:
+    """The five places MuPDF paints a path from (design 3.6) were read in this release. Raising
+    the pin means reading them again."""
+    requirements = Path(membership.__file__).with_name("requirements.txt").read_text()
+    pinned = re.search(r"(?im)^pymupdf==([0-9.]+)", requirements)
+    assert pinned is not None and pinned.group(1) == membership.VERIFIED_PYMUPDF
 
 
 def test_s16_the_annotation_probe_is_silent_on_stderr(
@@ -464,7 +665,7 @@ def test_s16_the_annotation_probe_is_silent_on_stderr(
     for y in (20, 60, 100):
         page.add_ink_annot([[(20, y), (120, y)]])
     path = _reopen(doc, tmp_path)
-    assert content_ops.annotations_paint(pymupdf.open(path)[0]) is True
+    assert membership.annotations_paint(pymupdf.open(path)[0]) is True
     program = (
         "from services.ele_parse import child, sandbox\n"
         "sandbox.apply_limits(sandbox.Limits(1024, 30))\n"
@@ -495,32 +696,19 @@ def test_s16_the_probe_stops_at_the_first_path_and_fails_closed(
     )
     loaded = pymupdf.open(_reopen(doc, tmp_path))[0]
     started = time.monotonic()
-    assert content_ops.annotations_paint(loaded) is True
+    assert membership.annotations_paint(loaded) is True
     assert time.monotonic() - started < 2.0
 
     def broken() -> Any:
         raise RuntimeError("the probe failed")
 
-    monkeypatch.setattr(content_ops, "_paint_probe", broken)
-    assert content_ops.annotations_paint(loaded) is True
-
-
-def test_s16_the_reason_is_one_of_the_fixed_list(tmp_path: Path) -> None:
-    fixed = {
-        "vocabulary", "pattern", "name", "gs_font", "inline_image", "type3", "soft_mask",
-        "annotation", "groups", "count", "witness",
-    }  # fmt: skip
-    assert fixed == content_ops.UNATTRIBUTED_REASONS
-    for number, (build, _reason) in enumerate(_SHIFTED.values()):
-        doc = pymupdf.open()
-        build(doc)
-        meta = _meta(_reopen(doc, tmp_path, f"{number}.pdf"))
-        assert meta["stats"]["unattributed"] in content_ops.UNATTRIBUTED_REASONS
+    monkeypatch.setattr(membership, "_paint_probe", broken)
+    assert membership.annotations_paint(loaded) is True
 
 
 def test_s16_the_child_imports_no_pymupdf_before_its_limits() -> None:
     program = (
-        "import sys; from services.ele_parse import child, content_ops, page_runner\n"
+        "import sys; from services.ele_parse import child, content_ops, membership, page_runner\n"
         "print(int('pymupdf' in sys.modules))\n"
     )
     result = sandbox.run(
@@ -605,29 +793,13 @@ def test_r23_the_glyph_estimate_has_a_hard_bound_of_its_own(tmp_path: Path) -> N
         assert scan.exhausted == exhausted
 
 
-# ------------------------------------------------------------------ QA-B2-1: inherited names
-# A nested stream whose own dictionary does not hold a name: MuPDF looks it up further out, the
-# scan does not, so the page is never exact.
+# ------------------------------------------------------------------ names from further out
 _LINE: Final = b"10 100 m 120 30 l S"
 
 
-def _form(doc: Any, content: bytes, resources: str | None = None) -> int:
-    held = "" if resources is None else f"/Resources<<{resources}>>"
-    return _stream(doc, content, f"<</Type/XObject/Subtype/Form/BBox[0 0 300 200]{held}>>")
-
-
-def _glyph_font(doc: Any, glyph: bytes = b"0 0 m 5 5 l S", resources: str = "") -> int:
-    proc = _stream(doc, b"10 0 0 0 10 10 d1 " + glyph)
-    return _object(
-        doc,
-        "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[1 0 0 1 0 0]"
-        f"/CharProcs<</a {proc} 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>"
-        f"/FirstChar 97/LastChar 97/Widths[10]{resources}>>",
-    )
-
-
-def _smask_state(doc: Any, mask: int) -> int:
-    return _object(doc, f"<</Type/ExtGState/SMask<</S/Luminosity/G {mask} 0 R>>>>")
+def _mask_over(doc: Any) -> str:
+    mask = _form(doc, _LINE)
+    return f"/ExtGState<</N<</SMask<</S/Luminosity/G {mask} 0 R>>>>>>"
 
 
 # how a name is used -> (content of the innermost form, the page's resources that define it)
@@ -635,10 +807,7 @@ _USES: Final[dict[str, tuple[bytes, Callable[[Any], str]]]] = {
     "do": (b"/N Do", lambda doc: f"/XObject<</N {_form(doc, _LINE)} 0 R>>"),
     "tf": (b"BT /N 1 Tf (a) Tj ET", lambda doc: f"/Font<</N {_glyph_font(doc)} 0 R>>"),
     "gs": (b"/N gs " + _LINE, lambda doc: "/ExtGState<</N<</ca 0.5>>>>"),
-    "gs_smask": (
-        b"/N gs " + _LINE,
-        lambda doc: f"/ExtGState<</N {_smask_state(doc, _form(doc, _LINE))} 0 R>>",
-    ),
+    "gs_smask": (b"/N gs " + _LINE, _mask_over),
     "cs": (b"/N cs 1 sc " + _LINE, lambda doc: "/ColorSpace<</N/DeviceGray>>"),
     "sh": (
         b"/N sh " + _LINE,
@@ -652,10 +821,14 @@ _USES: Final[dict[str, tuple[bytes, Callable[[Any], str]]]] = {
 }
 
 
+# what a page is when a nested form uses the name and only the page defines it
+_REFUSED: Final = {"tf": "type3", "gs_smask": "soft_mask"}
+
+
 @pytest.mark.parametrize("between", ["", "/Font<<>>", "/XObject<</Zz null>>"])
 @pytest.mark.parametrize("depth", [1, 2, 3])
 @pytest.mark.parametrize("use", sorted(_USES))
-def test_b21_a_name_a_nested_dictionary_does_not_hold_is_unavailable(
+def test_b21_a_name_a_nested_dictionary_does_not_hold_is_read_as_mupdf_reads_it(
     tmp_path: Path, use: str, depth: int, between: str
 ) -> None:
     content, define = _USES[use]
@@ -671,55 +844,11 @@ def test_b21_a_name_a_nested_dictionary_does_not_hold_is_unavailable(
         else resources + f"/XObject<<{own}>>"
     )
     _page(doc, b"/In Do", merged, hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) == "name"
-
-
-@pytest.mark.parametrize("use", ["do", "cs", "sh", "bdc", "dp", "gs"])
-def test_b21_the_same_name_in_the_forms_own_dictionary_is_exact(tmp_path: Path, use: str) -> None:
-    content, define = _USES[use]
-    doc = pymupdf.open()
-    child = _form(doc, content, define(doc))
-    _page(doc, b"/In Do", f"/XObject<</In {child} 0 R>>", hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) is None
-
-
-@pytest.mark.parametrize("font_resources", ["", "/Resources<<>>"])
-def test_b21_a_name_read_by_a_glyph_procedure_is_unavailable(
-    tmp_path: Path, font_resources: str
-) -> None:
-    doc = pymupdf.open()
-    font = _glyph_font(doc, b"/N Do", font_resources)
-    image = _form(doc, b"")
-    _page(
-        doc,
-        b"BT /F1 1 Tf 10 10 Td (a) Tj ET " + _LINE,
-        f"/Font<</F1 {font} 0 R>>/XObject<</N {image} 0 R>>",
-        hidden=False,
-    )
-    assert _attribution(_reopen(doc, tmp_path)) == "name"
-
-
-def test_b21_a_name_read_by_a_soft_mask_form_is_unavailable(tmp_path: Path) -> None:
-    doc = pymupdf.open()
-    quiet = _form(doc, b"")
-    mask = _form(doc, b"/N Do", "")
-    _page(
-        doc,
-        b"/GS gs " + _LINE,
-        f"/ExtGState<</GS {_smask_state(doc, mask)} 0 R>>/XObject<</N {quiet} 0 R>>",
-        hidden=False,
-    )
-    assert _attribution(_reopen(doc, tmp_path)) == "name"
-
-
-# ------------------------------------------------------------------ QA-B2-2: colours and spaces
-def _cell(doc: Any) -> int:
-    return _stream(
-        doc,
-        b"20 20 50 50 re f " + _LINE,
-        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 300 200]"
-        "/XStep 300/YStep 200/Resources<<>>>>",
-    )
+    path = _reopen(doc, tmp_path)
+    assert _meta(path)["stats"]["unattributed"] == _REFUSED.get(use)
+    if use == "do":
+        inner = "/".join(["In"] * depth + ["N"])
+        assert _memberships(path) == [(inner, "")]
 
 
 @pytest.mark.parametrize("operator", ["sc", "scn", "SC", "SCN"])
@@ -740,34 +869,13 @@ def test_b22_a_pattern_is_unavailable_however_it_is_selected(
     doc = pymupdf.open()
     if defined == "indirect":
         defined = f"{_object(doc, '[/Pattern]')} 0 R"
-    resources = f"/Pattern<</P1 {_cell(doc)} 0 R>>"
+    cell = _stream(doc, b"20 20 50 50 re f " + _LINE, _PATTERN)
+    resources = f"/Pattern<</P1 {cell} 0 R>>"
     if defined:
         resources += f"/ColorSpace<</CS {defined}>>"
     select = f"{space} {'CS' if operator.isupper() else 'cs'} /P1 {operator} ".encode()
     _page(doc, select + b"20 20 50 50 re f", resources, hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) == "pattern"
-
-
-@pytest.mark.parametrize(
-    ("content", "defined"),
-    [
-        (b"/Pattern cs ", ""),
-        (b"/Pattern CS ", ""),
-        (b"/CS cs ", "[/Pattern]"),
-        (b"/CS CS ", "/Pattern"),
-        (b"/P1 sc ", ""),
-        (b"/P1 SCN ", ""),
-        (b"1 0 0 /P1 scn ", ""),
-    ],
-)
-def test_b22_each_half_of_a_pattern_selection_is_enough(
-    tmp_path: Path, content: bytes, defined: str
-) -> None:
-    """The colour space and the name are judged apart: either alone ends ``exact``."""
-    doc = pymupdf.open()
-    resources = f"/ColorSpace<</CS {defined}>>" if defined else ""
-    _page(doc, content + _LINE, resources, hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) == "pattern"
+    assert _meta(_reopen(doc, tmp_path))["stats"]["unattributed"] == "pattern"
 
 
 _TINT: Final = "<</FunctionType 2/Domain[0 1]/N 1>>"
@@ -797,50 +905,7 @@ def test_b22_an_ordinary_colour_space_stays_exact(
     content = f"{space} cs {components} sc {space} CS {components} SCN ".encode()
     resources = f"/ColorSpace<</CS {defined}>>" if defined else ""
     _page(doc, content + b"20 20 50 50 re B", resources, hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) is None
-
-
-def test_b22_an_unknown_colour_space_is_unavailable(tmp_path: Path) -> None:
-    doc = pymupdf.open()
-    _page(doc, b"/CS cs " + _LINE, "/ColorSpace<</CS[/Surprise]>>", hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) == "vocabulary"
-
-
-# ------------------------------------------------------------------ operand shapes
-@pytest.mark.parametrize(
-    "content",
-    [
-        b"/X 10 m",
-        b"10 10 /X l",
-        b"/X w",
-        b"[1] w",
-        b"(a) w",
-        b"<</A 1>> w",
-        b"true w",
-        b"1 2 w",
-        b"w",
-        b"/X Q",
-        b"1 S",
-        b"/A /B Do",
-        b"1 /A Do",
-        b"/A 1 gs",
-        b"1 2 Tf",
-        b"[/A] 0 d",
-        b"[[1]] 0 d",
-        b"[(a) /X] TJ",
-        b"/T BDC",
-        b"/T 1 BDC",
-        b"] n",
-        b"[ n",
-        b"1 2 3 4 5 6 7 8 9 sc",
-    ],
-)
-def test_b22_an_operand_of_another_kind_or_number_is_unavailable(
-    tmp_path: Path, content: bytes
-) -> None:
-    doc = pymupdf.open()
-    _page(doc, content + b"\n" + _LINE, hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) in {"vocabulary", "name", "pattern"}
+    assert _meta(_reopen(doc, tmp_path))["attribution"] == "exact"
 
 
 def test_b22_every_operator_with_its_own_operands_stays_exact(tmp_path: Path) -> None:
@@ -857,7 +922,26 @@ def test_b22_every_operator_with_its_own_operands_stays_exact(tmp_path: Path) ->
         + b" Q"
     )
     _page(doc, content, f"/ExtGState<</GS<</ca 0.5>>>>/Font<</F1 {_HELVETICA}>>", hidden=False)
-    assert _attribution(_reopen(doc, tmp_path)) is None
+    assert _meta(_reopen(doc, tmp_path))["attribution"] == "exact"
+
+
+# ------------------------------------------------------------------ fonts and annotations
+@pytest.mark.parametrize("subtype", ["", "/Subtype/Guess", "indirect"])
+def test_s16_a_font_mupdf_would_draw_as_type3_is_unavailable(tmp_path: Path, subtype: str) -> None:
+    """MuPDF draws as Type 3 a font with ``/CharProcs`` whose kind it does not know, and one
+    whose ``/Subtype`` is an object of its own: the loaded font is asked, not the dictionary."""
+    doc = pymupdf.open()
+    if subtype == "indirect":
+        subtype = f"/Subtype {_object(doc, '/Type3')} 0 R"
+    font = _glyph_font(doc, subtype)
+    _page(doc, _SHOW_A, f"/Font<</F1 {font} 0 R>>", hidden=False)
+    assert _meta(_reopen(doc, tmp_path))["stats"]["unattributed"] == "type3"
+
+
+def test_s16_an_annotation_that_draws_is_named_not_counted(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    _annotate(doc, _page(doc, _LINE, hidden=False), _square(doc))
+    assert _meta(_reopen(doc, tmp_path))["stats"]["unattributed"] == "annotation"
 
 
 # ------------------------------------------------------------------ QA-B2-3: /UserUnit

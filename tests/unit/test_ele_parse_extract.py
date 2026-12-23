@@ -17,9 +17,17 @@ from typing import Any
 
 import pymupdf
 import pytest
-from services.ele_parse import child, content_ops, contract, frames, native_text, primitives
+from services.ele_parse import (
+    child,
+    content_ops,
+    contract,
+    frames,
+    membership,
+    native_text,
+    primitives,
+)
 
-from tests.unit.support_ele_parse import extract, trusted
+from tests.unit.support_ele_parse import extract
 
 FONT = pymupdf.Font("cjk").buffer
 
@@ -223,30 +231,28 @@ def test_ac3_marked_content_membership_is_exact_too(tmp_path: Path) -> None:
 
 def test_ac3_a_count_that_differs_gives_zero_columns_and_unavailable(tmp_path: Path) -> None:
     doc = pymupdf.open()
-    # an inline image: the scan does not tokenise binary data, so it cannot vouch for the count
-    _raw_page(
-        doc,
-        b"/Artifact BMC 0 0 m 10 10 l S EMC "
-        b"q BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q 1 1 m 2 2 l S",
-    )
+    # a pattern space with no pattern: the fill is an operator MuPDF returns no path for
+    _raw_page(doc, b"/Artifact BMC 0 0 m 10 10 l S EMC q /Pattern cs 5 5 9 9 re f Q 1 1 m 2 2 l S")
     frame = extract(_save(doc, tmp_path / "mismatch.pdf"))
     parsed = bundle(frame)
     assert page_json(frame)["attribution"] == "unavailable"
+    assert page_json(frame)["stats"]["unattributed"] == "count"
     assert parsed["n"] == 2 and {r["xobject"] for r in rows(parsed)} == {0} == {
         r["mc"] for r in rows(parsed)
     }
     assert page_json(frame)["xobjects"] == []
 
 
-def test_ac3_the_scan_counts_what_mupdf_returns_or_says_nothing(tmp_path: Path) -> None:
+def test_ac3_the_paints_match_what_mupdf_returns_or_say_nothing(tmp_path: Path) -> None:
     doc = pymupdf.open()
     page = _raw_page(doc, b"0 0 m 5 5 l S 0 0 m 6 6 l S 0 0 10 10 re B")
     scan = content_ops.scan_page(doc, page, content_ops.ScanBudget())
     paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES]
-    assert scan.paints == len(paths) == 3 and trusted(scan, 3)
-    assert not trusted(scan, 4)
+    assert scan.paints == len(paths) == 3 and scan.exhausted is None
+    assert membership.trace(page, paths, 100).reason is None
+    assert membership.trace(page, paths[:2], 100).reason == "count"
     tight = content_ops.scan_page(doc, page, content_ops.ScanBudget(max_tokens=3))
-    assert not trusted(tight, 3)  # a scan that ran out of budget never matches
+    assert tight.exhausted == "scan_budget"  # a scan that ran out of budget judges the page
 
 
 def test_ac3_the_ids_are_built_from_values_that_do_not_change_between_runs(tmp_path: Path) -> None:

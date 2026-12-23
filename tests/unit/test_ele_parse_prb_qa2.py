@@ -17,10 +17,9 @@ from typing import Any
 
 import pymupdf
 import pytest
-from services.ele_parse import content_ops, frames, primitives
+from services.ele_parse import frames, membership, primitives
 
 from tests.unit.support_ele_parse import extract as _extract
-from tests.unit.support_ele_parse import trusted
 
 
 def _bug(number: int, why: str) -> Any:
@@ -127,21 +126,21 @@ def _fs_page(rng: random.Random) -> tuple[bytes, list[str]]:
 def test_qa_the_fill_stroke_merge_model_never_misattributes_and_stays_exact() -> None:
     """300 random pages mixing f, S, B, b, f*, f then S of the same path, of a different path,
     through ``q``, S then f, and ``n``, each path in a marked section of its own with a distinct
-    x. For every page the scan must be trusted (the merge is modelled as MuPDF does it) and the
-    k-th path must carry the tag of the section that drew it."""
+    x. Every page must be exact (a path MuPDF merges consumes a fill and a stroke) and the k-th
+    path must carry the tag of the section that drew it."""
     rng = random.Random(20261209)
     for _ in range(300):
         content, _parts = _fs_page(rng)
         doc = pymupdf.open()
         page = _raw_page(doc, content)
-        scan = content_ops.scan_page(doc, page, content_ops.ScanBudget())
         paths = [
             p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES
         ]
-        assert trusted(scan, len(paths)), (content, scan.paints, len(paths))
+        member = membership.trace(page, paths, 1_000_000)
+        assert member.reason is None, (content, member.reason)
         for k, path in enumerate(paths):
             section = round((path["rect"][0] - 10) / 7)
-            assert scan.groups[scan.m[k]][1] == f"T{section}", (content, k)
+            assert member.groups[member.m[k]][1] == f"T{section}", (content, k)
 
 
 # ------------------------------------------------------------------------------ nesting limits
