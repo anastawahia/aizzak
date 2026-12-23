@@ -1005,8 +1005,8 @@ def test_s16_a_forms_emc_cannot_close_its_invokers_section(tmp_path: Path) -> No
 
 
 def test_s16_mupdf_restores_what_a_form_leaves_saved(tmp_path: Path) -> None:
-    """The tracer keeps no rule of its own for a form's unclosed ``q``: MuPDF sends the ``Q``
-    before ``Do`` returns. The page's own ``Q`` then finds the page's state."""
+    """For a form's unclosed ``q`` MuPDF sends the ``Q`` before ``Do`` returns. The page's own
+    ``Q`` then finds the page's state."""
     doc = pymupdf.open()
     form = _form(doc, b"q q 1 0 0 1 7 7 cm " + _LINE)
     content = b"q 1 0 0 1 50 0 cm /F Do Q " + _LINE
@@ -1014,6 +1014,17 @@ def test_s16_mupdf_restores_what_a_form_leaves_saved(tmp_path: Path) -> None:
     path = _reopen(doc, tmp_path)
     assert membership._interpret(pymupdf.open(path)[0], 100).saved == []
     assert _meta(path)["attribution"] == "exact"
+
+
+def test_s16_a_state_a_form_leaves_saved_is_not_its_invokers_to_restore(tmp_path: Path) -> None:
+    """A surplus ``Q`` then an unclosed ``q``: the counts are even, so MuPDF sends no ``Q``, and
+    the page's own would restore what the form saved."""
+    doc = pymupdf.open()
+    form = _form(doc, b"Q q " + _LINE)
+    content = b"q 1 0 0 1 50 0 cm /F Do Q " + _LINE
+    _page(doc, content, f"/XObject<</F {form} 0 R>>", hidden=False)
+    meta = _meta(_reopen(doc, tmp_path))
+    assert meta["attribution"] == "exact", meta["stats"]
 
 
 def test_s16_annotations_are_asked_when_the_counts_agree_too(tmp_path: Path) -> None:

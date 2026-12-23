@@ -267,7 +267,7 @@ class _Trace:
         matrix = mupdf.pdf_xobject_matrix(form)
         self.resources = resources
         self.ctm = _concat((matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f), self.ctm)
-        self.floor = len(self.saved)  # MuPDF itself restores what the form leaves saved
+        self.floor = len(self.saved)
         self.marked, self.marked_floor = list(self.marked), len(self.marked)
         self.path = (*self.path, _display(name))
         self.path_group = self.group("x", self.path)
@@ -279,6 +279,8 @@ class _Trace:
         self.active.discard(number)
         if self.point is not None or self.drawn:
             self.refuse(FORM)
+        # MuPDF evens out only the COUNT of ``q`` and ``Q``: after ``Q q`` a state is left saved
+        del self.saved[self.floor :]
         self.resources, self.ctm, self.floor, self.marked, self.marked_floor = outer
         self.path, self.path_group, self.invocation = outer_path
         self.marked_group = None
