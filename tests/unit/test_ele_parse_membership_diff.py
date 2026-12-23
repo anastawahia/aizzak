@@ -10,8 +10,9 @@ nothing and models no merge: it knows only what the generator wrote.
 What the pages hold: resources inherited through forms and up to 70 nodes of the page tree,
 escaped and long names, ``/CharProcs`` in all four font kinds, glyph streams with resources of
 their own, soft masks, tiling patterns, ``/OC`` and ``/Subtype2`` forms, layers that are off,
-painting with no path, and damaged tokens. (Damage never holds ``<<``, ``>>`` or ``cm``, which
-would move or swallow the very identity the oracle reads.)
+painting with no path, damaged tokens, and sections whose property list is damaged, with or
+without their ``EMC``. (A damaged TOKEN never holds ``<<``, ``>>`` or ``cm``, which would move or
+swallow the very identity the oracle reads; a damaged property list is written whole.)
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ class _Page:
         self.defined: list[tuple[str, str, str]] = []  # (category, name, value) of the page
         self.hostile = self.random.random() < 0.6
         self.damaged = self.random.random() < 0.3
+        self.broken = self.random.random() < 0.15  # a damaged property list may open a section
 
     # -- pieces -----------------------------------------------------------------
     def number(self) -> int:
@@ -192,7 +194,11 @@ class _Page:
                 out.append(f"/M{number} BMC {body} EMC")
             elif kind == "section":
                 tag = r.choice("ABC")
-                out.append(f"/{tag} BMC {self.block(depth + 1, xpath, [*marked, tag])} EMC")
+                body = self.block(depth + 1, xpath, [*marked, tag])
+                if self.broken and r.random() < 0.5:  # a key with no value: MuPDF drops the BDC
+                    out.append(f"/{tag} <</X/Y/Z>> BDC {body}{r.choice((' EMC', ' EMC', ''))}")
+                else:
+                    out.append(f"/{tag} BMC {body} EMC")
             elif kind == "form":
                 written, name = self.name()
                 body = self.block(depth + 1, [*xpath, name[:_SHOWN_CHARS]], marked)

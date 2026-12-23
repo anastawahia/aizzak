@@ -22,7 +22,7 @@ from typing import Any, Final
 
 import pymupdf
 import pytest
-from services.ele_parse import content_ops, frames, membership, primitives, sandbox
+from services.ele_parse import content_ops, frames, membership, page_runner, primitives, sandbox
 
 from tests.unit.support_ele_parse import add_object as _object
 from tests.unit.support_ele_parse import add_stream as _stream
@@ -448,7 +448,7 @@ def _device_n_nine(doc: Any) -> None:
     names = "".join(f"/c{i}" for i in range(9))
     tint = _stream(
         doc,
-        b"{ 9 { pop } repeat 0 }",
+        b"{ " + b"pop " * 9 + b"0 }",
         f"<</FunctionType 4/Domain[{'0 1 ' * 9}]/Range[0 1]>>",
     )
     _page(
@@ -479,10 +479,6 @@ def _fill_then_stroke(doc: Any) -> None:
     _page(doc, b"10 10 5 5 re f 10 10 5 5 re S q Q 20 20 5 5 re f q Q 20 20 5 5 re h S")
 
 
-def _broken_colour_space(doc: Any) -> None:
-    _page(doc, b"/CS cs 1 sc " + _PLAIN, "/ColorSpace<</CS 99999 0 R>>")
-
-
 def _shadowed_name(doc: Any) -> None:
     """``/N`` of a form without ``/Resources``: its invoker's and not the page's, to MuPDF when
     it draws and to the tracer alike."""
@@ -501,8 +497,14 @@ def _indirect_subtype(doc: Any) -> None:
     _page(doc, b"/Fm Do", f"/XObject<</Fm {form} 0 R>>")
 
 
-def _absent_name(doc: Any) -> None:
-    _page(doc, b"/Nothing Do /NoState gs " + _PLAIN, "/XObject<<>>")
+def _surplus_emc(doc: Any) -> None:
+    """``EMC`` with nothing open closes nothing: no error, and no section is lost."""
+    _page(doc, b"EMC " + _PLAIN + b" EMC EMC")
+
+
+def _nothing_read_is_an_error(doc: Any) -> None:
+    """A compatibility section and a property list that is not there: MuPDF counts no error."""
+    _page(doc, b"BX /x unknown EX /T /Missing BDC " + _PLAIN + b" EMC /T /Missing DP")
 
 
 _HEALTHY: Final[dict[str, Callable[[Any], None]]] = {
@@ -514,7 +516,8 @@ _HEALTHY: Final[dict[str, Callable[[Any], None]]] = {
     "rotation": _rotation,
     "user_unit": _user_unit,
     "escaped_slash": _escaped_slash,
-    "absent_name": _absent_name,
+    "surplus_emc": _surplus_emc,
+    "nothing_read_is_an_error": _nothing_read_is_an_error,
     "shadowed_name": _shadowed_name,
     "indirect_subtype": _indirect_subtype,
     "inline_image": _inline_image,
@@ -523,7 +526,6 @@ _HEALTHY: Final[dict[str, Callable[[Any], None]]] = {
     "paint_without_path": _paint_without_path,
     "form_in_a_hidden_layer": _form_in_a_hidden_layer,
     "fill_then_stroke": _fill_then_stroke,
-    "broken_colour_space": _broken_colour_space,
 }
 
 
@@ -610,7 +612,7 @@ def test_s16_a_page_with_more_paints_than_the_limit_stops(tmp_path: Path) -> Non
 def test_s16_the_reason_is_one_of_the_fixed_list(tmp_path: Path) -> None:
     assert {
         "pattern", "type3", "soft_mask", "hidden", "form", "merged", "tag", "groups", "count",
-        "witness", "annotation", "interpreter",
+        "witness", "annotation", "interpreter", "damaged",
     } == membership.REASONS  # fmt: skip
     assert {reason for _build, reason in _ROUTES.values()} <= membership.REASONS
 
@@ -942,6 +944,93 @@ def test_s16_an_annotation_that_draws_is_named_not_counted(tmp_path: Path) -> No
     doc = pymupdf.open()
     _annotate(doc, _page(doc, _LINE, hidden=False), _square(doc))
     assert _meta(_reopen(doc, tmp_path))["stats"]["unattributed"] == "annotation"
+
+
+# ------------------------------------------------------------------ what MuPDF could not read
+_INNER: Final = b"/B <</X/Y/Z>> BDC 10 10 m 90 10 l S EMC"  # a key with no value: no ``BDC``
+
+
+def _inner_section_in_a_form(doc: Any) -> None:
+    """S-27: the form's ``EMC`` is left over, under a section of its invoker."""
+    _page(doc, b"/A BMC /F Do EMC", f"/XObject<</F {_form(doc, _INNER)} 0 R>>", hidden=False)
+
+
+def _inner_section_one_emc_short(doc: Any) -> None:
+    """S-27: the left-over ``EMC`` closes the outer section, and no ``EMC`` is left over."""
+    _page(doc, b"/A BMC " + _INNER + b" " + _LINE, hidden=False)
+
+
+def _absent(content: bytes) -> Callable[[Any], None]:
+    def build(doc: Any) -> None:
+        _page(doc, content + b" " + _LINE, "/XObject<<>>", hidden=False)
+
+    return build
+
+
+def _colour_space_that_is_not_there(doc: Any) -> None:
+    _page(doc, b"/CS cs 1 sc " + _LINE, "/ColorSpace<</CS 99999 0 R>>", hidden=False)
+
+
+_DAMAGED: Final[dict[str, Callable[[Any], None]]] = {
+    "inner_section_in_a_form": _inner_section_in_a_form,
+    "inner_section_one_emc_short": _inner_section_one_emc_short,
+    "absent_xobject": _absent(b"/Nothing Do"),
+    "absent_gstate": _absent(b"/Nothing gs"),
+    "absent_colour_space": _absent(b"/Nothing cs"),
+    "absent_pattern": _absent(b"/Pattern cs /Nothing scn"),
+    "absent_shading": _absent(b"/Nothing sh"),
+    "broken_colour_space": _colour_space_that_is_not_there,
+    "unknown_operator": _absent(b"unknown"),
+}
+
+
+@pytest.mark.parametrize("way", sorted(_DAMAGED))
+def test_s27_a_page_mupdf_counted_an_error_on_is_damaged(tmp_path: Path, way: str) -> None:
+    """In real children. The geometry is all there; only the membership is not vouched for."""
+    doc = pymupdf.open()
+    _DAMAGED[way](doc)
+    frame = frames.decode(page_runner.extract(_reopen(doc, tmp_path), [1]), op="extract")
+    meta = json.loads(frame.parts[0].data)
+    assert meta["attribution"] == "unavailable" and meta["stats"]["unattributed"] == "damaged"
+    assert meta["stats"]["primitives"] >= 1 and meta["xobjects"] == []
+
+
+def test_s16_a_forms_emc_cannot_close_its_invokers_section(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    form = _form(doc, b"EMC EMC " + _LINE)
+    _page(doc, b"/A BMC /F Do " + _LINE + b" EMC", f"/XObject<</F {form} 0 R>>", hidden=False)
+    path = _reopen(doc, tmp_path)
+    assert _meta(path)["attribution"] == "exact"
+    assert _memberships(path) == [("F", "A"), ("", "A")]
+
+
+def test_s16_mupdf_restores_what_a_form_leaves_saved(tmp_path: Path) -> None:
+    """The tracer keeps no rule of its own for a form's unclosed ``q``: MuPDF sends the ``Q``
+    before ``Do`` returns. The page's own ``Q`` then finds the page's state."""
+    doc = pymupdf.open()
+    form = _form(doc, b"q q 1 0 0 1 7 7 cm " + _LINE)
+    content = b"q 1 0 0 1 50 0 cm /F Do Q " + _LINE
+    _page(doc, content, f"/XObject<</F {form} 0 R>>", hidden=False)
+    path = _reopen(doc, tmp_path)
+    assert membership._interpret(pymupdf.open(path)[0], 100).saved == []
+    assert _meta(path)["attribution"] == "exact"
+
+
+def test_s16_annotations_are_asked_when_the_counts_agree_too(tmp_path: Path) -> None:
+    """A fill the page writes and MuPDF does not draw (a pattern space with no pattern), and an
+    annotation that fills the same place: one recorded, one returned, same start."""
+    doc = pymupdf.open()
+    page = _page(doc, b"/Pattern cs 10 100 m 120 30 l 10 30 l f", hidden=False)
+    appearance = _form(doc, b"10 100 m 120 30 l 10 30 l f")
+    _annotate(
+        doc,
+        page,
+        f"<</Type/Annot/Subtype/Square/Rect[0 0 300 200]/AP<</N {appearance} 0 R>>>>",
+    )
+    path = _reopen(doc, tmp_path)
+    reopened = pymupdf.open(path)[0]
+    assert len(reopened.get_cdrawings()) == 1
+    assert _meta(path)["stats"]["unattributed"] == "annotation"
 
 
 # ------------------------------------------------------------------ QA-B2-3: /UserUnit

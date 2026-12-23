@@ -142,7 +142,8 @@ def _dense_page(
         pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 40, 40), rect[0] == 100)
         pix.set_rect(pix.irect, (0, 0, 200, 128) if rect[0] == 100 else (200, 10, 10))
         page.insert_image(pymupdf.Rect(*rect), pixmap=pix)
-    images = " ".join(f"/Im{i + 1} {im[0]} 0 R" for i, im in enumerate(page.get_images()))
+    # under the names ``insert_image`` wrote in the content
+    images = " ".join(f"/{im[7]} {im[0]} 0 R" for im in page.get_images())
     mask = _stream(
         doc,
         b"0 0 1200 800 re f",

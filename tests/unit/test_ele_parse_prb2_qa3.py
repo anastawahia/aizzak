@@ -1,10 +1,10 @@
 """QA of INC-2 ``PR-B2``, review round 1 (``99859ea``, ``01352e5``).
 
 * A second generator with an oracle that reads no PDF, for the classes the generator of
-  ``test_ele_parse_membership_diff`` does not make: ``merged``, ``form``, ``tag``, ``count`` and
-  layers that are on, off or decided by a membership dictionary. Every write paints at device
-  ``x = 20 x its number``; the oracle holds, per number, the (form path, marked path) of each write
-  that may make a row.
+  ``test_ele_parse_membership_diff`` does not make: ``merged``, ``form``, ``count``, stray
+  ``EMC`` and layers that are on, off or decided by a membership dictionary. Every write paints at
+  device ``x = 20 x its number``; the oracle holds, per number, the (form path, marked path) of
+  each write that may make a row.
 * Failures to start a child other than ``Popen``, and many requests at once on the real server.
 
 Synthetic PDFs only, generated in ``tmp_path``.
@@ -214,6 +214,7 @@ def test_ac3_no_exact_row_is_mislabelled_by_merges_forms_layers_or_stray_marks(
 ) -> None:
     tally: Counter[str] = Counter()
     wrong: list[Any] = []
+    strayed = 0  # exact pages with a surplus ``EMC``: harmless, their labels are judged below
     path = tmp_path / "page.pdf"
     for seed in range(600):
         made = _Page(seed)
@@ -225,8 +226,7 @@ def test_ac3_no_exact_row_is_mislabelled_by_merges_forms_layers_or_stray_marks(
         tally[reason or "exact"] += 1
         if reason is not None:
             continue
-        if made.stray:
-            wrong.append((seed, "exact with a surplus EMC"))
+        strayed += made.stray
         for x0, paints, labels in _rows(frame):
             number, rest = divmod(x0, _STEP)
             if number and (  # number 0: the open path a form leaves, left of the first write
@@ -235,7 +235,8 @@ def test_ac3_no_exact_row_is_mislabelled_by_merges_forms_layers_or_stray_marks(
                 wrong.append((seed, number, paints, labels, made.truth.get(number)))
     assert wrong == [], (len(wrong), wrong[:5], dict(tally))
     # the classes this generator is for were all met, and it did not pass by refusing everything
-    assert {"merged", "form", "tag", "count", "hidden"} <= set(tally), dict(tally)
+    assert {"merged", "form", "count", "hidden"} <= set(tally), dict(tally)
+    assert strayed > 0
     assert tally["exact"] > 60, dict(tally)
 
 

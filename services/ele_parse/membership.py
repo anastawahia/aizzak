@@ -11,7 +11,9 @@ processor. ``pdf_show_path`` is reached from five places: the page's content, a 
 tiling pattern cell, a soft mask and a Type 3 glyph. The first two are recorded; the other three
 are refused when they are SELECTED (``SC``/``sc`` with a pattern, ``gs`` with a mask, ``Tf`` with a
 Type 3 font), so no graphics state has to be followed. Annotations are a run of their own and are
-asked separately. Each path then consumes what its type says (``f`` a fill, ``s`` a stroke, ``fs``
+asked separately. A run in which MuPDF counted an error is ``damaged``: it drops what it cannot
+read, a ``BDC`` with a broken property list for one, and the path then stands in too few sections.
+Each path then consumes what its type says (``f`` a fill, ``s`` a stroke, ``fs``
 both, under one membership), and its first point must be the recorded one. Otherwise every
 membership is zero and ``unavailable``, with the reason. None is ever guessed. The five places were
 read in the release ``VERIFIED_PYMUPDF``; raising the pin means reading them again.
@@ -46,9 +48,10 @@ COUNT: Final = "count"
 WITNESS: Final = "witness"
 ANNOTATION: Final = "annotation"
 INTERPRETER: Final = "interpreter"
+DAMAGED: Final = "damaged"
 REASONS: Final = frozenset(
     {PATTERN, TYPE3, SOFT_MASK, HIDDEN, FORM, MERGED, TAG, GROUPS, COUNT, WITNESS}
-    | {ANNOTATION, INTERPRETER}
+    | {ANNOTATION, INTERPRETER, DAMAGED}
 )
 # what MuPDF could draw without this processor seeing it (a test empties it, to show that the
 # oracle of the generated differential is not passing because it cannot fail)
@@ -227,9 +230,8 @@ class _Trace:
             self.marked_group = None
 
     def end(self) -> None:
-        if not self.marked:
-            self.stop(TAG)  # it closes a section MuPDF never read: a damaged ``BDC`` is dropped
-        elif len(self.marked) > self.marked_floor:  # a form cannot close its invoker's
+        # a surplus ``EMC`` closes nothing, and a form cannot close its invoker's sections
+        if len(self.marked) > self.marked_floor:
             self.marked.pop()
             self.marked_group = None
 
@@ -265,7 +267,7 @@ class _Trace:
         matrix = mupdf.pdf_xobject_matrix(form)
         self.resources = resources
         self.ctm = _concat((matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f), self.ctm)
-        self.floor = len(self.saved)
+        self.floor = len(self.saved)  # MuPDF itself restores what the form leaves saved
         self.marked, self.marked_floor = list(self.marked), len(self.marked)
         self.path = (*self.path, _display(name))
         self.path_group = self.group("x", self.path)
@@ -277,7 +279,6 @@ class _Trace:
         self.active.discard(number)
         if self.point is not None or self.drawn:
             self.refuse(FORM)
-        del self.saved[self.floor :]
         self.resources, self.ctm, self.floor, self.marked, self.marked_floor = outer
         self.path, self.path_group, self.invocation = outer_path
         self.marked_group = None
@@ -428,7 +429,10 @@ def trace(page: Any, paths: Sequence[Mapping[str, Any]], limit: int) -> Membersh
         traced = _interpret(page, limit)
         if traced.error is not None:
             raise traced.error
-        reason = traced.reason or traced.match(page, paths)
+        reason = traced.reason
+        if reason is None and traced.cookie.m_internal.errors > 0:
+            reason = DAMAGED  # what MuPDF dropped may have named a section
+        reason = reason or traced.match(page, paths)
         # annotations are drawn after the page's content and are not seen here: asked when they
         # explain a difference in the count, and before a page is called exact
         if reason in (None, COUNT) and annotations_paint(page):

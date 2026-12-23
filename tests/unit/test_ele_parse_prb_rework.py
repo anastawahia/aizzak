@@ -134,13 +134,12 @@ def test_r1_a_property_list_with_many_names_does_not_evict_the_tag(tmp_path: Pat
 
 
 def test_r1_a_property_list_mupdf_cannot_read_loses_the_name_and_says_so(tmp_path: Path) -> None:
-    """A key with no value is a syntax error: MuPDF drops the whole ``BDC``, and only its ``EMC``
-    is left to tell that a section was there."""
+    """A key with no value is a syntax error: MuPDF drops the whole ``BDC``, and counts it."""
     doc = pymupdf.open()
     _raw_page(doc, b"/Artifact <</A /B /C>> BDC 5 5 m 50 50 l S EMC")
     frame = _extract(_save(doc, tmp_path / "broken-dict.pdf"))
     assert _page_json(frame)["attribution"] == "unavailable"
-    assert _page_json(frame)["stats"]["unattributed"] == "tag"
+    assert _page_json(frame)["stats"]["unattributed"] == "damaged"
 
 
 # ------------------------------------------------------------------------------ review #2, S-1

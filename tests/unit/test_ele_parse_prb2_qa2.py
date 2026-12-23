@@ -229,7 +229,8 @@ def test_ac6_a_colour_space_mupdf_ignores_does_not_cost_the_page() -> None:
         _open(doc), 1, primitives.ExtractBudget(), outline=False
     )
     meta = json.loads(body)
-    assert meta["stats"]["primitives"] == 1 and meta["attribution"] == "exact"
+    assert meta["stats"]["primitives"] == 1
+    assert meta["stats"]["unattributed"] == "damaged"  # read, and its membership not vouched for
 
 
 @pytest.mark.xfail(
