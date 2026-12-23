@@ -60,7 +60,6 @@ _EI: Final = re.compile(rb"[\x00\t\n\x0c\r ]EI(?![^\x00\t\n\x0c\r ])")
 _RAW_ELEMENT: Final = re.compile(
     rb"(?<![^\x00\t\n\x0c\r \])>])(?:l|c|v|y|re)(?![^\x00\t\n\x0c\r /\[<(%])"
 )
-_REF: Final = re.compile(rb"(\d+)\s+\d+\s+R")
 _REF_TEXT: Final = re.compile(r"(\d+)\s+\d+\s+R")
 _MAX_NAME_BYTES: Final = 256
 _BACKSLASH: Final = 0x5C
