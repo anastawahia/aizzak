@@ -2242,8 +2242,11 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "${ELE_PARSE_CPUS:-1.0}"
-          memory: ${ELE_PARSE_MEM:-2560m}   # MAX_CHILDREN x MEMORY_MB + the server; an estimate (INC1-R-5)
+          cpus: "${ELE_PARSE_CPUS:-2.0}"
+          # 2 `extract` children x 1,280 MiB (RLIMIT_AS, `OP_LIMITS`) + 512 MiB for the server,
+          # so a child meets its own limit before the OOM killer can take a healthy one.
+          # (3g = 3,072 MiB.)
+          memory: ${ELE_PARSE_MEM:-3g}
           # The process cap. NOT the service-level `pids_limit:` the LLD sketched: Compose
           # 5.3.1 refuses `pids_limit` next to `deploy.resources.limits` ("can't set distinct
           # values"), and this is the same cap spelled the way it accepts.

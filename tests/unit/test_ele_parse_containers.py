@@ -110,7 +110,7 @@ class _Box:
             "--network", self.network, "--network-alias", "ele-parse",
             "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:size=64m",
-            "--pids-limit", "64", "--memory", "2560m", "--cpus", "1.0",
+            "--pids-limit", "64", "--memory", "3g", "--cpus", "2.0",
             "-v", f"{self.stage}:{_STAGE}:ro",
             "-e", f"ELE_PARSE_STAGE_ROOT={_STAGE}",
         ]  # fmt: skip
