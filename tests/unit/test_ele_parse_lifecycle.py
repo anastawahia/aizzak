@@ -259,10 +259,16 @@ def test_r3_a_page_child_that_cannot_start_costs_its_page(
     assert _verdicts(blob) == {1: "ok", 2: "not_attempted", 3: "ok"}
 
 
-@pytest.mark.parametrize("operation", ["extract", "render", "summary"])
+@pytest.mark.parametrize(
+    ("operation", "call"),
+    [("extract", 1), ("extract", 2), ("render", 1), ("summary", 1)],
+    ids=["extract", "extract_its_only_page", "render", "summary"],
+)
 def test_r3_a_request_that_cannot_start_a_child_is_answered_503(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, call: int
 ) -> None:
+    """A request of one page whose page child cannot start is ``busy`` too, never
+    ``not_attempted``: there is nothing to keep, and the caller would only ask for it again."""
     name = "00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002.pdf"
     (tmp_path / name).parent.mkdir()
     _pdf(tmp_path, 1).rename(tmp_path / name)
@@ -276,7 +282,7 @@ def test_r3_a_request_that_cannot_start_a_child_is_answered_503(
         body = {"file": name, "pages": [1]}
     else:
         body = {"file": name, "page": 1, "levels": [2]}
-    _no_process_from(monkeypatch, 1)
+    _no_process_from(monkeypatch, call)
     try:
         request = urllib.request.Request(
             f"http://127.0.0.1:{server.server_address[1]}/v1/documents/{operation}",

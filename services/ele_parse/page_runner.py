@@ -106,7 +106,8 @@ def extract(
     says the client left. A page's wall is the operation's page wall plus the time the file took
     to open; a page that no longer fits in the range cap, or whose parts no longer fit in the
     answer, or whose child could not be started, is ``not_attempted`` (the first page is always
-    attempted and always fits)."""
+    attempted and always fits). A request of one page whose child cannot start fails instead
+    (``sandbox.NotStarted``, 503 ``busy``)."""
     started = time.monotonic()
     identity = _identity(path)
     if identity is None:
@@ -147,7 +148,10 @@ def extract(
             }
             try:
                 found = page_parts(number, child(request, page_op, wall))
-            except sandbox.NotStarted:  # the pages already read are not lost with this one
+            except sandbox.NotStarted:
+                if len(pages) == 1:  # nothing to keep: 503 ``busy``, the caller may try again
+                    raise
+                # the pages already read are not lost with this one
                 found = _verdict(number, contract.NOT_ATTEMPTED)
             later = len(pages) - position - 1
             if sum(len(part.data) for part in found) > room - _VERDICT_ROOM * later:
