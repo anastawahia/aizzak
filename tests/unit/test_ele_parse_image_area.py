@@ -90,3 +90,16 @@ def test_a_turned_elongated_scan_is_classified_raster(rotate: int, unit: int) ->
     result = classify_page(signals_from_json(signals), ClassificationThresholds())
     assert (result.kind, result.needs_ocr) == (PageKind.RASTER, True)
     assert result.status is StageStatus.SUCCEEDED
+
+
+@pytest.mark.parametrize("rotate", _TURNS)
+def test_a_turn_inherited_from_the_page_tree_is_undone_too(rotate: int) -> None:
+    doc = _document((500, 10, 580, 190), rotate=0)
+    page = doc[0]
+    parent = int(doc.xref_get_key(page.xref, "Parent")[1].split()[0])
+    doc.xref_set_key(page.xref, "Rotate", "null")
+    doc.xref_set_key(parent, "Rotate", str(rotate))
+    doc = pymupdf.open("pdf", doc.tobytes())
+    assert doc[0].rotation == rotate  # the page itself says nothing
+    signals = inspect.page_signals(doc, 1, 10)
+    assert signals["image_area_ratio"] == pytest.approx(0.12, abs=1e-5)
