@@ -276,7 +276,7 @@ def _classify(returncode: int, stdout: bytes, elapsed: float) -> ChildResult:
         return ChildResult(Outcome.OK, stdout=stdout, elapsed_s=elapsed)
     if refusal in _REJECTIONS or refusal == contract.BAD_RANGE:
         return ChildResult(Outcome.REFUSED, code=refusal, elapsed_s=elapsed)
-    return ChildResult(Outcome.FAILED, elapsed_s=elapsed)
+    return ChildResult(Outcome.FAILED, stdout=stdout, elapsed_s=elapsed)
 
 
 def _refusal(stdout: bytes) -> str | None:
@@ -305,6 +305,8 @@ def raise_for(result: ChildResult) -> None:
         raise contract.ContractError(504, "timeout", "the request exceeded its time limit")
     if result.outcome in (Outcome.MEMORY, Outcome.CRASHED):
         raise contract.ContractError(507, "memory_limit", "the request exceeded its memory limit")
+    if _refusal(result.stdout) is not None:  # a code this parent does not know
+        raise contract.ContractError(500, "parse_error", "the child refused the request")
     raise contract.ContractError(500, "parse_error", "the child failed")
 
 

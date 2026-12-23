@@ -45,7 +45,8 @@ promise a width, so the code does):
 * ``flags``: bit 0 clipped (1), bit 1 fill (2), bit 2 stroke (4), bit 3 even-odd (8), bit 4 member
   of a reused group (16).
 * ``xobject`` and ``mc`` index the ``groups`` table (0 = none); both are 0 on every row, and the
-  page JSON says ``attribution: "unavailable"``, when the scan could not vouch for the membership.
+  page JSON says ``attribution: "unavailable"``, when the scan could not vouch for the membership
+  (``stats.unattributed`` says why, ``content_ops.attribution``).
 
 Tables: ``styles`` (one row per distinct style, ``[width, stroke, fill, dash, cap, join,
 opacity]``: ``width`` the line width in points rounded to 4 decimals, 0.0 when the path is not
@@ -192,6 +193,7 @@ class Table:
     layers: Interned = field(default_factory=lambda: Interned([""]))
     groups: list[list[str]] = field(default_factory=lambda: [["", ""]])
     attribution: str = "unavailable"
+    unattributed: str | None = content_ops.COUNT  # why, when it is ``unavailable``
     styles_seen: dict[Any, int] = field(default_factory=dict)  # raw path style -> its row
     layers_seen: dict[str, int] = field(default_factory=dict)  # raw layer name -> its row
     pushers: tuple[Any, ...] = field(init=False)  # the ``append`` of each column, in order
@@ -486,14 +488,15 @@ def build(document: Any, page: Any, budget: ExtractBudget) -> tuple[Table, conte
         raise TooComplex("elements")
     if any(len(p.get("items", ())) > budget.max_path_items for p in paths):
         raise TooComplex("path_items")
-    exact = content_ops.trusted(scan, len(paths))
+    unattributed = content_ops.attribution(page, scan, paths)
+    exact = unattributed is None
     rect = page.rect
     view = _View(
         _matrix(page),
         (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)),
         scan if exact else None,
     )
-    table = Table()
+    table = Table(unattributed=unattributed)
     for index, path in enumerate(paths):
         _emit(table, path, index, view)
     if exact:
@@ -597,6 +600,7 @@ def extract_page(
         "annotations": links.page_annotations(page),
         "stats": {
             "primitives": table.count,
+            "unattributed": table.unattributed,
             "lines": len(text.lines),
             "covered_strokes": 0.0,
             "recognize_ms": 0,

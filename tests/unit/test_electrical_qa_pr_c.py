@@ -735,7 +735,7 @@ def test_a_non_utf8_or_oversized_stdout_consumer_cannot_break_the_answer_channel
     )
     assert done.returncode == child.EXIT_FAILED and done.stdout == b""
     with pytest.raises(contract.ContractError) as raised:
-        sandbox._answer(done.returncode, done.stdout)
+        sandbox.raise_for(sandbox._classify(done.returncode, done.stdout, 0.0))
     assert (raised.value.status, raised.value.code) == (500, "parse_error")
 
 

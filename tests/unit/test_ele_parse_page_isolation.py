@@ -231,7 +231,7 @@ def _tounicode_x32(doc: Any, big: bool) -> None:  # S-18
         b"1 beginbfchar <61> <" + expansion.encode() + b"> endbfchar endcmap end end",
     )
     font = _object(doc, f"<</Type/Font/Subtype/Type1/BaseFont/Helvetica/ToUnicode {cmap} 0 R>>")
-    _raw_page(doc, _text(29_000 if big else 3), f"<</Font<</F1 {font} 0 R>>>>")
+    _raw_page(doc, _text(24_000 if big else 3), f"<</Font<</F1 {font} 0 R>>>>")
 
 
 def _long_dash_array(doc: Any, big: bool) -> None:  # S-19

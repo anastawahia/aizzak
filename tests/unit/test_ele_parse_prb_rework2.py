@@ -222,7 +222,7 @@ def _smask_page(doc: Any, count: int, paints: int) -> None:
 
 _HOSTILE = {
     "annotation": lambda doc: _annotation_page(doc, 600_000),
-    "type3": lambda doc: _type3_page(doc, 10_000, 100),
+    "type3": lambda doc: _type3_page(doc, 10_000, 300),  # 3,000,000 by the estimate
     "inline_paren": lambda doc: _inline_page(doc, 600_000, b"("),
     "inline_angle": lambda doc: _inline_page(doc, 600_000, b"<"),
     "inline_percent": lambda doc: _inline_page(doc, 600_000, b"%"),
@@ -266,7 +266,8 @@ def test_s12_the_accounting_never_counts_fewer_elements_than_mupdf_draws(way: st
     scan = content_ops.scan_page(reopened, page, content_ops.ScanBudget())
     drawn = sum(len(p["items"]) for p in page.get_cdrawings())
     assert scan.exhausted is None
-    assert drawn > 0 and scan.elements >= drawn, (way, scan.elements, drawn)
+    counted = scan.elements + scan.glyph_elements  # Type 3 has an estimate and a bound of its own
+    assert drawn > 0 and counted >= drawn, (way, counted, drawn)
 
 
 def test_s12_a_name_that_cannot_be_addressed_ends_the_scan() -> None:

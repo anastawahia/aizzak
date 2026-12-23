@@ -38,6 +38,7 @@ from services.ele_parse import (
 )
 
 from tests.unit.support_ele_parse import extract as _extract
+from tests.unit.support_ele_parse import trusted
 
 
 # ------------------------------------------------------------------------------ helpers
@@ -424,7 +425,7 @@ def test_r6_a_fill_then_a_stroke_of_one_path_is_one_path_for_the_scan(content: b
     page = _raw_page(doc, content)
     scan = content_ops.scan_page(doc, page, content_ops.ScanBudget())
     paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES]
-    assert content_ops.trusted(scan, len(paths)), ([p["type"] for p in paths], scan.paints)
+    assert trusted(scan, len(paths)), ([p["type"] for p in paths], scan.paints)
 
 
 def test_r6_the_attribution_of_an_exported_style_page_is_exact(tmp_path: Path) -> None:
@@ -735,7 +736,7 @@ def test_s4_a_group_table_past_the_column_is_unavailable_not_an_overflow() -> No
     doc = pymupdf.open()
     page = _raw_page(doc, b"".join(b"/T%d BMC 0 0 m 1 1 l S EMC\n" % i for i in range(20)))
     scan = content_ops.scan_page(doc, page, content_ops.ScanBudget(max_groups=5))
-    assert scan.exhausted is None and not content_ops.trusted(scan, 20)
+    assert scan.exhausted is None and not trusted(scan, 20)
     assert len(scan.groups) <= 5
 
 

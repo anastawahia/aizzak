@@ -19,7 +19,7 @@ import pymupdf
 import pytest
 from services.ele_parse import child, content_ops, contract, frames, native_text, primitives
 
-from tests.unit.support_ele_parse import extract
+from tests.unit.support_ele_parse import extract, trusted
 
 FONT = pymupdf.Font("cjk").buffer
 
@@ -243,10 +243,10 @@ def test_ac3_the_scan_counts_what_mupdf_returns_or_says_nothing(tmp_path: Path) 
     page = _raw_page(doc, b"0 0 m 5 5 l S 0 0 m 6 6 l S 0 0 10 10 re B")
     scan = content_ops.scan_page(doc, page, content_ops.ScanBudget())
     paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES]
-    assert scan.paints == len(paths) == 3 and content_ops.trusted(scan, 3)
-    assert not content_ops.trusted(scan, 4)
+    assert scan.paints == len(paths) == 3 and trusted(scan, 3)
+    assert not trusted(scan, 4)
     tight = content_ops.scan_page(doc, page, content_ops.ScanBudget(max_tokens=3))
-    assert not content_ops.trusted(tight, 3)  # a scan that ran out of budget never matches
+    assert not trusted(tight, 3)  # a scan that ran out of budget never matches
 
 
 def test_ac3_the_ids_are_built_from_values_that_do_not_change_between_runs(tmp_path: Path) -> None:
@@ -746,7 +746,7 @@ def test_the_contract_names_every_part_of_the_page_json(tmp_path: Path) -> None:
     }  # fmt: skip
     assert set(meta["stats"]) == {
         "primitives", "lines", "covered_strokes", "recognize_ms", "extract_ms",
-        "hidden_characters", "garbled_chars", "truncated",
+        "hidden_characters", "garbled_chars", "truncated", "unattributed",
     }  # fmt: skip
     assert meta["bubbles"] == [] and meta["uncovered"] == []  # the line isolator is a later change
     assert contract.SCHEMA_V2 == 2

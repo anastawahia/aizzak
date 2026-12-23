@@ -12,8 +12,7 @@ closed seven blind spots by failing closed. The risk that is left is a LEGITIMAT
 * re-checks each blind spot with shapes other than the developer's (a hostile page is
   ``too_complex`` without ``get_cdrawings`` ever being called, its neighbour is returned, and the
   same shape just under the budget is read);
-* records ``QA-B-10`` (the text budget counts the string delimiters, so it is worth less than its
-  documented "string bytes") as a STRICT ``xfail``.
+* pins ``QA-B-10`` (the text budget counts the bytes the strings hold, not their delimiters).
 
 Synthetic PDFs only, generated in ``tmp_path``.
 """
@@ -170,8 +169,8 @@ def _dense_page(
 
 
 def test_legit_a_dense_a1_page_is_read_exactly_with_its_neighbour(tmp_path: Path) -> None:
-    """~190,000 elements, 9,000 labels of 8 characters (90,190 text bytes counted: 30% of the
-    budget), a form used 300 times, annotations and images with alpha: NOT ``too_complex``,
+    """~190,000 elements, 9,000 labels of 8 characters (72,035 text bytes counted: a quarter of
+    the budget), a form used 300 times, annotations and images with alpha: NOT ``too_complex``,
     attribution ``exact``, the neighbour returned, in a fraction of the page wall."""
     doc = pymupdf.open()
     _dense_page(doc, paths=60_000, labels=9_000, label_len=8)
@@ -180,7 +179,7 @@ def test_legit_a_dense_a1_page_is_read_exactly_with_its_neighbour(tmp_path: Path
     scan = content_ops.scan_page(reopened, reopened[0], content_ops.ScanBudget())
     assert scan.exhausted is None
     assert 150_000 < scan.elements < 300_000
-    assert 80_000 < scan.text_bytes < 100_000  # 30% of the 300,000 budget
+    assert 65_000 < scan.text_bytes < 80_000  # a quarter of the 300,000 budget
     metas, elapsed = _read(path, [1, 2])
     assert "failed" not in metas[0] and metas[0]["attribution"] == "exact"
     assert metas[0]["stats"]["primitives"] > 150_000
@@ -192,15 +191,16 @@ def test_legit_a_dense_a1_page_is_read_exactly_with_its_neighbour(tmp_path: Path
 def test_legit_dense_label_pages_over_the_old_text_budget_are_read(
     tmp_path: Path, labels: int, label_len: int
 ) -> None:
-    """12,000 labels of 8 characters and 15,000 of 6 (about 120,000 text bytes counted, past the
-    old 100,000 budget, 40% of the new one) are READ with their geometry, not ``too_complex``."""
+    """12,000 labels of 8 characters and 15,000 of 6 (about 96,000 and 90,000 text bytes counted,
+    at the old 100,000 budget, a third of the new one) are READ with their geometry, not
+    ``too_complex``."""
     doc = pymupdf.open()
     _dense_page(doc, paths=30_000, labels=labels, label_len=label_len)
     path = _save(doc, tmp_path / "labels.pdf")
     reopened = pymupdf.open(str(path))
     scan = content_ops.scan_page(reopened, reopened[0], content_ops.ScanBudget())
     assert scan.exhausted is None
-    assert 100_000 < scan.text_bytes < 300_000
+    assert 90_000 < scan.text_bytes < 300_000
     metas, elapsed = _read(path, [1, 2])
     assert "failed" not in metas[0] and metas[0]["stats"]["primitives"] > 30_000
     assert "failed" not in metas[1]
@@ -212,7 +212,7 @@ def test_an_over_budget_text_page_is_refused_before_get_text(
 ) -> None:
     """One show past the 300,000-byte budget is ``too_complex`` and ``get_text`` is never called."""
     doc = pymupdf.open()
-    _labels_page(doc, [b"(%s) Tj" % (b"a" * 49_000)] * 7)  # 7 x 49,002 = 343,014
+    _labels_page(doc, [b"(%s) Tj" % (b"a" * 49_000)] * 7)  # 7 x 49,000 = 343,000
     _neighbour(doc)
     path = _save(doc, tmp_path / "over.pdf")
     _NoDrawing(monkeypatch)
@@ -260,34 +260,19 @@ def _scan_text(shows: list[bytes]) -> int:
 
 
 def test_text_bytes_are_the_string_bytes_without_their_delimiters() -> None:
-    """The budget is documented (LLD 3.1.8, ``ScanBudget``) as the string BYTES shown. Today
-    ``(abcdefgh) Tj`` counts 10 and a label drawn glyph by glyph with kerning counts three times
-    its characters, so the budget is worth 80% (or 33%) of what it says. This guard passes now
-    and pins the documented unit of the exact cases that do not depend on the delimiters."""
+    """The budget is documented (LLD 3.1.8, ``ScanBudget``) as the string BYTES shown."""
     assert _scan_text([b"(abcdefgh) Tj"] * 100) >= 800
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-B-10: the text budget counts the ( ) < > delimiters of each string",
-)
 def test_qa10_a_label_counts_its_characters_not_its_parentheses() -> None:
     assert _scan_text([b"(abcdefgh) Tj"] * 100) == 800
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-B-10: a label drawn glyph by glyph (a kerned TJ) is counted three times over",
-)
 def test_qa10_a_kerned_label_counts_its_characters_not_its_delimiters() -> None:
     kerned = b"[(a)-20(b)-20(c)-20(d)-20(e)-20(f)-20(g)-20(h)] TJ"
     assert _scan_text([kerned] * 100) == 800
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-B-10: 33,000 labels of 8 bytes (264,000, under the budget) are judged too complex",
-)
 def test_qa10_264000_bytes_of_labels_are_under_a_budget_of_300000(tmp_path: Path) -> None:
     doc = pymupdf.open()
     _labels_page(
@@ -378,7 +363,7 @@ def _mask_with_text_paints(doc: Any, count: int, paints: int) -> None:
 _CASES: dict[str, tuple[Any, tuple[Any, ...], tuple[Any, ...]]] = {
     # name: (builder, hostile args, just-under args)
     "annotations": (_annotations, (4, 150_000), (4, 100_000)),
-    "type3": (_type3_two_glyphs, (20_000, 60), (20_000, 20)),
+    "type3": (_type3_two_glyphs, (20_000, 120), (20_000, 20)),  # 2,400,000 estimated
     "inline_image": (_inline_mixed, (700_000, b"("), (400_000, b"(")),
     "inherited_resources": (_inherited_two_levels, (20_000, 50), (20_000, 20)),
     "soft_mask": (_mask_with_text_paints, (30_000, 100), (30_000, 10)),

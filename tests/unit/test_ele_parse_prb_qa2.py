@@ -20,6 +20,7 @@ import pytest
 from services.ele_parse import content_ops, frames, primitives
 
 from tests.unit.support_ele_parse import extract as _extract
+from tests.unit.support_ele_parse import trusted
 
 
 def _bug(number: int, why: str) -> Any:
@@ -137,7 +138,7 @@ def test_qa_the_fill_stroke_merge_model_never_misattributes_and_stays_exact() ->
         paths = [
             p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES
         ]
-        assert content_ops.trusted(scan, len(paths)), (content, scan.paints, len(paths))
+        assert trusted(scan, len(paths)), (content, scan.paints, len(paths))
         for k, path in enumerate(paths):
             section = round((path["rect"][0] - 10) / 7)
             assert scan.groups[scan.m[k]][1] == f"T{section}", (content, k)

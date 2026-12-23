@@ -5,12 +5,19 @@ them. This module reads the content streams itself (the page's, and the Form XOb
 invokes with ``Do``) and notes, for every path-painting operator in painting order, the XObject
 path and the marked-content path it ran under.
 
-The result is TRUSTED only when its count of painting operators equals the number of paths
-MuPDF returned (``Scan.paints``): the k-th operator is then the k-th path. A different count (a
-pattern, a Type 3 font, a hidden layer MuPDF skipped, an inline image, a form that could not be
-found) gives ``exact = False`` and the caller writes zeros and ``unavailable``. No membership is
-ever guessed. MuPDF merges a path filled and then stroked with the same elements into ONE ``fs``
-path; the scan models that merge (``_Scanner._paint``).
+``attribution`` decides whether that is TRUSTED, and it fails closed: ``exact`` needs all of
+(1) a CLOSED vocabulary -- every operator, resource name and resource kind of what the page
+paints is one the scan knows it follows the way MuPDF does; a tiling or shading pattern, a soft
+mask or Type 3 glyph that paints a path, a font set by ``gs``, an inline image, a name that cannot
+be addressed, an unknown word, and annotations or fields that paint a path (MuPDF itself is asked,
+``annotations_paint``) are all outside it; (2) the number of painting operators equals the number
+of paths MuPDF returned (a hidden layer makes MuPDF's smaller); (3) a WITNESS for every path: the
+k-th path has the kind (``f``, ``s``, ``fs``) and starts at the point the scan computed for its
+k-th operator, following ``cm``, ``q``/``Q`` and the ``/Matrix`` of a form. Otherwise every
+membership is zero and ``unavailable``, with the reason. No membership is ever guessed. This is not
+a proof: a file that got past (1) by an unknown way and also matched every shifted path's kind and
+start would still be believed. MuPDF merges a path filled and then stroked with the same elements
+into ONE ``fs`` path; the scan models that merge (``_Scanner._paint``).
 
 The scan is also the pre-check of F0 S-2 that runs BEFORE MuPDF draws (``primitives.build``). It
 therefore counts over the whole page, cumulatively and whatever it can attribute: every token,
@@ -28,28 +35,33 @@ each in a way that can only OVER-count:
 
 * appearance streams (``/AP /N``) of every annotation (hidden ones too) are scanned as forms;
 * Type 3 fonts: the largest number of elements of one glyph procedure times the bytes of text
-  shown with that font;
+  shown with that font. This is an estimate far above what is drawn, so it has a bound of its own
+  (``max_glyph_elements``) and is not added to the elements; MuPDF's drawing is still bounded by
+  ``max_elements`` afterwards (``primitives.build``);
 * inline images (``BI ... ID <data> EI``): the data is skipped to ``EI`` by bytes, and the
   stream's elements are bounded from above by a count of its element-like words in C;
 * ``Do`` resolves names with the inheritance of resources (a form without ``/Resources`` uses
-  its invoker's); a name that cannot be addressed ends the scan;
+  its invoker's);
 * soft masks (``/SMask`` of an ExtGState): the elements of the mask form times the number of
   paints made while it is set.
 
-A page that draws anything the scan cannot match to its own paint operators (an appearance
-stream, a glyph procedure or a mask form that paints a path) is ``attribution: "unavailable"``.
+The scan is a cheap filter, not the guard: a page it under-counts costs its own child, which ends
+with a verdict on that page alone (``page_runner``).
 
 Marked content: a Form XObject invoked inside ``BDC ... EMC`` runs inside that sequence (PDF
 14.6), so it starts with a copy of the invoker's stack and an ``EMC`` of its own cannot pop below
 it. Names (XObject names, marked-content tags) leave ``contract.clean``-ed, with ``/`` replaced
-by U+2215 so the ``/`` that joins a path is unambiguous. Runs ONLY inside the child.
+by U+2215 so the ``/`` that joins a path is unambiguous. Runs ONLY inside the child, which imports
+it BEFORE its limits hold: PyMuPDF is imported inside the functions that ask it.
 """
 
 from __future__ import annotations
 
+import importlib
+import math
 import re
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -94,10 +106,13 @@ _REF: Final = re.compile(rb"(\d+)\s+\d+\s+R")
 _REF_TEXT: Final = re.compile(r"(\d+)\s+\d+\s+R")
 _MAX_NUMBERS: Final = 8
 _MAX_NAME_BYTES: Final = 256
+# MuPDF keeps the name operand in 256 bytes with its NUL: a longer name is cut, and names another
+# resource than the one the key path finds
+_MAX_ADDRESSABLE_NAME_BYTES: Final = 255
 _BACKSLASH: Final = 0x5C
 _OPEN_PAREN: Final = 0x28
 _CLOSE_PAREN: Final = 0x29
-# Whitespace and stray delimiters are never matched: ``search`` steps over them in C.
+# Whitespace is never matched: ``search`` steps over it in C. A stray delimiter is ``junk``.
 _TOKEN: Final = re.compile(
     rb"(?P<comment>%[^\r\n]*)"
     rb"|(?P<name>/[^\x00\t\n\x0c\r ()<>\[\]{}/%]*)"
@@ -105,14 +120,59 @@ _TOKEN: Final = re.compile(
     rb"|(?P<hexstring><[^>]*>?)"
     rb"|(?P<array>[\[\]])"
     rb"|(?P<string>\()"
+    rb"|(?P<junk>[){}>])"
     rb"|(?P<word>[^\x00\t\n\x0c\r ()<>\[\]{}/%]+)"
 )
 _MAX_NAME_CHARS: Final = 96
+_ESCAPE: Final = re.compile(rb"\\(?:[0-7]{1,3}|.)", re.S)  # one byte of a literal string
+_MAX_ESCAPE_CHARS: Final = 4  # ``\ddd``
+_OPERANDS: Final = frozenset({b"true", b"false", b"null"})  # words that are not operators
+# THE CLOSED VOCABULARY of an ``exact`` page: what is not here ends it, so a new or unknown
+# construct fails closed. ``BI`` is not here; ``d0``/``d1`` belong to glyph procedures only.
+_KNOWN: Final = (
+    _PATH_OPS
+    | _PAINT
+    | _SHOW
+    | frozenset(
+        {b"n", b"W", b"W*", b"q", b"Q", b"cm", b"w", b"J", b"j", b"M", b"d", b"ri", b"i", b"gs"}
+        | {b"CS", b"cs", b"SC", b"SCN", b"sc", b"scn", b"G", b"g", b"RG", b"rg", b"K", b"k"}
+        | {b"BT", b"ET", b"Tc", b"Tw", b"Tz", b"TL", b"Tf", b"Tr", b"Ts", b"Td", b"TD", b"Tm"}
+        | {b"T*", b"BDC", b"BMC", b"EMC", b"MP", b"DP", b"Do", b"sh"}
+    )
+)
+_GLYPH_ONLY: Final = frozenset({b"d0", b"d1"})
+# the font kinds MuPDF draws as text; anything else with ``/CharProcs`` it draws as Type 3
+_TEXT_FONTS: Final = frozenset(
+    {"/Type0", "/Type1", "/MMType1", "/TrueType", "/CIDFontType0", "/CIDFontType2"}
+)
+# the reasons a page is ``unavailable`` (``stats.unattributed``)
+VOCABULARY: Final = "vocabulary"
+PATTERN: Final = "pattern"
+NAME: Final = "name"
+GS_FONT: Final = "gs_font"
+INLINE_IMAGE: Final = "inline_image"
+TYPE3: Final = "type3"
+SOFT_MASK: Final = "soft_mask"
+ANNOTATION: Final = "annotation"
+GROUPS: Final = "groups"
+COUNT: Final = "count"
+WITNESS: Final = "witness"
+UNATTRIBUTED_REASONS: Final = frozenset(
+    {VOCABULARY, PATTERN, NAME, GS_FONT, INLINE_IMAGE, TYPE3, SOFT_MASK, ANNOTATION, GROUPS}
+    | {COUNT, WITNESS}
+)
+# a path's first point as the scan computed it may differ from MuPDF's single-precision one by
+# this much, in points: a fixed part and a part that grows with the coordinate
+_WITNESS_POINTS: Final = 0.05
+_WITNESS_RELATIVE: Final = 1e-5
+_IDENTITY: Final = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_Matrix = tuple[float, float, float, float, float, float]
 _SLASH_STAND_IN: Final = "\u2215"  # DIVISION SLASH: a name never carries the path separator
 REASON_BUDGET: Final = "scan_budget"
 REASON_BYTES: Final = "content_length"
 REASON_ELEMENTS: Final = "elements"
 REASON_TEXT: Final = "text_bytes"
+REASON_GLYPHS: Final = "glyph_elements"
 REASON_UNACCOUNTED: Final = "unaccounted"
 
 
@@ -135,13 +195,16 @@ class ScanBudget:
     dense legitimate drawings are read; a page near every limit is then a few seconds slower.
     ``max_tokens`` is sized so a page of ``max_elements`` single-line paths (seven tokens each)
     still fits; ``max_text_bytes`` is the string bytes of ``Tj``/``TJ``/``'``/``"`` that
-    ``get_text("rawdict")`` will be asked to read."""
+    ``get_text("rawdict")`` will be asked to read: what the strings hold, without their
+    delimiters, an escape being one byte and two hex digits one byte. ``max_glyph_elements``
+    bounds the Type 3 estimate (largest glyph times bytes shown)."""
 
     max_tokens: int = 4_000_000
     max_content_bytes: int = 64 * _MIB
     max_depth: int = 12
     max_elements: int = 500_000
     max_text_bytes: int = 300_000
+    max_glyph_elements: int = 2_000_000
     max_groups: int = 0xFFFF  # the group columns are u16 in the bundle
 
 
@@ -150,19 +213,25 @@ class Scan:
     """What the scan found. ``groups`` is the shared table the primitive columns point into
     (index 0 is "none"); ``x``/``m``/``inv`` hold, per painting operator in order, the XObject
     group, the marked-content group and the id of the innermost ``Do`` invocation (0 = the
-    page's own content). ``exhausted`` is the reason a budget ran out, else ``None``."""
+    page's own content); ``kinds`` and ``starts`` its witness: ``f``, ``s`` or ``fs``, and the
+    first point of its path in default user space (NaN when it has none). ``unattributed`` is why
+    the vocabulary does not cover the page, else ``None``. ``exhausted`` is the reason a budget
+    ran out, else ``None``."""
 
-    exact: bool = False
     paints: int = 0
     elements: int = 0
+    glyph_elements: int = 0
     tokens: int = 0
     bytes_read: int = 0
     text_bytes: int = 0
     exhausted: str | None = None
+    unattributed: str | None = None
     groups: list[tuple[str, str]] = field(default_factory=lambda: [("", "")])
     x: list[int] = field(default_factory=list)
     m: list[int] = field(default_factory=list)
     inv: list[int] = field(default_factory=list)
+    kinds: list[str] = field(default_factory=list)
+    starts: list[tuple[float, float]] = field(default_factory=list)
     uses: dict[int, int] = field(default_factory=dict)  # XObject group -> invocations
 
 
@@ -253,8 +322,8 @@ def _inline_end(data: bytes, pos: int) -> int:
 
 def _tokens(data: bytes) -> Iterator[tuple[str, bytes]]:
     """``(kind, text)``: ``n`` number, ``o`` operator, ``/`` name, ``s`` literal string (its
-    text, delimiters included, is an upper bound of the bytes it shows), ``x`` hex string (two
-    digits are one byte), ``[`` ``]`` ``<`` ``>`` delimiters. Comments and white space are
+    text with its delimiters), ``x`` hex string, ``!`` a stray delimiter, ``[`` ``]`` ``<``
+    ``>`` delimiters. Comments and white space are
     skipped. A word longer than ``_MAX_NUMBER_BYTES`` is never a number (and no pattern here
     backtracks). The data of an inline image is skipped after its ``BI`` operator."""
     pos, size = 0, len(data)
@@ -280,6 +349,8 @@ def _tokens(data: bytes) -> Iterator[tuple[str, bytes]]:
             yield "s", data[begin:pos]
         elif group == "hexstring":
             yield "x", hit.group()
+        elif group == "junk":
+            yield "!", hit.group()
         elif group != "comment":
             yield hit.group()[:1].decode(), b""
 
@@ -306,6 +377,60 @@ def _decode_name(raw: bytes) -> str:
         return decoded.decode("latin-1")
 
 
+def _spelled(raw: bytes) -> bool:
+    """Whether MuPDF and the scan read the same name: UTF-8 (the latin-1 fallback of
+    ``_decode_name`` may name ANOTHER resource), no NUL and no longer than MuPDF keeps."""
+    if len(raw) > 3 * _MAX_ADDRESSABLE_NAME_BYTES:
+        return False
+    decoded = _NAME_ESCAPE.sub(lambda hit: bytes([int(hit.group(1), 16)]), raw)
+    if not 0 < len(decoded) <= _MAX_ADDRESSABLE_NAME_BYTES or 0 in decoded:
+        return False
+    try:
+        decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def _literal_bytes(token: bytes, budget: int) -> int:
+    """The bytes a literal string ``( ... )`` shows: no delimiters, an escape is one byte (never
+    fewer than are shown: a line continuation counts too). A string so long that it is past
+    ``budget`` whatever its escapes (four characters each at most) is not read for them: the
+    substitution would hold a fragment per escape."""
+    inner = token[1:-1] if token.endswith(b")") else token[1:]
+    if len(inner) > _MAX_ESCAPE_CHARS * budget:
+        return len(inner) // _MAX_ESCAPE_CHARS
+    if _BACKSLASH not in inner:
+        return len(inner)
+    return len(_ESCAPE.sub(b"x", inner))
+
+
+def _hex_bytes(token: bytes) -> int:
+    """The bytes a hex string ``< ... >`` shows: two digits are one, an odd one is one more."""
+    inner = token[1:-1] if token.endswith(b">") else token[1:]
+    return (len(inner.translate(None, _WHITE)) + 1) // 2
+
+
+def _concat(first: _Matrix, then: _Matrix) -> _Matrix:
+    """The matrix that applies ``first`` and then ``then`` (PDF row vectors)."""
+    a, b, c, d, e, f = first
+    g, h, i, j, k, n = then
+    return (
+        a * g + b * i,
+        a * h + b * j,
+        c * g + d * i,
+        c * h + d * j,
+        e * g + f * i + k,
+        e * h + f * j + n,
+    )
+
+
+def _operands(numbers: list[bytes], count: int) -> list[float]:
+    """The first ``count`` numbers of an operator, as MuPDF reads them: a missing one is 0."""
+    found = [float(n) for n in numbers[:count]]
+    return found + [0.0] * (count - len(found))
+
+
 def _display(name: str) -> str:
     """What leaves the service: ``contract.clean`` and no path separator inside the name."""
     return contract.clean(name, _MAX_NAME_CHARS).replace("/", _SLASH_STAND_IN)
@@ -325,6 +450,10 @@ class _State:
     inv: int
     marked: list[str] = field(default_factory=list)
     floor: int = 0
+    ctm: _Matrix = _IDENTITY
+    names: int = 0  # name operands since the last operator
+    move: list[bytes] | None = None  # the last ``m`` before the path's first segment
+    origin: list[bytes] | None = None  # the first point of the path under construction
     mc_index: int = 0
     mc_dirty: bool = True
     first: bytes | None = None  # the first name operand: the tag of ``BDC`` / ``BMC``
@@ -333,10 +462,13 @@ class _State:
     path_sig: int = 0  # the elements of the path under construction
     font: int = 0  # xref of the font set by ``Tf`` (0 = none)
     mask: int = 0  # elements of the soft mask form that is set (0 = none)
-    saved: list[tuple[int, int]] = field(default_factory=list)
+    saved: list[tuple[int, int, _Matrix]] = field(default_factory=list)
     shown: int = 0  # string bytes since the last operator
     elements: int = 0  # elements counted in this stream itself
     inline: bool = False
+    # a measured stream (mask, glyph procedure) that reads names from resources neither it nor its
+    # font holds: what it names depends on who uses it, and it is measured only once
+    borrowed: bool = False
 
 
 def _page_holder(document: Any, page: Any) -> int:
@@ -374,6 +506,7 @@ class _Resources:
         except Exception:
             self.fonts = {}
         self._own: dict[int, bool] = {}
+        self._matrices: dict[int, _Matrix] = {}
         self._memo: dict[tuple[str, int, str], Any] = {}  # answers of the key-path lookups
 
     def has_resources(self, xref: int) -> bool:
@@ -442,6 +575,70 @@ class _Resources:
             raise BudgetExhausted(REASON_UNACCOUNTED)  # a Type 3 font with no xref to measure
         return 0
 
+    def odd_font(self, owner: int, name: str, xref: int) -> bool:
+        """Whether the font may paint paths the scan does not measure: MuPDF draws as Type 3 a
+        font with ``/CharProcs`` whose kind it does not know, so only a text font, a Type 3 font
+        with an object of its own (which ``_glyph_elements`` measures) or a font with no glyph
+        procedures is plain."""
+        key = ("o", owner, name)
+        if key not in self._memo:
+            self._memo[key] = self._odd_font(owner, name, xref)
+        found: bool = self._memo[key]
+        return found
+
+    def _odd_font(self, owner: int, name: str, xref: int) -> bool:
+        if xref:
+            try:
+                subtype = tuple(self.document.xref_get_key(xref, "Subtype"))
+                procs = self.document.xref_get_key(xref, "CharProcs")[0]
+            except Exception:
+                raise BudgetExhausted(REASON_UNACCOUNTED) from None
+        elif "/" in name:
+            return True  # a font with no object of its own, and no key path to read it by
+        else:
+            subtype = self._get(owner, "Font", name, "/Subtype")
+            procs = self._get(owner, "Font", name, "/CharProcs")[0]
+        if subtype[0] == "name" and subtype[1] in _TEXT_FONTS:
+            return False
+        if xref and subtype == ("name", "/Type3"):
+            return False  # measured (``_glyph_elements``)
+        return bool(procs != "null")
+
+    def gs_sets_font(self, owner: int, name: str) -> bool:
+        key = ("t", owner, name)
+        if key not in self._memo:
+            self._memo[key] = self._get(owner, "ExtGState", name, "/Font")[0] != "null"
+        found: bool = self._memo[key]
+        return found
+
+    def is_image(self, xref: int) -> bool:
+        try:
+            return str(self.document.xref_get_key(xref, "Subtype")[1]) == "/Image"
+        except Exception:
+            raise BudgetExhausted(REASON_UNACCOUNTED) from None
+
+    def matrix(self, xref: int) -> _Matrix:
+        """The ``/Matrix`` of a form; the identity when it has none or it is not six numbers (the
+        witness then judges whether that was right)."""
+        found = self._matrices.get(xref)
+        if found is None:
+            found = _IDENTITY
+            try:
+                kind, value = self.document.xref_get_key(xref, "Matrix")
+                if kind == "xref":
+                    value = self.document.xref_object(int(value.split()[0]), compressed=True)
+                if kind != "null":
+                    numbers = [float(n) for n in str(value).strip("[] ").split()]
+                    if len(numbers) == len(_IDENTITY):
+                        a, b, c, d, e, f = numbers
+                        found = (a, b, c, d, e, f)
+            except ValueError:
+                pass
+            except Exception:
+                raise BudgetExhausted(REASON_UNACCOUNTED) from None
+            self._matrices[xref] = found
+        return found
+
     def smask(self, owner: int, name: str) -> int | None:
         """What the ExtGState does to the soft mask: ``None`` leaves it, 0 clears it, an xref
         sets the mask form."""
@@ -482,7 +679,7 @@ class _Scanner:
         self.res = res
         self.budget = budget
         self.scan = Scan()
-        self.attributable = True
+        self.unattributed: str | None = None  # the first reason the vocabulary does not cover
         self._group_index: dict[tuple[str, str], int] = {("", ""): 0}
         self._invocations = 0
         self._bodies: dict[int, bytes] = {}
@@ -494,12 +691,16 @@ class _Scanner:
         ] = {}  # font -> (elements of its largest glyph, paints)
         self._masks: dict[int, tuple[int, bool]] = {}  # mask form -> (elements, paints)
 
+    def flag(self, reason: str) -> None:
+        if self.unattributed is None:
+            self.unattributed = reason
+
     def group(self, kind: str, path: str) -> int:
         key = (kind, path)
         index = self._group_index.get(key)
         if index is None:
             if len(self.scan.groups) >= self.budget.max_groups:
-                self.attributable = False  # the u16 column cannot say it: membership unknown
+                self.flag(GROUPS)  # the u16 column cannot say it: membership unknown
                 return 0
             index = len(self.scan.groups)
             self._group_index[key] = index
@@ -524,26 +725,34 @@ class _Scanner:
             scan.tokens += 1
             if scan.tokens > limit:
                 raise BudgetExhausted(REASON_BUDGET)
-            if kind == "o":
+            if kind != "o":
+                self._operand(kind, text, state)
+            elif text not in _OPERANDS:
                 self._operator(text, state)
                 state.first = state.last = None
+                state.names = 0
                 state.numbers.clear()
                 state.shown = 0
-            elif kind == "/":
-                if state.first is None:
-                    state.first = text
-                state.last = text
-            elif kind == "n":
-                if len(state.numbers) < _MAX_NUMBERS:
-                    state.numbers.append(text)
-            elif kind == "s":
-                state.shown += len(text)
-            elif kind == "x":
-                state.shown += len(text) // 2
         if state.inline:  # the words of the stream bound what the image skip may have hidden
             raw = _raw_elements(data, self.budget.max_elements)
             if raw > state.elements:
                 self.add_elements(raw - state.elements)
+
+    def _operand(self, kind: str, text: bytes, state: _State) -> None:
+        if kind == "/":
+            if state.first is None:
+                state.first = text
+            state.last = text
+            state.names += 1
+        elif kind == "n":
+            if len(state.numbers) < _MAX_NUMBERS:
+                state.numbers.append(text)
+        elif kind == "s":
+            state.shown += _literal_bytes(text, self.budget.max_text_bytes)
+        elif kind == "x":
+            state.shown += _hex_bytes(text)
+        elif kind == "!":
+            self.flag(VOCABULARY)
 
     def _operator(self, text: bytes, state: _State) -> None:
         if text in _PAINT:
@@ -552,60 +761,109 @@ class _Scanner:
         if text not in _TRANSPARENT:
             self._fill_sig = None
         if text in _PATH_OPS:
-            state.path_sig = hash((state.path_sig, text, tuple(state.numbers)))
-            if text in _ELEMENT:
-                state.elements += 1
-                self.add_elements(1)
-        elif text == b"n":
+            self._path(text, state)
+            return
+        if text not in _KNOWN and not (self._measuring and text in _GLYPH_ONLY):
+            self.flag(INLINE_IMAGE if text == b"BI" else VOCABULARY)
+        if text == b"n":
             state.path_sig = 0
-        elif text in (b"BDC", b"BMC"):
-            if len(state.marked) >= _MAX_MC_DEPTH:
-                self.attributable = False
-                return
-            tag = _display(_decode_name(state.first)) if state.first is not None else ""
-            state.marked.append(tag)
-            state.mc_dirty = True
-        elif text == b"EMC":
-            if len(state.marked) > state.floor:
-                state.marked.pop()
-                state.mc_dirty = True
+            state.move = state.origin = None
+        elif text in (b"BDC", b"BMC", b"EMC"):
+            self._marked(text, state)
         elif text == b"Do" and state.last is not None:
-            self._invoke(_decode_name(state.last), state)
+            self._check_name(state.last, state)
+            self._invoke(state.last, state)
         elif text in _SHOW:
             self._show(state)
         else:
             self._graphics(text, state)
 
+    def _path(self, text: bytes, state: _State) -> None:
+        state.path_sig = hash((state.path_sig, text, tuple(state.numbers)))
+        if state.origin is None:  # the witness: where the path's first segment starts
+            if text == b"m":
+                state.move = state.numbers[:2]
+            elif text == b"re":
+                state.origin = state.numbers[:2]
+            elif text != b"h":
+                state.origin = state.move
+        if text in _ELEMENT:
+            state.elements += 1
+            self.add_elements(1)
+
+    def _marked(self, text: bytes, state: _State) -> None:
+        if text == b"EMC":
+            if len(state.marked) > state.floor:
+                state.marked.pop()
+                state.mc_dirty = True
+            return
+        if len(state.marked) >= _MAX_MC_DEPTH:
+            self.flag(GROUPS)
+            return
+        tag = _display(_decode_name(state.first)) if state.first is not None else ""
+        state.marked.append(tag)
+        state.mc_dirty = True
+
+    def _check_name(self, raw: bytes, state: _State) -> None:
+        """A resource operator takes ONE name, one that MuPDF reads as the scan does. (A name
+        that is not listed must also be one a key path can spell: ``_Resources._get`` ends the
+        scan for a ``/`` in it.)"""
+        if state.names != 1:
+            self.flag(VOCABULARY)  # MuPDF takes the last name, the scan the first
+        if not _spelled(raw) or (self._measuring and state.borrowed):
+            self.flag(NAME)
+
     def _graphics(self, text: bytes, state: _State) -> None:
-        """The operators that change what a later one costs: ``q``/``Q`` (the font and the soft
-        mask they save), ``Tf``, ``gs`` and the ones that paint besides a path."""
+        """The operators that change what a later one costs or where it is drawn: ``q``/``Q`` (the
+        font, the soft mask and the matrix they save), ``cm``, ``Tf``, ``gs`` and the ones that
+        paint besides a path."""
         if text == b"q":
             if len(state.saved) >= _MAX_GSTATE_DEPTH:
                 raise BudgetExhausted(REASON_BUDGET)
-            state.saved.append((state.font, state.mask))
+            state.saved.append((state.font, state.mask, state.ctm))
         elif text == b"Q":
             if state.saved:
-                state.font, state.mask = state.saved.pop()
+                state.font, state.mask, state.ctm = state.saved.pop()
+        elif text == b"cm":
+            a, b, c, d, e, f = _operands(state.numbers, 6)
+            state.ctm = _concat((a, b, c, d, e, f), state.ctm)
         elif text == b"Tf" and state.first is not None:
-            state.font = self.res.font(state.owner, _decode_name(state.first))
+            self._font(state.first, state)
         elif text == b"gs" and state.first is not None:
-            mask = self.res.smask(state.owner, _decode_name(state.first))
-            if mask is not None:
-                state.mask = self._mask_elements(mask, state.owner) if mask else 0
+            self._gstate(state.first, state)
+        elif text in (b"scn", b"SCN") and state.first is not None:
+            self.flag(PATTERN)
         elif text == b"sh":
             if state.mask:
                 self.add_elements(state.mask)
         elif text == b"BI":
             # The data is skipped to ``EI`` by the tokenizer; a page that holds an inline image
-            # is still read as not attributable (the paint count is what vouches for it).
-            self.attributable = False
+            # is read as not attributable (``_KNOWN``).
             state.inline = True
             if state.mask:
                 self.add_elements(state.mask)
 
+    def _font(self, raw: bytes, state: _State) -> None:
+        self._check_name(raw, state)
+        name = _decode_name(raw)
+        state.font = self.res.font(state.owner, name)
+        if self.res.odd_font(state.owner, name, state.font):
+            self.flag(TYPE3)
+
+    def _gstate(self, raw: bytes, state: _State) -> None:
+        self._check_name(raw, state)
+        name = _decode_name(raw)
+        mask = self.res.smask(state.owner, name)
+        if self.res.gs_sets_font(state.owner, name):
+            self.flag(GS_FONT)
+        if mask is not None:
+            state.mask = self._mask_elements(mask, state.owner) if mask else 0
+
     def _show(self, state: _State) -> None:
         """A text-showing operator: its string bytes against the text budget, the soft mask drawn
-        again, and for a Type 3 font the elements of its largest glyph for every byte."""
+        again, and for a Type 3 font the elements of its largest glyph for every byte: against
+        their own bound for the page, among the elements of a stream that is only measured (which
+        its caller multiplies)."""
         shown = state.shown
         if not shown:
             return
@@ -618,9 +876,15 @@ class _Scanner:
         if state.font:
             glyph, paints = self._glyph_elements(state.font, state.owner)
             if paints:
-                self.attributable = False  # MuPDF returns the glyph's paths among the page's
-            if glyph:
+                self.flag(TYPE3)  # MuPDF returns the glyph's paths among the page's
+            if not glyph:
+                return
+            if self._measuring:
                 self.add_elements(glyph * shown)
+            else:
+                scan.glyph_elements += glyph * shown
+                if scan.glyph_elements > self.budget.max_glyph_elements:
+                    raise BudgetExhausted(REASON_GLYPHS)
 
     def _paint(self, text: bytes, state: _State) -> None:
         scan = self.scan
@@ -630,15 +894,26 @@ class _Scanner:
             state.path_sig = hash((state.path_sig, b"h", ()))
         sig = state.path_sig
         state.path_sig = 0
+        origin = state.origin
+        state.move = state.origin = None
         if text in _STROKE_ONLY and self._fill_sig == sig:
             self._fill_sig = None  # MuPDF returns this stroke inside the fill's ``fs`` path
+            if not self._measuring and scan.kinds:
+                scan.kinds[-1] = "fs"
             return
         self._fill_sig = sig if text in _FILL_ONLY else None
         scan.paints += 1
         if scan.paints > self.budget.max_elements:
             raise BudgetExhausted(REASON_ELEMENTS)
-        if self._measuring or not self.attributable:
+        if self._measuring:
             return
+        scan.kinds.append("f" if text in _FILL_ONLY else "s" if text in _STROKE_ONLY else "fs")
+        if origin is None:
+            scan.starts.append((math.nan, math.nan))
+        else:
+            x, y = _operands(origin, 2)
+            a, b, c, d, e, f = state.ctm
+            scan.starts.append((a * x + c * y + e, b * x + d * y + f))
         if state.mc_dirty:
             path = "/".join(state.marked)
             state.mc_index = self.group("m", path) if state.marked else 0
@@ -660,15 +935,18 @@ class _Scanner:
             self._bodies[xref] = body
         return body
 
-    def _invoke(self, name: str, state: _State) -> None:
+    def _invoke(self, raw: bytes, state: _State) -> None:
+        name = _decode_name(raw)
         found = self.res.xobject(state.owner, name)
         if found is None:
-            return  # nothing by that name: MuPDF draws nothing either
+            return  # nothing by that name: MuPDF draws nothing either (``_check_name``)
         xref, is_form = found
         if state.mask:
             self.add_elements(state.mask)
         if not is_form:
-            return  # an image
+            if not self.res.is_image(xref):
+                self.flag(NAME)  # neither a form nor an image as far as the scan can tell
+            return
         if xref in state.stack or len(state.stack) >= self.budget.max_depth:
             raise BudgetExhausted(REASON_BUDGET)  # a form inside itself, or too deep
         self._invocations += 1
@@ -689,6 +967,8 @@ class _Scanner:
                 floor=len(state.marked),
                 font=state.font,
                 mask=state.mask,
+                ctm=_concat(self.res.matrix(xref), state.ctm),
+                borrowed=state.borrowed and not self.res.has_resources(xref),
             ),
         )
         # MuPDF leaves the form with ``Q``: the fill a form ended with cannot merge with the
@@ -696,14 +976,15 @@ class _Scanner:
         self._fill_sig = None
 
     # ---- streams that are measured, not attributed: masks, glyph procedures, appearances
-    def measure(self, xref: int, owner: int) -> tuple[int, int]:
+    def measure(self, xref: int, owner: int, *, held: bool = False) -> tuple[int, int]:
         """``(elements, paints)`` of one stream run on its own, charged to the cumulative token
-        and byte budgets. The caller decides how often it counts."""
+        and byte budgets. The caller decides how often it counts. ``held``: ``owner``'s resources
+        belong to the stream itself (a glyph procedure and its font), not to whoever uses it."""
         if xref in self._active or len(self._active) >= self.budget.max_depth:
             raise BudgetExhausted(REASON_BUDGET)
         body = self._body(xref)
         self.charge(len(body))
-        outer, fill, attributable = self.scan, self._fill_sig, self.attributable
+        outer, fill = self.scan, self._fill_sig
         inner = Scan()
         inner.tokens, inner.bytes_read = outer.tokens, outer.bytes_read
         inner.text_bytes = outer.text_bytes
@@ -711,12 +992,13 @@ class _Scanner:
         self._measuring += 1
         self._active.add(xref)
         try:
-            state = _State(xref if self.res.has_resources(xref) else owner, (), (xref,), 0)
+            own = self.res.has_resources(xref)
+            state = _State(xref if own else owner, (), (xref,), 0, borrowed=not (own or held))
             self.run(body, state)
         finally:
             self._active.discard(xref)
             self._measuring -= 1
-            self.scan, self._fill_sig, self.attributable = outer, fill, attributable
+            self.scan, self._fill_sig = outer, fill
             outer.tokens, outer.bytes_read = inner.tokens, inner.bytes_read
             outer.text_bytes = inner.text_bytes
         return inner.elements, inner.paints
@@ -727,7 +1009,7 @@ class _Scanner:
             elements, paints = self.measure(form, owner)
             known = self._masks[form] = (elements, paints > 0)
         if known[1]:
-            self.attributable = False  # MuPDF returns the mask's paths among the page's
+            self.flag(SOFT_MASK)  # MuPDF returns the mask's paths among the page's
         return known[0]
 
     def _glyph_elements(self, font: int, owner: int) -> tuple[int, bool]:
@@ -749,7 +1031,7 @@ class _Scanner:
             self._active.add(font)  # a glyph that shows text in its own font is a cycle
             try:
                 for proc in procs:
-                    elements, paints = self.measure(proc, holder)
+                    elements, paints = self.measure(proc, holder, held=holder == font)
                     largest, painted = max(largest, elements), painted or paints > 0
             finally:
                 self._active.discard(font)
@@ -763,12 +1045,13 @@ class _Scanner:
         annots = self.res.refs(int(page.xref), "Annots")
         if len(annots) > _MAX_ANNOTATIONS:
             raise BudgetExhausted(REASON_BUDGET)
+        covered = self.unattributed
         for annot in annots:
             for stream in self._appearances(annot):
-                elements, paints = self.measure(stream, 0)
-                self.add_elements(elements)
-                if paints:
-                    self.attributable = False  # drawn after the page, outside its paint count
+                self.add_elements(self.measure(stream, 0)[0])
+        # an appearance is counted here; whether it paints is asked of MuPDF
+        # (``annotations_paint``), so what it says about the vocabulary is not the page's
+        self.unattributed = covered
 
     def _appearances(self, annot: int) -> list[int]:
         kind, value = self.document.xref_get_key(annot, "AP/N")
@@ -784,9 +1067,8 @@ class _Scanner:
 
 
 def scan_page(document: Any, page: Any, budget: ScanBudget) -> Scan:
-    """The scan of ``page``; ``exact`` is still False: the caller sets it after comparing
-    ``paints`` with the number of paths MuPDF returned (``trusted``). When a budget ran out,
-    ``exhausted`` says which and the caller judges the page without drawing it."""
+    """The scan of ``page``. When a budget ran out, ``exhausted`` says which and the caller judges
+    the page without drawing it; else ``attribution`` says whether the membership is known."""
     scanner: _Scanner | None = None
     try:
         scanner = _Scanner(document, _Resources(document, page), budget)
@@ -799,20 +1081,121 @@ def scan_page(document: Any, page: Any, budget: ScanBudget) -> Scan:
         scanner.annotations(page)
     except BudgetExhausted as stop:
         if scanner is None:  # the page's resources could not even be reached
-            scan = Scan(exhausted=stop.reason, paints=-1)
-            return scan
+            return Scan(exhausted=stop.reason)
         scanner.scan.exhausted = stop.reason
     except Exception:
         if scanner is None:
-            return Scan(exhausted=REASON_UNACCOUNTED, paints=-1)
+            return Scan(exhausted=REASON_UNACCOUNTED)
         raise
     assert scanner is not None
-    scan = scanner.scan
-    if scan.exhausted is not None or not scanner.attributable:
-        scan.paints = -1  # never equals a path count
-    return scan
+    scanner.scan.unattributed = scanner.unattributed
+    return scanner.scan
 
 
-def trusted(scan: Scan, paints: int) -> bool:
-    """True when the scan's operator count is the number of paths MuPDF returned."""
-    return scan.exhausted is None and scan.paints == paints and len(scan.x) == paints
+def _mupdf() -> Any:
+    """``pymupdf.mupdf``, imported on first use (the module docstring says why)."""
+    return importlib.import_module("pymupdf.mupdf")
+
+
+def _paint_probe() -> type:
+    """A device class that notes the first path painted and stops the run (``cookie.abort``:
+    raising through MuPDF would print on stderr, which the parent bounds)."""
+    mupdf = _mupdf()
+
+    class PaintProbe(mupdf.FzDevice2):  # type: ignore[misc]
+        def __init__(self, cookie: Any) -> None:
+            super().__init__()
+            self.cookie = cookie
+            self.painted = False
+            self.use_virtual_fill_path()
+            self.use_virtual_stroke_path()
+
+        def fill_path(self, *_args: Any) -> None:
+            self._note()
+
+        def stroke_path(self, *_args: Any) -> None:
+            self._note()
+
+        def _note(self) -> None:
+            self.painted = True
+            self.cookie.m_internal.abort = 1
+
+    return PaintProbe
+
+
+def annotations_paint(page: Any) -> bool:
+    """Whether an annotation or a field of ``page`` paints a path. MuPDF itself is asked, by
+    running them alone: it sees what a reading of ``/Annots`` cannot (an annotation written in the
+    array itself, an appearance it generates). A run that fails counts as painting."""
+    mupdf = _mupdf()
+
+    try:
+        holder = page._pdf_page()
+        if mupdf.pdf_dict_gets(holder.obj(), "Annots").m_internal is None:
+            return False
+        cookie = mupdf.FzCookie()
+        probe = _paint_probe()(cookie)
+        loaded = mupdf.FzPage(holder.super())
+        mupdf.fz_run_page_annots(loaded, probe, mupdf.FzMatrix(), cookie)
+        if not probe.painted:
+            mupdf.fz_run_page_widgets(loaded, probe, mupdf.FzMatrix(), cookie)
+        mupdf.fz_close_device(probe)
+    except MemoryError:
+        raise
+    except Exception:
+        return True
+    return bool(probe.painted)
+
+
+def _page_matrix(page: Any) -> _Matrix:
+    """Default user space to the space of ``get_cdrawings``: MuPDF's page transform with the
+    rotation taken off, as ``get_cdrawings`` itself takes it off."""
+    mupdf = _mupdf()
+
+    rotation = int(page.rotation)
+    if rotation:
+        page.set_rotation(0)
+    try:
+        ctm = mupdf.FzMatrix()
+        page._pdf_page().pdf_page_transform(mupdf.FzRect(mupdf.FzRect.Fixed_UNIT), ctm)
+    finally:
+        if rotation:
+            page.set_rotation(rotation)
+    return (ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f)
+
+
+def _starts_at(path: Mapping[str, Any], x: float, y: float) -> bool:
+    """Whether MuPDF's ``path`` starts at ``(x, y)``: the start of its first item, or for a
+    rectangle or quad (which MuPDF also makes of four lines) any of its corners."""
+    items = path.get("items") or ()
+    if not items:
+        return False
+    tag, value = items[0][0], items[0][1]
+    if tag == "re":
+        x0, y0, x1, y1 = value[0], value[1], value[2], value[3]
+        points: Sequence[Any] = ((x0, y0), (x1, y0), (x0, y1), (x1, y1))
+    elif tag == "qu":
+        points = value
+    else:
+        points = (value,)
+    for px, py in points:
+        room = _WITNESS_POINTS + _WITNESS_RELATIVE * (abs(px) + abs(py))
+        if abs(px - x) <= room and abs(py - y) <= room:  # False for NaN and infinity
+            return True
+    return False
+
+
+def attribution(page: Any, scan: Scan, paths: Sequence[Mapping[str, Any]]) -> str | None:
+    """``None`` when the k-th painting operator of ``scan`` IS the k-th path of ``paths``
+    (``get_cdrawings``), so its membership can be written; otherwise why it is not known, one of
+    ``UNATTRIBUTED_REASONS``. In order of cost: the vocabulary the scan already judged, the count,
+    the witness of every path, and only for a page that passed them MuPDF's annotations."""
+    if scan.unattributed is not None:
+        return scan.unattributed
+    if scan.exhausted is not None or not scan.paints == len(scan.x) == len(paths):
+        return COUNT
+    a, b, c, d, e, f = _page_matrix(page)
+    for path, kind, (x, y) in zip(paths, scan.kinds, scan.starts, strict=True):
+        if path.get("type") != kind or not _starts_at(path, a * x + c * y + e, b * x + d * y + f):
+            return WITNESS
+    return ANNOTATION if annotations_paint(page) else None

@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from services.ele_parse import child, frames, page_runner, sandbox
+from services.ele_parse import child, content_ops, frames, page_runner, sandbox
 
 _OPENED = b'{"ok": true, "result": {"page_count": %d}}'
 
@@ -34,3 +34,10 @@ def extract_blob(path: Path, pages: Sequence[int] | None = None) -> bytes:
 
 def extract(path: Path, pages: Sequence[int] | None = None) -> frames.Frame:
     return frames.decode(extract_blob(path, pages), op="extract")
+
+
+def trusted(scan: content_ops.Scan, paths: int) -> bool:
+    """The scan's side of ``exact``: its vocabulary covers the page and it counted ``paths``
+    paths. (``content_ops.attribution`` adds the witness and the annotations.)"""
+    covered = scan.exhausted is None and scan.unattributed is None
+    return covered and scan.paints == paths == len(scan.x)
