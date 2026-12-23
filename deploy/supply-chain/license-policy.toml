@@ -84,10 +84,9 @@ expression = "BSD-3-Clause AND Apache-2.0 AND LicenseRef-AGG-2.3 AND FTL AND Uni
 reason = "PDFium binary: Anti-Grain Geometry 2.3, FreeType (FTL), Unicode-3.0, IJG, libpng-2.0, Apache-2.0 with LLVM exception (llvm-libc), CC-BY-4.0."
 decision = "SRS D-33"
 
-# Vulnerability exceptions. None today. An entry names the advisory pip-audit reports (or an
-# alias of it), the package, why, the owner decision, and two TOML dates: it lives at most 90
-# days (`expires - added`), cannot start after today, and stops covering its advisory once
-# expired. A malformed entry makes the policy invalid (exit 2). Shape of one:
+# Vulnerability exceptions. An entry names the advisory pip-audit reports (or an alias of
+# it), the package, why, the owner decision, and two TOML dates: it lives at most 90 days
+# (`expires - added`), cannot start after today, and stops covering its advisory once expired. A malformed entry makes the policy invalid (exit 2). Shape of one:
 #
 #   [[vulnerability]]
 #   id = "PYSEC-0000-0000"
@@ -102,3 +101,13 @@ decision = "SRS D-33"
 # to 26.3 in deploy/supply-chain/pip-bootstrap.txt (read by ./Dockerfile and scan.sh),
 # services/ele_parse/Dockerfile and services/ele_parse/requirements.txt, which fixes all six;
 # the floor is 26.2.2 (certifi), enforced by tests/unit/test_supply_chain_check.py.
+
+# GHSA-rr9w-vmjp-9cg9: Pillow <= 13.0.0, no fixed release yet. Delete this entry once a
+# release with the fix is out; tests/unit/test_supply_chain_check.py pins it and its reason.
+[[vulnerability]]
+id = "CVE-2026-137940"
+package = "pillow"
+reason = "No fixed release. Only ImageMath integer divide and modulo crash the process; nothing in the platform or its installed packages calls ImageMath."
+decision = "INC2-Q-7"
+added = 2026-12-23
+expires = 2027-01-31
