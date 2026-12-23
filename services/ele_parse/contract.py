@@ -261,3 +261,40 @@ def failed_page(number: int, verdict: str) -> bytes:
     neighbours."""
     record = {"page_no": number, "failed": verdict}
     return json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+
+
+_ALLOCATION_FAILURE = re.compile(
+    r"\b(?:malloc|calloc|realloc|alloc)\b.*\bfailed\b|out of memory", re.I
+)
+
+
+_MAX_CAUSES: Final = 16
+
+
+def _carries_message(exc: BaseException) -> bool:
+    """Whether ``exc`` is of a kind that reports an allocation failure by text: a
+    ``RuntimeError`` or ``SystemError`` (what C extensions raise) or any PyMuPDF
+    ``FzErrorBase`` (``FzErrorSystem`` is one; it is an ``Exception``, not a ``RuntimeError``)."""
+    return isinstance(exc, RuntimeError | SystemError) or any(
+        cls.__name__ == "FzErrorBase" for cls in type(exc).__mro__
+    )
+
+
+def is_allocation_failure(exc: BaseException) -> bool:
+    """Whether ``exc`` is "out of memory": a ``MemoryError`` anywhere along its ``__cause__`` /
+    ``__context__`` chain (a ``SystemError`` raised from one carries it there), or an error of
+    MuPDF or of a C extension whose text says an allocation failed (the address-space limit
+    refuses ``realloc``; MuPDF writes ``code=2: realloc (N bytes) failed``)."""
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending and len(seen) < _MAX_CAUSES:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, MemoryError):
+            return True
+        if _carries_message(current) and _ALLOCATION_FAILURE.search(str(current)):
+            return True
+        pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
+    return False
