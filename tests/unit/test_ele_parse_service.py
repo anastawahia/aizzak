@@ -233,7 +233,7 @@ def test_rework_s3_a_long_word_never_takes_the_sample_past_its_cap() -> None:
     assert next(pieces) == "20XYZ10AB000"  # a generator: nothing is built ahead
 
 
-def test_the_service_version_is_2_and_the_pipeline_version_is_unchanged() -> None:
+def test_the_service_and_pipeline_versions_are_the_expected_ones() -> None:
     # INC-2 PR-B: schema 2 operations arrive, so the major version moves (LLD 6.1)
     assert SERVICE_VERSION == "2.1.1" and PIPELINE_VERSION == "1.4.0"
 
