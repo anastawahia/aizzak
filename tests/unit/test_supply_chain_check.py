@@ -138,6 +138,11 @@ def _violations(tmp_path: Path, *components: dict[str, Any]) -> tuple[str, ...]:
 # ── the shipped policy ──────────────────────────────────────────────────────
 
 
+def _day_in_force(policy: Any) -> date:
+    """A day the SHIPPED policy is valid on: the checker refuses an exception dated later."""
+    return max([_TODAY, *(e.added for e in policy.vulnerabilities)])
+
+
 def test_allowed_list_is_nfr_lic_01_and_the_approved_list_is_srs_d_32() -> None:
     policy = sc.load_policy(_DIR / "license-policy.toml")
     assert sorted(policy.allowed) == sorted(_NFR_LIC_01)
@@ -161,13 +166,24 @@ def test_every_widening_entry_of_the_shipped_policy_names_its_decision() -> None
         assert entry["reason"], entry
         assert entry["declared"], entry
         assert entry["versions"], entry
-    # INC1-Q-3 (a): the six INC0-Q-10 pip exceptions are gone with the pip upgrade, and the
-    # shipped policy holds no vulnerability exception at all.
-    assert raw.get("vulnerability", []) == []
 
 
-def test_the_shipped_policy_holds_no_vulnerability_exception() -> None:
-    assert sc.load_policy(_DIR / "license-policy.toml").vulnerabilities == ()
+def test_the_shipped_policy_excepts_one_pillow_advisory_and_nothing_else() -> None:
+    # INC1-Q-3 (a): the six INC0-Q-10 pip exceptions are gone with the pip upgrade. The one
+    # exception left is the owner's INC2-Q-7; delete it here when a fixed Pillow is out.
+    exceptions = sc.load_policy(_DIR / "license-policy.toml").vulnerabilities
+    assert [(e.package, e.id, e.decision, e.added, e.expires) for e in exceptions] == [
+        ("pillow", "CVE-2026-137940", "INC2-Q-7", date(2026, 12, 23), date(2027, 1, 31))
+    ]
+
+
+def test_the_platform_never_calls_pillow_imagemath() -> None:
+    """INC2-Q-7 rests on this: the excepted crash is in ImageMath, which nothing here uses."""
+    root = _DIR.parents[1]
+    sources = [p for top in ("src", "services") for p in (root / top).rglob("*.py")]
+    assert sources
+    callers = [str(p) for p in sources if "ImageMath" in p.read_text(encoding="utf-8")]
+    assert callers == []
 
 
 # The advisories pip-audit reported on pip (24.0 in the scan venv, 25.0.1 in the `app` image)
@@ -1142,8 +1158,9 @@ def test_a_labelled_report_does_not_call_every_environment_runtime() -> None:
     )
     assert "runtime" not in labelled.violations[0]
     policy = sc.load_policy(_DIR / "license-policy.toml")
+    today = _day_in_force(policy)
     with pytest.raises(sc.InputError, match=r"the runtime environment is empty"):
-        sc.check_vulnerabilities(audit, [], policy, _TODAY)
+        sc.check_vulnerabilities(audit, [], policy, today)
     with pytest.raises(sc.InputError, match=r"the ele-parse image environment is empty") as info:
-        sc.check_vulnerabilities(audit, [], policy, _TODAY, "ele-parse image")
+        sc.check_vulnerabilities(audit, [], policy, today, "ele-parse image")
     assert "runtime" not in str(info.value)
