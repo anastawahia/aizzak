@@ -1071,7 +1071,7 @@ def test_inc2_ac_29_nine_contracts_and_the_wiretwin_floor_have_no_ignore_list() 
 
 
 def test_inc2_ac_29_the_versions_moved_together() -> None:
-    assert (SHARED_VERSION, RULES.version, PIPELINE_VERSION) == ("1.5.0", "1.3.0", "1.3.0")
+    assert (SHARED_VERSION, RULES.version, PIPELINE_VERSION) == ("1.5.0", "1.3.0", "1.4.0")
 
 
 # ======================================================================================

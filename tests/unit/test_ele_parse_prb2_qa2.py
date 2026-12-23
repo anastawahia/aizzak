@@ -3,7 +3,7 @@
 * Broken entries of a nested resource dictionary, and marked content with an inline property list.
 * The geometry of ``/UserUnit`` x ``/Rotate`` x media box and crop box, against coordinates
   computed here from the PDF's own definition.
-* ``QA-B2-4`` (closed) and ``QA-B2-5`` (a strict ``xfail``).
+* ``QA-B2-4`` and ``QA-B2-5`` (both closed).
 
 The generator of random pages that stood here compared MuPDF with the scan, which no longer says
 anything about membership; its shapes are in ``test_ele_parse_membership_diff``.
@@ -233,10 +233,6 @@ def test_ac6_a_colour_space_mupdf_ignores_does_not_cost_the_page() -> None:
     assert meta["stats"]["unattributed"] == "damaged"  # read, and its membership not vouched for
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-B2-5: inspect.py cuts unrotated image boxes by the rotated page.rect (on master)",
-)
 @pytest.mark.parametrize(("rotate", "unit"), list(itertools.product((90, 270), (1, 2))))
 def test_ac3_a_full_page_scan_covers_a_turned_page(rotate: int, unit: int) -> None:
     doc = pymupdf.open()

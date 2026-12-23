@@ -195,12 +195,20 @@ def _paths(page: Any) -> tuple[int, int]:
 
 
 def _image_area_ratio(page: Any) -> float:
-    area = page.rect.width * page.rect.height
+    """The share of the visible page (the CropBox) that images cover. ``get_image_info`` boxes
+    are in UNROTATED page space, origin at the CropBox corner, ``/UserUnit`` applied (PyMuPDF
+    takes ``/Rotate`` off to read them), while ``page.rect`` is the turned page: so its sides are
+    swapped back for a quarter turn before the boxes are cut to it."""
+    width, height = float(page.rect.width), float(page.rect.height)
+    if page.rotation % 180:
+        width, height = height, width
+    area = width * height
     if area <= 0:
         return 0.0
+    visible = pymupdf.Rect(0, 0, width, height)
     covered = 0.0
     for info in page.get_image_info():
-        box = page.rect & info["bbox"]
+        box = visible & info["bbox"]
         if not box.is_empty:
             covered += box.width * box.height
     return round(min(1.0, covered / area), 6)
