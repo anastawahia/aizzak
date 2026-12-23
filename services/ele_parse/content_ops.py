@@ -6,8 +6,9 @@ invokes with ``Do``) and notes, for every path-painting operator in painting ord
 path and the marked-content path it ran under.
 
 ``attribution`` decides whether that is TRUSTED, and it fails closed: ``exact`` needs all of
-(1) a CLOSED vocabulary -- every operator, resource name and resource kind of what the page
-paints is one the scan knows it follows the way MuPDF does; a tiling or shading pattern, a soft
+(1) a CLOSED vocabulary -- every operator, the operands it is given, and every resource name and
+resource kind of what the page paints is one the scan knows it follows the way MuPDF does; a name
+a nested dictionary does not hold (MuPDF looks further out), a pattern, a soft
 mask or Type 3 glyph that paints a path, a font set by ``gs``, an inline image, a name that cannot
 be addressed, an unknown word, and annotations or fields that paint a path (MuPDF itself is asked,
 ``annotations_paint``) are all outside it; (2) the number of painting operators equals the number
@@ -145,6 +146,40 @@ _GLYPH_ONLY: Final = frozenset({b"d0", b"d1"})
 _TEXT_FONTS: Final = frozenset(
     {"/Type0", "/Type1", "/MMType1", "/TrueType", "/CIDFontType0", "/CIDFontType2"}
 )
+# THE OPERANDS each known operator takes, one letter each: ``n`` number, ``/`` name, ``s`` string,
+# ``d`` dictionary, ``A`` array of numbers (or empty), ``T`` array of strings and numbers. Any
+# other shape is outside the vocabulary: MuPDF may read it as something the scan does not.
+_MAX_SHAPE: Final = 9  # one more than the longest shape below, so a cut shape matches none
+_SHAPES: Final[dict[bytes, frozenset[str]]] = {
+    operator: frozenset(shapes)
+    for operators, shapes in (
+        (_PAINT | {b"h", b"n", b"W", b"W*", b"q", b"Q", b"BT", b"ET", b"T*", b"EMC"}, ("",)),
+        ({b"w", b"J", b"j", b"M", b"i", b"g", b"G", b"Tc", b"Tw", b"Tz", b"TL"}, ("n",)),
+        ({b"Tr", b"Ts"}, ("n",)),
+        ({b"m", b"l", b"Td", b"TD", b"d0"}, ("nn",)),
+        ({b"rg", b"RG"}, ("nnn",)),
+        ({b"v", b"y", b"re", b"k", b"K"}, ("nnnn",)),
+        ({b"c", b"cm", b"Tm", b"d1"}, ("nnnnnn",)),
+        # colours: numbers only (a name selects a pattern), as many as a colour space can have
+        ({b"SC", b"sc", b"SCN", b"scn"}, tuple("n" * count for count in range(1, 9))),
+        ({b"ri", b"gs", b"Do", b"sh", b"cs", b"CS", b"BMC", b"MP"}, ("/",)),
+        ({b"BDC", b"DP"}, ("//", "/d")),
+        ({b"Tf"}, ("/n",)),
+        ({b"d"}, ("An",)),
+        ({b"Tj", b"'"}, ("s",)),
+        ({b'"'}, ("nns",)),
+        ({b"TJ"}, ("A", "T")),
+    )
+    for operator in operators
+}
+_COLOR: Final = frozenset({b"SC", b"sc", b"SCN", b"scn"})
+_DEVICE_SPACES: Final = ("/DeviceGray", "/DeviceRGB", "/DeviceCMYK")
+# the heads of a colour space array that only choose a colour: none of them paints
+_PLAIN_SPACES: Final = frozenset(
+    {"DeviceGray", "DeviceRGB", "DeviceCMYK", "CalGray", "CalRGB", "Lab", "ICCBased", "Indexed"}
+    | {"Separation", "DeviceN"}
+)
+_ARRAY_HEAD: Final = re.compile(r"\[\s*/([^\s/\[\]<>()]+)")
 # the reasons a page is ``unavailable`` (``stats.unattributed``)
 VOCABULARY: Final = "vocabulary"
 PATTERN: Final = "pattern"
@@ -451,7 +486,9 @@ class _State:
     marked: list[str] = field(default_factory=list)
     floor: int = 0
     ctm: _Matrix = _IDENTITY
-    names: int = 0  # name operands since the last operator
+    shape: str = ""  # the operands since the last operator (``_SHAPES``)
+    nest: int = 0  # arrays and dictionaries open among them
+    container: str = ""  # the letter the outermost open one will get
     move: list[bytes] | None = None  # the last ``m`` before the path's first segment
     origin: list[bytes] | None = None  # the first point of the path under construction
     mc_index: int = 0
@@ -485,10 +522,23 @@ def _page_holder(document: Any, page: Any) -> int:
     return int(page.xref)
 
 
+def _space_reason(text: str) -> str | None:
+    """``None`` for a colour space that only chooses a colour."""
+    text = text.strip()
+    if text in _DEVICE_SPACES:
+        return None
+    head = _ARRAY_HEAD.match(text)
+    found = head.group(1) if head else text.removeprefix("/")
+    if found == "Pattern":
+        return PATTERN
+    return None if head and found in _PLAIN_SPACES else VOCABULARY
+
+
 class _Resources:
     """Names of a content stream's resources, resolved with the inheritance MuPDF applies: the
     ``owner`` of a stream is the object whose ``/Resources`` it uses. A name that cannot be
-    addressed ends the scan (``REASON_UNACCOUNTED``); a name that is not there is nothing."""
+    addressed ends the scan (``REASON_UNACCOUNTED``). A name that is not there is nothing only
+    in the page's own dictionary: from a nested one MuPDF looks further out (``present``)."""
 
     def __init__(self, document: Any, page: Any) -> None:
         self.document = document
@@ -508,6 +558,7 @@ class _Resources:
         self._own: dict[int, bool] = {}
         self._matrices: dict[int, _Matrix] = {}
         self._memo: dict[tuple[str, int, str], Any] = {}  # answers of the key-path lookups
+        self._spaces: dict[int, str | None] = {}  # colour space object -> why it is not plain
 
     def has_resources(self, xref: int) -> bool:
         known = self._own.get(xref)
@@ -528,6 +579,46 @@ class _Resources:
         except Exception:
             raise BudgetExhausted(REASON_UNACCOUNTED) from None
         return str(kind), str(value)
+
+    def present(self, owner: int, category: str, name: str) -> bool:
+        """Whether the dictionary of ``owner`` itself names it. MuPDF goes on to the dictionaries
+        of the streams that invoked this one when it does not."""
+        listed = {"XObject": self.forms, "Font": self.fonts}.get(category, {})
+        if (owner, name) in listed:
+            return True
+        if "/" in name:
+            return False
+        key = (category, owner, name)
+        if key not in self._memo:
+            self._memo[key] = self._get(owner, category, name)[0] != "null"
+        found: bool = self._memo[key]
+        return found
+
+    def color_space(self, owner: int, name: str) -> str | None:
+        """Why the colour space resource is outside the vocabulary; ``None`` when it only chooses
+        a colour, or ``owner`` does not name it (``present``)."""
+        key = ("c", owner, name)
+        if key not in self._memo:
+            self._memo[key] = self._color_space(owner, name)
+        found: str | None = self._memo[key]
+        return found
+
+    def _color_space(self, owner: int, name: str) -> str | None:
+        if "/" in name:
+            return NAME
+        kind, value = self._get(owner, "ColorSpace", name)
+        if kind == "null":
+            return None
+        if kind != "xref":
+            return _space_reason(value)
+        xref = int(value.split()[0])
+        if xref not in self._spaces:  # once per object, whatever the number of names for it
+            try:
+                text = self.document.xref_object(xref, compressed=True)
+            except Exception:
+                raise BudgetExhausted(REASON_UNACCOUNTED) from None
+            self._spaces[xref] = _space_reason(str(text))
+        return self._spaces[xref]
 
     def xobject(self, owner: int, name: str) -> tuple[int, bool] | None:
         """``(xref, is_form)`` of the XObject, ``None`` when there is none by that name."""
@@ -727,10 +818,13 @@ class _Scanner:
                 raise BudgetExhausted(REASON_BUDGET)
             if kind != "o":
                 self._operand(kind, text, state)
-            elif text not in _OPERANDS:
+            elif text in _OPERANDS:
+                self._operand("k", text, state)
+            else:
                 self._operator(text, state)
                 state.first = state.last = None
-                state.names = 0
+                state.shape = ""
+                state.nest = 0
                 state.numbers.clear()
                 state.shown = 0
         if state.inline:  # the words of the stream bound what the image skip may have hidden
@@ -739,22 +833,57 @@ class _Scanner:
                 self.add_elements(raw - state.elements)
 
     def _operand(self, kind: str, text: bytes, state: _State) -> None:
+        """One operand token: the shape of what the next operator is given, and the values the
+        scan reads (those inside an array or a dictionary are no operands of their own)."""
+        if kind == "s":
+            state.shown += _literal_bytes(text, self.budget.max_text_bytes)
+        elif kind == "x":
+            state.shown += _hex_bytes(text)
+            kind = "s"
+        elif kind == "!":
+            self.flag(VOCABULARY)
+            return
+        if kind in ("[", "<", "]", ">") or state.nest:
+            closed = self._container(kind, state)
+            if closed is None:
+                return
+            kind = closed
         if kind == "/":
             if state.first is None:
                 state.first = text
             state.last = text
-            state.names += 1
-        elif kind == "n":
-            if len(state.numbers) < _MAX_NUMBERS:
-                state.numbers.append(text)
-        elif kind == "s":
-            state.shown += _literal_bytes(text, self.budget.max_text_bytes)
-        elif kind == "x":
-            state.shown += _hex_bytes(text)
-        elif kind == "!":
-            self.flag(VOCABULARY)
+        elif kind == "n" and len(state.numbers) < _MAX_NUMBERS:
+            state.numbers.append(text)
+        if len(state.shape) < _MAX_SHAPE:
+            state.shape += kind
+
+    def _container(self, kind: str, state: _State) -> str | None:
+        """A token of an array or a dictionary: the letter of the outermost one when it closes,
+        ``None`` while it is open."""
+        if kind in ("[", "<"):
+            if not state.nest:
+                state.container = "A" if kind == "[" else "d"
+            elif state.container != "d":
+                state.container = "?"  # nothing takes an array inside an array
+            state.nest += 1
+        elif kind in ("]", ">"):
+            if not state.nest:
+                self.flag(VOCABULARY)
+                return None
+            state.nest -= 1
+            return None if state.nest else state.container
+        elif state.container in ("A", "T") and kind != "n":
+            state.container = "T" if kind == "s" else "?"
+        return None
+
+    def _check_shape(self, text: bytes, state: _State) -> None:
+        shapes = _SHAPES.get(text)
+        if shapes is None or (state.shape in shapes and not state.nest):
+            return  # an unknown operator is judged by its name
+        self.flag(PATTERN if text in _COLOR and "/" in state.shape else VOCABULARY)
 
     def _operator(self, text: bytes, state: _State) -> None:
+        self._check_shape(text, state)
         if text in _PAINT:
             self._paint(text, state)
             return
@@ -773,8 +902,11 @@ class _Scanner:
         elif text == b"Do" and state.last is not None:
             self._check_name(state.last, state)
             self._invoke(state.last, state)
+            self._check_local("XObject", state.last, state)
         elif text in _SHOW:
             self._show(state)
+        elif text == b"DP" and state.shape == "//" and state.last is not None:
+            self._property(state.last, state)
         else:
             self._graphics(text, state)
 
@@ -800,18 +932,45 @@ class _Scanner:
         if len(state.marked) >= _MAX_MC_DEPTH:
             self.flag(GROUPS)
             return
+        if text == b"BDC" and state.shape == "//" and state.last is not None:
+            self._property(state.last, state)
         tag = _display(_decode_name(state.first)) if state.first is not None else ""
         state.marked.append(tag)
         state.mc_dirty = True
 
     def _check_name(self, raw: bytes, state: _State) -> None:
-        """A resource operator takes ONE name, one that MuPDF reads as the scan does. (A name
-        that is not listed must also be one a key path can spell: ``_Resources._get`` ends the
-        scan for a ``/`` in it.)"""
-        if state.names != 1:
-            self.flag(VOCABULARY)  # MuPDF takes the last name, the scan the first
+        """A resource name must be one MuPDF reads as the scan does. (A name that is not listed
+        must also be one a key path can spell: ``_Resources._get`` ends the scan for a ``/`` in
+        it.)"""
         if not _spelled(raw) or (self._measuring and state.borrowed):
             self.flag(NAME)
+
+    def _check_local(self, category: str, raw: bytes, state: _State) -> None:
+        """In a nested dictionary a name that is not there is NOT nothing: MuPDF looks it up in
+        the dictionaries further out, which the scan does not follow."""
+        if self.unattributed is not None:
+            return  # nothing left to decide: no lookup for the rest of a hostile page
+        if state.owner and not self.res.present(state.owner, category, _decode_name(raw)):
+            self.flag(NAME)
+
+    def _property(self, raw: bytes, state: _State) -> None:
+        """``/Tag /Name BDC|DP``: the property list is a resource too (it can hide a layer)."""
+        self._check_name(raw, state)
+        self._check_local("Properties", raw, state)
+
+    def _color_space(self, raw: bytes, state: _State) -> None:
+        """``cs``/``CS``: a device space or a resource that only chooses a colour."""
+        name = _decode_name(raw)
+        if name == "Pattern":
+            self.flag(PATTERN)
+        elif f"/{name}" not in _DEVICE_SPACES:
+            self._check_name(raw, state)
+            self._check_local("ColorSpace", raw, state)
+            if self.unattributed is not None:
+                return
+            reason = self.res.color_space(state.owner, name)
+            if reason is not None:
+                self.flag(reason)
 
     def _graphics(self, text: bytes, state: _State) -> None:
         """The operators that change what a later one costs or where it is drawn: ``q``/``Q`` (the
@@ -831,11 +990,10 @@ class _Scanner:
             self._font(state.first, state)
         elif text == b"gs" and state.first is not None:
             self._gstate(state.first, state)
-        elif text in (b"scn", b"SCN") and state.first is not None:
-            self.flag(PATTERN)
+        elif text in (b"cs", b"CS") and state.first is not None:
+            self._color_space(state.first, state)
         elif text == b"sh":
-            if state.mask:
-                self.add_elements(state.mask)
+            self._shade(state)
         elif text == b"BI":
             # The data is skipped to ``EI`` by the tokenizer; a page that holds an inline image
             # is read as not attributable (``_KNOWN``).
@@ -843,12 +1001,20 @@ class _Scanner:
             if state.mask:
                 self.add_elements(state.mask)
 
+    def _shade(self, state: _State) -> None:
+        if state.first is not None:
+            self._check_name(state.first, state)
+            self._check_local("Shading", state.first, state)
+        if state.mask:
+            self.add_elements(state.mask)
+
     def _font(self, raw: bytes, state: _State) -> None:
         self._check_name(raw, state)
         name = _decode_name(raw)
         state.font = self.res.font(state.owner, name)
         if self.res.odd_font(state.owner, name, state.font):
             self.flag(TYPE3)
+        self._check_local("Font", raw, state)
 
     def _gstate(self, raw: bytes, state: _State) -> None:
         self._check_name(raw, state)
@@ -856,6 +1022,7 @@ class _Scanner:
         mask = self.res.smask(state.owner, name)
         if self.res.gs_sets_font(state.owner, name):
             self.flag(GS_FONT)
+        self._check_local("ExtGState", raw, state)
         if mask is not None:
             state.mask = self._mask_elements(mask, state.owner) if mask else 0
 

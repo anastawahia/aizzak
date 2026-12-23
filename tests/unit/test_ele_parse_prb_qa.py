@@ -168,7 +168,7 @@ def _forms_pdf(tmp_path: Path) -> Path:
     doc = pymupdf.open()
     page = _raw_page(
         doc,
-        b"/Tag BDC 10 10 m 100 10 l S EMC\n"
+        b"/Tag BMC 10 10 m 100 10 l S EMC\n"
         b"q 0.5 w [3 2] 0 d 10 30 m 100 30 l S Q\n"
         b"20 40 60 30 re f\n"
         b"10 100 m 30 80 60 120 90 100 c S\n"

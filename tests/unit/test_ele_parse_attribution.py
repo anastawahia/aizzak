@@ -614,3 +614,346 @@ def test_r23_the_glyph_estimate_has_a_hard_bound_of_its_own(tmp_path: Path) -> N
         budget = content_ops.ScanBudget(max_glyph_elements=bound)
         scan = content_ops.scan_page(reopened, reopened[0], budget)
         assert scan.exhausted == exhausted
+
+
+# ------------------------------------------------------------------ QA-B2-1: inherited names
+# A nested stream whose own dictionary does not hold a name: MuPDF looks it up further out, the
+# scan does not, so the page is never exact.
+_LINE: Final = b"10 100 m 120 30 l S"
+
+
+def _form(doc: Any, content: bytes, resources: str | None = None) -> int:
+    held = "" if resources is None else f"/Resources<<{resources}>>"
+    return _stream(doc, content, f"<</Type/XObject/Subtype/Form/BBox[0 0 300 200]{held}>>")
+
+
+def _glyph_font(doc: Any, glyph: bytes = b"0 0 m 5 5 l S", resources: str = "") -> int:
+    proc = _stream(doc, b"10 0 0 0 10 10 d1 " + glyph)
+    return _object(
+        doc,
+        "<</Type/Font/Subtype/Type3/FontBBox[0 0 10 10]/FontMatrix[1 0 0 1 0 0]"
+        f"/CharProcs<</a {proc} 0 R>>/Encoding<</Type/Encoding/Differences[97/a]>>"
+        f"/FirstChar 97/LastChar 97/Widths[10]{resources}>>",
+    )
+
+
+def _smask_state(doc: Any, mask: int) -> int:
+    return _object(doc, f"<</Type/ExtGState/SMask<</S/Luminosity/G {mask} 0 R>>>>")
+
+
+# how a name is used -> (content of the innermost form, the page's resources that define it)
+_USES: Final[dict[str, tuple[bytes, Callable[[Any], str]]]] = {
+    "do": (b"/N Do", lambda doc: f"/XObject<</N {_form(doc, _LINE)} 0 R>>"),
+    "tf": (b"BT /N 1 Tf (a) Tj ET", lambda doc: f"/Font<</N {_glyph_font(doc)} 0 R>>"),
+    "gs": (b"/N gs " + _LINE, lambda doc: "/ExtGState<</N<</ca 0.5>>>>"),
+    "gs_smask": (
+        b"/N gs " + _LINE,
+        lambda doc: f"/ExtGState<</N {_smask_state(doc, _form(doc, _LINE))} 0 R>>",
+    ),
+    "cs": (b"/N cs 1 sc " + _LINE, lambda doc: "/ColorSpace<</N/DeviceGray>>"),
+    "sh": (
+        b"/N sh " + _LINE,
+        lambda doc: (
+            "/Shading<</N<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 9 9]"
+            "/Function<</FunctionType 2/Domain[0 1]/N 1>>>>>>"
+        ),
+    ),
+    "bdc": (b"/T /N BDC " + _LINE + b" EMC", lambda doc: "/Properties<</N<</MCID 1>>>>"),
+    "dp": (b"/T /N DP " + _LINE, lambda doc: "/Properties<</N<</MCID 1>>>>"),
+}
+
+
+@pytest.mark.parametrize("between", ["", "/Font<<>>", "/XObject<</Zz null>>"])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("use", sorted(_USES))
+def test_b21_a_name_a_nested_dictionary_does_not_hold_is_unavailable(
+    tmp_path: Path, use: str, depth: int, between: str
+) -> None:
+    content, define = _USES[use]
+    doc = pymupdf.open()
+    child = _form(doc, content, between)
+    for _level in range(depth - 1):
+        child = _form(doc, b"/In Do", f"/XObject<</In {child} 0 R>>")
+    resources = define(doc)
+    own = f"/In {child} 0 R"
+    merged = (
+        resources.replace("/XObject<<", f"/XObject<<{own} ")
+        if resources.startswith("/XObject")
+        else resources + f"/XObject<<{own}>>"
+    )
+    _page(doc, b"/In Do", merged, hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) == "name"
+
+
+@pytest.mark.parametrize("use", ["do", "cs", "sh", "bdc", "dp", "gs"])
+def test_b21_the_same_name_in_the_forms_own_dictionary_is_exact(tmp_path: Path, use: str) -> None:
+    content, define = _USES[use]
+    doc = pymupdf.open()
+    child = _form(doc, content, define(doc))
+    _page(doc, b"/In Do", f"/XObject<</In {child} 0 R>>", hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) is None
+
+
+@pytest.mark.parametrize("font_resources", ["", "/Resources<<>>"])
+def test_b21_a_name_read_by_a_glyph_procedure_is_unavailable(
+    tmp_path: Path, font_resources: str
+) -> None:
+    doc = pymupdf.open()
+    font = _glyph_font(doc, b"/N Do", font_resources)
+    image = _form(doc, b"")
+    _page(
+        doc,
+        b"BT /F1 1 Tf 10 10 Td (a) Tj ET " + _LINE,
+        f"/Font<</F1 {font} 0 R>>/XObject<</N {image} 0 R>>",
+        hidden=False,
+    )
+    assert _attribution(_reopen(doc, tmp_path)) == "name"
+
+
+def test_b21_a_name_read_by_a_soft_mask_form_is_unavailable(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    quiet = _form(doc, b"")
+    mask = _form(doc, b"/N Do", "")
+    _page(
+        doc,
+        b"/GS gs " + _LINE,
+        f"/ExtGState<</GS {_smask_state(doc, mask)} 0 R>>/XObject<</N {quiet} 0 R>>",
+        hidden=False,
+    )
+    assert _attribution(_reopen(doc, tmp_path)) == "name"
+
+
+# ------------------------------------------------------------------ QA-B2-2: colours and spaces
+def _cell(doc: Any) -> int:
+    return _stream(
+        doc,
+        b"20 20 50 50 re f " + _LINE,
+        "<</Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 300 200]"
+        "/XStep 300/YStep 200/Resources<<>>>>",
+    )
+
+
+@pytest.mark.parametrize("operator", ["sc", "scn", "SC", "SCN"])
+@pytest.mark.parametrize(
+    ("space", "defined"),
+    [
+        ("/Pattern", ""),
+        ("/P#61ttern", ""),
+        ("/CS", "[/Pattern]"),
+        ("/CS", "[/Pattern/DeviceRGB]"),
+        ("/CS", "/Pattern"),
+        ("/CS", "indirect"),
+    ],
+)
+def test_b22_a_pattern_is_unavailable_however_it_is_selected(
+    tmp_path: Path, operator: str, space: str, defined: str
+) -> None:
+    doc = pymupdf.open()
+    if defined == "indirect":
+        defined = f"{_object(doc, '[/Pattern]')} 0 R"
+    resources = f"/Pattern<</P1 {_cell(doc)} 0 R>>"
+    if defined:
+        resources += f"/ColorSpace<</CS {defined}>>"
+    select = f"{space} {'CS' if operator.isupper() else 'cs'} /P1 {operator} ".encode()
+    _page(doc, select + b"20 20 50 50 re f", resources, hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) == "pattern"
+
+
+@pytest.mark.parametrize(
+    ("content", "defined"),
+    [
+        (b"/Pattern cs ", ""),
+        (b"/Pattern CS ", ""),
+        (b"/CS cs ", "[/Pattern]"),
+        (b"/CS CS ", "/Pattern"),
+        (b"/P1 sc ", ""),
+        (b"/P1 SCN ", ""),
+        (b"1 0 0 /P1 scn ", ""),
+    ],
+)
+def test_b22_each_half_of_a_pattern_selection_is_enough(
+    tmp_path: Path, content: bytes, defined: str
+) -> None:
+    """The colour space and the name are judged apart: either alone ends ``exact``."""
+    doc = pymupdf.open()
+    resources = f"/ColorSpace<</CS {defined}>>" if defined else ""
+    _page(doc, content + _LINE, resources, hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) == "pattern"
+
+
+_TINT: Final = "<</FunctionType 2/Domain[0 1]/N 1>>"
+
+
+@pytest.mark.parametrize(
+    ("defined", "components"),
+    [
+        ("", "1"),  # a device space, named directly
+        ("/DeviceRGB", "1 0 0"),
+        ("[/CalGray<</WhitePoint[1 1 1]>>]", "1"),
+        ("[/CalRGB<</WhitePoint[1 1 1]>>]", "1 0 0"),
+        ("[/Lab<</WhitePoint[1 1 1]>>]", "50 0 0"),
+        ("[/Indexed/DeviceRGB 1<000000ffffff>]", "1"),
+        (f"[/Separation/Spot/DeviceGray {_TINT}]", "1"),
+        (f"[/DeviceN[/a]/DeviceGray {_TINT}]", "1"),
+        ("indirect", "1"),
+    ],
+)
+def test_b22_an_ordinary_colour_space_stays_exact(
+    tmp_path: Path, defined: str, components: str
+) -> None:
+    doc = pymupdf.open()
+    if defined == "indirect":
+        defined = f"{_object(doc, '[/CalGray<</WhitePoint[1 1 1]>>]')} 0 R"
+    space = "/CS" if defined else "/DeviceGray"
+    content = f"{space} cs {components} sc {space} CS {components} SCN ".encode()
+    resources = f"/ColorSpace<</CS {defined}>>" if defined else ""
+    _page(doc, content + b"20 20 50 50 re B", resources, hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) is None
+
+
+def test_b22_an_unknown_colour_space_is_unavailable(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    _page(doc, b"/CS cs " + _LINE, "/ColorSpace<</CS[/Surprise]>>", hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) == "vocabulary"
+
+
+# ------------------------------------------------------------------ operand shapes
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"/X 10 m",
+        b"10 10 /X l",
+        b"/X w",
+        b"[1] w",
+        b"(a) w",
+        b"<</A 1>> w",
+        b"true w",
+        b"1 2 w",
+        b"w",
+        b"/X Q",
+        b"1 S",
+        b"/A /B Do",
+        b"1 /A Do",
+        b"/A 1 gs",
+        b"1 2 Tf",
+        b"[/A] 0 d",
+        b"[[1]] 0 d",
+        b"[(a) /X] TJ",
+        b"/T BDC",
+        b"/T 1 BDC",
+        b"] n",
+        b"[ n",
+        b"1 2 3 4 5 6 7 8 9 sc",
+    ],
+)
+def test_b22_an_operand_of_another_kind_or_number_is_unavailable(
+    tmp_path: Path, content: bytes
+) -> None:
+    doc = pymupdf.open()
+    _page(doc, content + b"\n" + _LINE, hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) in {"vocabulary", "name", "pattern"}
+
+
+def test_b22_every_operator_with_its_own_operands_stays_exact(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    content = (
+        b"q 1 0 0 1 2 3 cm 0.5 w 1 J 1 j 4 M [3 2] 0 d [] 0 d /Perceptual ri 1 i /GS gs "
+        b"0.5 g 0 G 1 0 0 rg 0 0 1 RG 0 0 0 1 k 1 0 0 0 K /DeviceRGB cs 1 0 0 sc 1 0 0 scn "
+        b"/DeviceRGB CS 1 0 0 SC 1 0 0 SCN /T MP /T <</K[1(a)<<>>true null]>> DP "
+        b"/T BMC 10 10 m 20 20 l 30 30 40 40 50 50 c 60 60 70 70 v 80 80 90 90 y h S EMC "
+        b"/T <</MCID 1>> BDC 10 10 20 20 re W n 10 10 20 20 re W* n EMC "
+        b"BT /F1 9 Tf 0 Tc 0 Tw 100 Tz 9 TL 0 Tr 0 Ts 10 10 Td 0 -9 TD 1 0 0 1 9 9 Tm T* "
+        b"(a) Tj <61> Tj [(a)-20<62>] TJ (c) ' 1 2 (d) \" ET "
+        + b" ".join(b"10 10 30 30 re " + paint for paint in (b"s", b"F", b"f*", b"B*", b"b", b"b*"))
+        + b" Q"
+    )
+    _page(doc, content, f"/ExtGState<</GS<</ca 0.5>>>>/Font<</F1 {_HELVETICA}>>", hidden=False)
+    assert _attribution(_reopen(doc, tmp_path)) is None
+
+
+# ------------------------------------------------------------------ QA-B2-3: /UserUnit
+_CROP: Final = (5.0, 7.0, 290.0, 180.0)
+
+
+def _shown(unit: float, rotate: int, x: float, y: float) -> tuple[float, float]:
+    """Default user space to displayed space, computed from the page boxes alone."""
+    x0, y0, x1, y1 = _CROP
+    across, down = unit * (x - x0), unit * (y1 - y)
+    width, height = unit * (x1 - x0), unit * (y1 - y0)
+    return {
+        0: (across, down),
+        90: (height - down, across),
+        180: (width - across, height - down),
+        270: (down, width - across),
+    }[rotate]
+
+
+def _around(unit: float, rotate: int, x0: float, y0: float, x1: float, y1: float) -> list[float]:
+    a, b = _shown(unit, rotate, x0, y0), _shown(unit, rotate, x1, y1)
+    return [min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])]
+
+
+def _turned(tmp_path: Path, unit: float, rotate: int) -> Path:
+    doc = pymupdf.open()
+    form = _form(doc, b"200 30 m 240 60 l S", "")
+    page = _page(
+        doc,
+        b"10 20 m 100 20 l S 250 150 m 280 170 l S /Fm Do BT /F1 10 Tf 100 50 Td (AB) Tj ET",
+        f"/Font<</F1 {_HELVETICA}>>/XObject<</Fm {form} 0 R>>",
+        hidden=False,
+    )
+    appearance = _form(doc, b"", "")
+    stamp = _object(
+        doc,
+        f"<</Type/Annot/Subtype/Stamp/Rect[15 100 60 120]/AP<</N {appearance} 0 R>>>>",
+    )
+    link = _object(
+        doc,
+        "<</Type/Annot/Subtype/Link/Rect[15 150 40 170]/A<</S/URI/URI(http://x.example)>>>>",
+    )
+    doc.xref_set_key(page.xref, "Annots", f"[{stamp} 0 R {link} 0 R]")
+    doc.xref_set_key(page.xref, "CropBox", f"[{' '.join(str(v) for v in _CROP)}]")
+    doc.xref_set_key(page.xref, "Rotate", str(rotate))
+    doc.xref_set_key(page.xref, "UserUnit", str(unit))
+    return _reopen(doc, tmp_path, f"u{unit}r{rotate}.pdf")
+
+
+def _column(path: Path, *names: str) -> list[list[float]]:
+    blob = next(p for p in extract(path).parts if p.kind == "primitives").data
+    table = [name for name, _code in primitives.COLUMNS]
+    _magic, _version, count, *_rest, n_blocks = struct.unpack_from("<4sIIIIII", blob)
+    offset, blocks = 28 + 8 * n_blocks, []
+    for i in range(n_blocks):
+        _raw, size = struct.unpack_from("<II", blob, 28 + 8 * i)
+        blocks.append(zlib.decompress(blob[offset : offset + size]))
+        offset += size
+    columns = [struct.unpack(f"<{count}i", blocks[table.index(name)]) for name in names]
+    return [[value / 100 for value in row] for row in zip(*columns, strict=True)]
+
+
+@pytest.mark.parametrize("unit", [1, 2, 1.5, 0.5])
+@pytest.mark.parametrize("rotate", [0, 90, 180, 270])
+def test_b23_every_geometry_is_where_the_page_shows_it(
+    tmp_path: Path, unit: float, rotate: int
+) -> None:
+    path = _turned(tmp_path, unit, rotate)
+    meta = _meta(path)
+    assert meta["attribution"] == "exact"
+
+    lines = [(10, 20, 100, 20), (250, 150, 280, 170), (200, 30, 240, 60)]
+    drawn = _column(path, "x0", "y0", "x1", "y1")
+    assert len(drawn) == len(lines)
+    for got, (x0, y0, x1, y1) in zip(drawn, lines, strict=True):
+        expected = [*_shown(unit, rotate, x0, y0), *_shown(unit, rotate, x1, y1)]
+        assert got == pytest.approx(expected, abs=0.02)
+    assert meta["xobjects"][0]["box"] == pytest.approx(_around(unit, rotate, 200, 30, 240, 60))
+    assert meta["links"][0]["box"] == pytest.approx(_around(unit, rotate, 15, 150, 40, 170))
+    assert meta["annotations"][0]["box"] == pytest.approx(
+        _around(unit, rotate, 15, 100, 60, 120), abs=0.02
+    )
+    # the text: its displayed box, taken back to default space, is the same on every page
+    plain = _meta(_turned(tmp_path, 1, 0))["lines"][0]["box"]
+    x0, y1 = plain[0] + _CROP[0], _CROP[3] - plain[1]
+    x1, y0 = plain[2] + _CROP[0], _CROP[3] - plain[3]
+    assert x0 == pytest.approx(100, abs=0.5) and y0 < 50 < y1
+    assert meta["lines"][0]["box"] == pytest.approx(_around(unit, rotate, x0, y0, x1, y1), abs=0.05)

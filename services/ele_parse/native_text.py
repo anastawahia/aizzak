@@ -7,7 +7,7 @@ dictionaries alike. Runs ONLY inside the child.
 
 What it does, in order:
 
-* Moves every box and direction through ``page.rotation_matrix``: MuPDF text, like its drawings,
+* Moves every box and direction through ``rotation_matrix(page)``: MuPDF text, like its drawings,
   is in the page's UNROTATED space (probe: a page turned 90 degrees keeps its text boxes).
 * Drops a character drawn twice at the same place with the same code (a producer's fake bold):
   same character, origins at most ``0.3 x size`` apart (FR-VEC-04).
@@ -53,7 +53,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from itertools import pairwise
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 from services.ele_parse import contract
 
@@ -780,9 +780,33 @@ def _cleaned(raw: dict[str, Any], m: Any, result: TextResult) -> list[list[Span]
     return cleaned
 
 
+class Turn(NamedTuple):
+    """A matrix in PDF row vectors, with the attribute names of ``pymupdf.Matrix``."""
+
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+
+
+def rotation_matrix(page: Any) -> Turn:
+    """Unrotated page space (where MuPDF reports drawings and text) to DISPLAYED space. Not
+    ``page.rotation_matrix``: PyMuPDF builds that from the box sizes without ``/UserUnit``, while
+    the coordinates it is applied to and ``page.rect`` are scaled by it."""
+    width, height = float(page.rect.width), float(page.rect.height)
+    turns = {
+        90: Turn(0.0, 1.0, -1.0, 0.0, width, 0.0),
+        180: Turn(-1.0, 0.0, 0.0, -1.0, width, height),
+        270: Turn(0.0, -1.0, 1.0, 0.0, 0.0, height),
+    }
+    return turns.get(int(page.rotation) % 360, Turn(1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+
+
 def from_rawdict(raw: dict[str, Any], matrix: Any, fonts: list[FontInfo]) -> TextResult:
-    """The text of a page: ``raw`` is ``page.get_text("rawdict")``, ``matrix`` the page's
-    ``rotation_matrix`` and ``fonts`` its ``font_infos``."""
+    """The text of a page: ``raw`` is ``page.get_text("rawdict")``, ``matrix`` what
+    ``rotation_matrix(page)`` gives and ``fonts`` its ``font_infos``."""
     m = (
         float(matrix.a),
         float(matrix.b),

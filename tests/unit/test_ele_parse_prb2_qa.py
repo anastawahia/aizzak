@@ -297,21 +297,7 @@ def test_ac3_mupdf_draws_what_the_scan_does_not_count(tmp_path: Path, way: str) 
     assert len(drawn) == (3 if way in ("inherited_soft_mask", "pattern_by_sc") else 2)
 
 
-@pytest.mark.parametrize(
-    "way",
-    [
-        pytest.param(
-            way,
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason=f"{bug}: MuPDF draws what the scan does not count, and the page is "
-                "still called exact",
-            ),
-        )
-        for way, (bug, _build) in sorted(_UNCOUNTED.items())
-    ],
-)
+@pytest.mark.parametrize("way", sorted(_UNCOUNTED))
 def test_ac3_no_exact_for_a_path_the_scan_did_not_count(tmp_path: Path, way: str) -> None:
     doc = pymupdf.open()
     _UNCOUNTED[way][1](doc)
@@ -398,11 +384,6 @@ def _lines_and_rect(tmp_path: Path, rotate: int, unit: int) -> primitives.Table:
     return table
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="QA-B2-3: with /Rotate and /UserUnit paths are shifted or dropped (also on master)",
-)
 @pytest.mark.parametrize("rotate", [90, 180, 270])
 def test_ac3_a_user_unit_scales_a_rotated_page_and_loses_nothing(
     tmp_path: Path, rotate: int

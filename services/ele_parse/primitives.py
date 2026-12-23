@@ -2,7 +2,7 @@
 
 Runs ONLY inside the child. ``get_cdrawings(extended=True)`` returns paths in the page's
 UNROTATED space (a probe on a page turned 90 degrees returned its original points); every point
-is therefore moved through ``page.rotation_matrix`` and cut to the displayed page rectangle
+is therefore moved through ``native_text.rotation_matrix`` and cut to the displayed page rectangle
 (``page.rect``, which is the crop box after the rotation): a primitive wholly outside is dropped,
 a line or rectangle partly outside is cut, and a curve or quad partly outside is kept whole;
 both are flagged ``clipped`` (bit 0). Coordinates leave as hundredths of a point (an integer,
@@ -236,9 +236,8 @@ def _style(path: dict[str, Any]) -> list[Any]:
     ]
 
 
-def _matrix(page: Any) -> tuple[float, float, float, float, float, float]:
-    m = page.rotation_matrix
-    return (float(m.a), float(m.b), float(m.c), float(m.d), float(m.e), float(m.f))
+def _matrix(page: Any) -> Matrix6:
+    return native_text.rotation_matrix(page)
 
 
 def _move(m: tuple[float, float, float, float, float, float], point: Any) -> Point:
@@ -578,7 +577,7 @@ def extract_page(
     table, scan = build(document, page, budget)
     groups = reuse.detect(table, scan if table.attribution == "exact" else None)
     fonts = native_text.font_infos(document, page)
-    text = native_text.from_rawdict(page.get_text("rawdict"), page.rotation_matrix, fonts)
+    text = native_text.from_rawdict(page.get_text("rawdict"), _matrix(page), fonts)
     bundle = encode(table)
     payload: dict[str, Any] = {
         "page_no": number,
