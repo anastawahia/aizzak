@@ -421,7 +421,7 @@ def test_the_patterns_actually_find_something() -> None:
     # does not, so the REFERENCE host's ledger no longer counts it.
     assert len(standing) == 28, sorted(standing)
     assert len(oneshot) == 5, sorted(oneshot)
-    # profiled 6 -> 8 since WireTwin INC-1 S9: `ele-parse` (1 vCPU / 2560m) and `worker-electrical`
+    # profiled 6 -> 8 since WireTwin INC-1 S9: `ele-parse` (2 vCPU / 3g) and `worker-electrical`
     # (1 vCPU / 1g) sit behind profile `electrical`, so the standing ledger does not move.
     assert len(profiled) == 8, sorted(profiled)
     assert _to_bytes("512m") == 512 * 1024**2

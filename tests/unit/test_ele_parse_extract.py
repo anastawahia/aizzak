@@ -17,7 +17,17 @@ from typing import Any
 
 import pymupdf
 import pytest
-from services.ele_parse import child, content_ops, contract, frames, native_text, primitives
+from services.ele_parse import (
+    child,
+    content_ops,
+    contract,
+    frames,
+    membership,
+    native_text,
+    primitives,
+)
+
+from tests.unit.support_ele_parse import extract
 
 FONT = pymupdf.Font("cjk").buffer
 
@@ -44,12 +54,6 @@ def _raw_page(
     doc.update_stream(xref, content, compress=compress)
     page.set_contents(xref)
     return page
-
-
-def extract(path: Path, pages: list[int] | None = None) -> frames.Frame:
-    answer = child.handle({"op": "extract", "path": str(path), "pages": pages or [1]})
-    assert isinstance(answer, bytes), answer
-    return frames.decode(answer)
 
 
 def page_json(frame: frames.Frame, number: int = 1) -> dict[str, Any]:
@@ -227,30 +231,28 @@ def test_ac3_marked_content_membership_is_exact_too(tmp_path: Path) -> None:
 
 def test_ac3_a_count_that_differs_gives_zero_columns_and_unavailable(tmp_path: Path) -> None:
     doc = pymupdf.open()
-    # an inline image: the scan does not tokenise binary data, so it cannot vouch for the count
-    _raw_page(
-        doc,
-        b"/Artifact BMC 0 0 m 10 10 l S EMC "
-        b"q BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q 1 1 m 2 2 l S",
-    )
+    # a pattern space with no pattern: the fill is an operator MuPDF returns no path for
+    _raw_page(doc, b"/Artifact BMC 0 0 m 10 10 l S EMC q /Pattern cs 5 5 9 9 re f Q 1 1 m 2 2 l S")
     frame = extract(_save(doc, tmp_path / "mismatch.pdf"))
     parsed = bundle(frame)
     assert page_json(frame)["attribution"] == "unavailable"
+    assert page_json(frame)["stats"]["unattributed"] == "count"
     assert parsed["n"] == 2 and {r["xobject"] for r in rows(parsed)} == {0} == {
         r["mc"] for r in rows(parsed)
     }
     assert page_json(frame)["xobjects"] == []
 
 
-def test_ac3_the_scan_counts_what_mupdf_returns_or_says_nothing(tmp_path: Path) -> None:
+def test_ac3_the_paints_match_what_mupdf_returns_or_say_nothing(tmp_path: Path) -> None:
     doc = pymupdf.open()
     page = _raw_page(doc, b"0 0 m 5 5 l S 0 0 m 6 6 l S 0 0 10 10 re B")
     scan = content_ops.scan_page(doc, page, content_ops.ScanBudget())
     paths = [p for p in page.get_cdrawings(extended=True) if p.get("type") in primitives.PATH_TYPES]
-    assert scan.paints == len(paths) == 3 and content_ops.trusted(scan, 3)
-    assert not content_ops.trusted(scan, 4)
+    assert scan.paints == len(paths) == 3 and scan.exhausted is None
+    assert membership.trace(page, paths, 100).reason is None
+    assert membership.trace(page, paths[:2], 100).reason == "count"
     tight = content_ops.scan_page(doc, page, content_ops.ScanBudget(max_tokens=3))
-    assert not content_ops.trusted(tight, 3)  # a scan that ran out of budget never matches
+    assert tight.exhausted == "scan_budget"  # a scan that ran out of budget judges the page
 
 
 def test_ac3_the_ids_are_built_from_values_that_do_not_change_between_runs(tmp_path: Path) -> None:
@@ -718,26 +720,27 @@ def test_ac6_the_content_is_measured_in_chunks_without_holding_the_decoded_bytes
 def test_ac6_a_frame_whose_pages_would_pass_the_answer_cap_fails_only_the_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(frames, "MAX_EXTRACT_ANSWER", 300)
     doc = pymupdf.open()
     for _ in range(2):
         doc.new_page(width=300, height=200).draw_line((10, 10), (100, 10))
-    frame_bytes = child.handle(
-        {"op": "extract", "path": str(_save(doc, tmp_path / "cap.pdf")), "pages": [1, 2]}
-    )
-    assert isinstance(frame_bytes, bytes)
-    frame = frames.decode(frame_bytes)
-    assert [(p.page, p.kind) for p in frame.parts][-1][1] == "page_json"
-    assert any(page_json(frame, n).get("failed") == "too_complex" for n in (1, 2))
+    path = _save(doc, tmp_path / "cap.pdf")
+    first = sum(len(p.data) for p in extract(path, [1]).parts)
+    reserved = frames.MAX_HEADER_BYTES + len(frames.MAGIC) + 4
+    monkeypatch.setattr(frames, "MAX_EXTRACT_ANSWER", reserved + first + 100)
+    frame = extract(path, [1, 2])
+    assert "failed" not in page_json(frame, 1)
+    assert page_json(frame, 2) == {"page_no": 2, "failed": "not_attempted"}
 
 
 def test_ac6_a_page_number_past_the_document_is_bad_range(tmp_path: Path) -> None:
     doc = pymupdf.open()
     doc.new_page()
-    answer = child.handle(
-        {"op": "extract", "path": str(_save(doc, tmp_path / "one.pdf")), "pages": [3]}
-    )
+    path = _save(doc, tmp_path / "one.pdf")
+    answer = child.handle({"op": "extract", "path": str(path), "page": 3})
     assert answer == {"ok": False, "code": "bad_range", "detail": "the PDF has 1 pages"}
+    with pytest.raises(contract.ContractError) as raised:
+        extract(path, [3])
+    assert (raised.value.status, raised.value.code) == (422, "bad_range")
 
 
 def test_the_contract_names_every_part_of_the_page_json(tmp_path: Path) -> None:
@@ -749,7 +752,7 @@ def test_the_contract_names_every_part_of_the_page_json(tmp_path: Path) -> None:
     }  # fmt: skip
     assert set(meta["stats"]) == {
         "primitives", "lines", "covered_strokes", "recognize_ms", "extract_ms",
-        "hidden_characters", "garbled_chars", "truncated",
+        "hidden_characters", "garbled_chars", "truncated", "unattributed",
     }  # fmt: skip
     assert meta["bubbles"] == [] and meta["uncovered"] == []  # the line isolator is a later change
     assert contract.SCHEMA_V2 == 2

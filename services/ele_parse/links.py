@@ -9,8 +9,10 @@ Spaces (probes on files with a page turned 90 degrees, saved and reopened): ``ge
 returns the box and the destination point in DISPLAYED space (a link on a 300 x 200 page turned
 90 degrees: box ``(170, 10, 190, 50)`` for the unrotated ``(10, 10, 50, 30)``, destination
 ``(180, 10)`` for ``(10, 20)`` on a target turned the same way), so they are copied as they
-are; an annotation's ``rect`` is in the UNROTATED space and goes through the page's
-``rotation_matrix`` like a drawing does.
+are, ``/UserUnit`` included. An annotation's ``rect`` is the displayed box taken back through
+PyMuPDF's ``derotation_matrix``, the inverse of ``page.rotation_matrix``, so it goes through
+THAT one and not the one drawings take (``native_text.rotation_matrix``): with ``/UserUnit`` the
+two differ, and only PyMuPDF's undoes what PyMuPDF did.
 """
 
 from __future__ import annotations

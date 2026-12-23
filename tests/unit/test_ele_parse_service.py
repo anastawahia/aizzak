@@ -22,7 +22,15 @@ from typing import Any, cast
 
 import pymupdf
 import pytest
-from services.ele_parse import SERVICE_VERSION, app, child, contract, frames, sandbox
+from services.ele_parse import (
+    SERVICE_VERSION,
+    app,
+    child,
+    contract,
+    frames,
+    page_runner,
+    sandbox,
+)
 from services.ele_parse import inspect as ele_inspect
 from services.ele_parse.__main__ import inspect_file, main
 
@@ -227,7 +235,7 @@ def test_rework_s3_a_long_word_never_takes_the_sample_past_its_cap() -> None:
 
 def test_the_service_version_is_2_and_the_pipeline_version_is_unchanged() -> None:
     # INC-2 PR-B: schema 2 operations arrive, so the major version moves (LLD 6.1)
-    assert SERVICE_VERSION == "2.0.0" and PIPELINE_VERSION == "1.3.0"
+    assert SERVICE_VERSION == "2.1.0" and PIPELINE_VERSION == "1.3.0"
 
 
 def test_two_inspections_of_one_file_are_the_same_bytes(tmp_path: Path) -> None:
@@ -340,7 +348,7 @@ def test_the_limits_are_applied_to_the_process_that_applies_them() -> None:
         check=True,
     ).stdout.strip()
     mib = 1024 * 1024
-    assert out == f"({300 * mib}, {300 * mib}) (7, 7) (0, 0) (33, 33)"
+    assert out == f"({300 * mib}, {300 * mib}) (7, 8) (0, 0) (33, 33)"
 
 
 def test_the_child_sets_its_limits_before_it_touches_a_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -698,18 +706,20 @@ def test_render_request_is_validated_by_the_contract() -> None:
 
 def test_the_limits_per_operation_are_the_ones_of_the_design() -> None:
     limits = sandbox.OP_LIMITS
-    assert set(limits) == {"summary", "pages", "extract", "render"}
+    assert set(limits) == {"summary", "pages", "open", "extract", "render"}
     assert (limits["summary"].memory_mb, limits["summary"].page_wall_s) == (1024, 10.0)
     assert (limits["pages"].memory_mb, limits["pages"].range_cap_s) == (1024, 300.0)
     extract = limits["extract"]
-    assert (extract.memory_mb, extract.page_wall_s, extract.range_cap_s) == (1536, 15.0, 300.0)
-    assert extract.nofile == 64 and extract.answer_bytes == 64 * 1024 * 1024
+    assert (limits["open"].memory_mb, limits["open"].page_wall_s) == (1024, 10.0)
+    assert (extract.memory_mb, extract.page_wall_s, extract.range_cap_s) == (1280, 25.0, 300.0)
+    # one page's answer: its JSON (4 MiB) and its bundle (12 MiB) with the frame around them
+    assert extract.nofile == 64 and extract.answer_bytes == 16 * 1024 * 1024 + 256 * 1024 + 8
     render = limits["render"]
     assert (render.memory_mb, render.page_wall_s, render.range_cap_s) == (1024, 30.0, 60.0)
     assert render.answer_bytes == 64 * 1024 * 1024
-    assert extract.timeout_for(8) == 120.0 and extract.timeout_for(1000) == 300.0
+    assert extract.timeout_for(8) == 200.0 and extract.timeout_for(1000) == 300.0
     assert render.timeout_for(2) == 60.0 and render.timeout_for(5) == 60.0
-    assert extract.limits_for(120.0) == sandbox.Limits(1536, 120, 64)
+    assert extract.limits_for(25.0) == sandbox.Limits(1280, 25, 64)
     with pytest.raises(TypeError):
         cast(Any, limits)["x"] = extract  # a read-only mapping
 
@@ -725,21 +735,14 @@ def test_the_child_environment_pins_one_thread_per_numeric_library_and_leaks_not
 
 def test_the_real_child_answers_an_extract_with_a_frame_under_its_limits(tmp_path: Path) -> None:
     pdf = vector_pdf(tmp_path / "v.pdf", pages=2)
-    op = sandbox.OP_LIMITS["extract"]
-    blob = sandbox.run_child_frame(
-        {"op": "extract", "path": str(pdf), "pages": [1, 2]},
-        timeout_s=60,
-        limits=op.limits_for(60),
-        answer_bytes=op.answer_bytes,
-    )
-    frame = frames.decode(blob)
+    frame = frames.decode(page_runner.extract(pdf, [1, 2]))
     assert [(p.page, p.kind) for p in frame.parts] == [
         (1, "page_json"),
         (1, "primitives"),
         (2, "page_json"),
         (2, "primitives"),
     ]
-    assert frame.header["service_version"] == SERVICE_VERSION == "2.0.0"
+    assert frame.header["service_version"] == SERVICE_VERSION == "2.1.0"
     assert json.loads(frame.parts[0].data)["attribution"] == "exact"
 
 
@@ -747,7 +750,7 @@ def test_the_real_extract_child_runs_under_rlimit_as(tmp_path: Path) -> None:
     pdf = vector_pdf(tmp_path / "v.pdf")
     with pytest.raises(contract.ContractError) as raised:
         sandbox.run_child_frame(
-            {"op": "extract", "path": str(pdf), "pages": [1]},
+            {"op": "extract", "path": str(pdf), "page": 1},
             timeout_s=30,
             limits=sandbox.Limits(16, 30),  # far less than the interpreter and PyMuPDF need
         )
@@ -818,7 +821,7 @@ def test_health_lists_the_schemas_and_no_recogniser_yet(server: Any) -> None:
     conn.request("GET", "/health")
     body = json.loads(conn.getresponse().read())
     assert body["schema"] == 1 and body["schemas"] == [1, 2]
-    assert body["recognizer"] is None and body["service_version"] == "2.0.0"
+    assert body["recognizer"] is None and body["service_version"] == "2.1.0"
     assert app.recognizer_status() is None
 
 

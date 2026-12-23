@@ -2,7 +2,7 @@
 
 Runs ONLY inside the child. ``get_cdrawings(extended=True)`` returns paths in the page's
 UNROTATED space (a probe on a page turned 90 degrees returned its original points); every point
-is therefore moved through ``page.rotation_matrix`` and cut to the displayed page rectangle
+is therefore moved through ``native_text.rotation_matrix`` and cut to the displayed page rectangle
 (``page.rect``, which is the crop box after the rotation): a primitive wholly outside is dropped,
 a line or rectangle partly outside is cut, and a curve or quad partly outside is kept whole;
 both are flagged ``clipped`` (bit 0). Coordinates leave as hundredths of a point (an integer,
@@ -45,7 +45,8 @@ promise a width, so the code does):
 * ``flags``: bit 0 clipped (1), bit 1 fill (2), bit 2 stroke (4), bit 3 even-odd (8), bit 4 member
   of a reused group (16).
 * ``xobject`` and ``mc`` index the ``groups`` table (0 = none); both are 0 on every row, and the
-  page JSON says ``attribution: "unavailable"``, when the scan could not vouch for the membership.
+  page JSON says ``attribution: "unavailable"``, when the membership is not known
+  (``stats.unattributed`` says why, ``membership.trace``).
 
 Tables: ``styles`` (one row per distinct style, ``[width, stroke, fill, dash, cap, join,
 opacity]``: ``width`` the line width in points rounded to 4 decimals, 0.0 when the path is not
@@ -79,7 +80,7 @@ from array import array
 from dataclasses import dataclass, field
 from typing import Any, Final
 
-from services.ele_parse import content_ops, contract, frames, links, native_text, reuse
+from services.ele_parse import content_ops, contract, frames, links, membership, native_text, reuse
 from services.ele_parse.contract import (
     FLAG_CLIPPED,
     FLAG_EVEN_ODD,
@@ -192,6 +193,7 @@ class Table:
     layers: Interned = field(default_factory=lambda: Interned([""]))
     groups: list[list[str]] = field(default_factory=lambda: [["", ""]])
     attribution: str = "unavailable"
+    unattributed: str | None = membership.COUNT  # why, when it is ``unavailable``
     styles_seen: dict[Any, int] = field(default_factory=dict)  # raw path style -> its row
     layers_seen: dict[str, int] = field(default_factory=dict)  # raw layer name -> its row
     pushers: tuple[Any, ...] = field(init=False)  # the ``append`` of each column, in order
@@ -234,9 +236,8 @@ def _style(path: dict[str, Any]) -> list[Any]:
     ]
 
 
-def _matrix(page: Any) -> tuple[float, float, float, float, float, float]:
-    m = page.rotation_matrix
-    return (float(m.a), float(m.b), float(m.c), float(m.d), float(m.e), float(m.f))
+def _matrix(page: Any) -> Matrix6:
+    return native_text.rotation_matrix(page)
 
 
 def _move(m: tuple[float, float, float, float, float, float], point: Any) -> Point:
@@ -379,11 +380,12 @@ def _hundredths(value: float) -> tuple[int, bool]:
 
 @dataclass(frozen=True, slots=True)
 class _View:
-    """The page as the primitives see it: the rotation, the displayed rectangle, the scan."""
+    """The page as the primitives see it: the rotation, the displayed rectangle, the membership
+    (``None`` when it is not known)."""
 
     matrix: Matrix6
     box: Box
-    scan: content_ops.Scan | None
+    member: membership.Membership | None
 
 
 _PathValues = tuple[int, int, int, int, int, int]  # seq, style, layer, xobject, mc, flags
@@ -451,8 +453,8 @@ def _emit(table: Table, path: dict[str, Any], index: int, view: _View) -> None:
         int(path.get("seqno", 0)),
         _style_index(table, path),
         _layer_index(table, path.get("layer")),
-        view.scan.x[index] if view.scan else 0,
-        view.scan.m[index] if view.scan else 0,
+        view.member.x[index] if view.member else 0,
+        view.member.m[index] if view.member else 0,
         flags,
     )
     items = path.get("items", ())
@@ -468,7 +470,7 @@ def _emit(table: Table, path: dict[str, Any], index: int, view: _View) -> None:
         _push(table, _closed_marker(values, len(items), bounds), index)
 
 
-def build(document: Any, page: Any, budget: ExtractBudget) -> tuple[Table, content_ops.Scan]:
+def build(document: Any, page: Any, budget: ExtractBudget) -> tuple[Table, membership.Membership]:
     """The page's primitives. ``TooComplex`` BEFORE MuPDF draws when the page's decoded content,
     its path elements or the work of reading them are past the budget (any budget that ran out,
     or a stream that could not be measured, counts: the check fails closed); also after, when
@@ -486,22 +488,21 @@ def build(document: Any, page: Any, budget: ExtractBudget) -> tuple[Table, conte
         raise TooComplex("elements")
     if any(len(p.get("items", ())) > budget.max_path_items for p in paths):
         raise TooComplex("path_items")
-    exact = content_ops.trusted(scan, len(paths))
+    member = membership.trace(page, paths, 2 * budget.scan.max_elements)
+    exact = member.reason is None
     rect = page.rect
     view = _View(
         _matrix(page),
         (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)),
-        scan if exact else None,
+        member if exact else None,
     )
-    table = Table()
+    table = Table(unattributed=member.reason)
     for index, path in enumerate(paths):
         _emit(table, path, index, view)
     if exact:
         table.attribution = "exact"
-        table.groups = [list(group) for group in scan.groups]
-        if len(table.groups) > MAX_TABLE:
-            raise TooComplex("table")
-    return table, scan
+        table.groups = [list(group) for group in member.groups]
+    return table, member
 
 
 def _packed(table: Table, name: str, code: str) -> bytes:
@@ -533,7 +534,7 @@ def encode(table: Table) -> bytes:
     return head + sizes + b"".join(packed)
 
 
-def _xobjects(table: Table, scan: content_ops.Scan) -> list[dict[str, Any]]:
+def _xobjects(table: Table, member: membership.Membership) -> list[dict[str, Any]]:
     """The Form XObjects the page invoked, with the box of what they drew (control points of
     curves and quads included) and how often they were invoked; empty when the membership is not
     known."""
@@ -554,9 +555,9 @@ def _xobjects(table: Table, scan: content_ops.Scan) -> list[dict[str, Any]]:
             "g": group,
             "name": path,
             "box": [v / HUNDREDTHS for v in boxes[group]] if group in boxes else None,
-            "uses": scan.uses.get(group, 0),
+            "uses": member.uses.get(group, 0),
         }
-        for group, (kind, path) in enumerate(scan.groups)
+        for group, (kind, path) in enumerate(member.groups)
         if kind == "x"
     ]
 
@@ -572,10 +573,10 @@ def extract_page(
     page is past a bound; the caller turns that into the page's verdict."""
     started = time.monotonic()
     page = document[number - 1]
-    table, scan = build(document, page, budget)
-    groups = reuse.detect(table, scan if table.attribution == "exact" else None)
+    table, member = build(document, page, budget)
+    groups = reuse.detect(table, member if table.attribution == "exact" else None)
     fonts = native_text.font_infos(document, page)
-    text = native_text.from_rawdict(page.get_text("rawdict"), page.rotation_matrix, fonts)
+    text = native_text.from_rawdict(page.get_text("rawdict"), _matrix(page), fonts)
     bundle = encode(table)
     payload: dict[str, Any] = {
         "page_no": number,
@@ -592,11 +593,12 @@ def extract_page(
         "fonts": text.fonts,
         "links": links.page_links(document, page),
         "outline": links.outline(document) if outline else [],
-        "xobjects": _xobjects(table, scan),
+        "xobjects": _xobjects(table, member),
         "groups": groups,
         "annotations": links.page_annotations(page),
         "stats": {
             "primitives": table.count,
+            "unattributed": table.unattributed,
             "lines": len(text.lines),
             "covered_strokes": 0.0,
             "recognize_ms": 0,
@@ -612,10 +614,3 @@ def extract_page(
     if len(bundle) > frames.MAX_PRIMITIVES_BYTES:
         raise TooComplex("primitives")
     return body, bundle
-
-
-def failed_page(number: int, verdict: str = contract.TOO_COMPLEX) -> bytes:
-    """The page JSON of a page that was judged and not read (LLD 3.1.1): the verdict alone, no
-    reason a file could shape. ``too_complex`` is a bound of LLD 3.1.6; ``parse_error`` is a page
-    MuPDF or the extraction itself could not read, so that it does not fail its neighbours."""
-    return _json_bytes({"page_no": number, "failed": verdict})

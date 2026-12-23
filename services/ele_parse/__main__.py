@@ -6,21 +6,24 @@ tool and the pinned test files are built from it, and the owner's samples are in
 on a throwaway container with no network (INC1 section 1.4).
 
 ``extract <file.pdf> --pages 1-8 --out DIR`` and ``render <file.pdf> --page N --levels 0,1 --out
-DIR`` run the schema-2 operations the same way (the limited child, the frame checked) and write
-what they return into DIR: one file per part (``p3.json``, ``p3.epp1``, ``L0/r000c000.png``) and
-``frame.json``, the frame header. They too work off the stack.
+DIR`` run the schema-2 operations the same way as the service (limited children -- ``extract``
+one per page -- and the frame checked) and write what they return into DIR: one file per part
+(``p3.json``, ``p3.epp1``, ``L0/r000c000.png``) and ``frame.json``, the frame header. They too work
+off the stack.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
-from services.ele_parse import contract, frames, sandbox
+from services.ele_parse import contract, frames, page_runner, sandbox
 from services.ele_parse.app import Config, make_server
 from services.ele_parse.contract import ContractError
 
@@ -134,37 +137,53 @@ def _page_argument(text: str) -> int:
 
 
 def _write_part(out: Path, name: str, data: bytes) -> None:
-    """Write one part under ``out``. Every directory of its name below ``out`` is checked before
-    it is entered, and the file is opened without following a link: a symbolic link anywhere
-    in the way is refused, never followed (``out`` itself is the operator's choice)."""
+    """Write one part under ``out``. Each directory of its name below ``out`` is created and
+    opened relative to the descriptor of its parent, without following a link, and the file is
+    opened in the last one the same way: a symbolic link anywhere in the way, even one put there
+    while this runs, is refused, never followed (``out`` itself is the operator's choice)."""
     segments = name.split("/")
     if not name or name.startswith("/") or any(part in ("", ".", "..") for part in segments):
         raise OSError("a part name is not a plain relative path")
-    directory = out
-    for segment in segments[:-1]:
-        directory = directory / segment
-        if directory.is_symlink():
-            raise OSError("a directory under the output is a symbolic link")
-        directory.mkdir(exist_ok=True)
-    descriptor = os.open(
-        directory / segments[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644
-    )
-    with os.fdopen(descriptor, "wb") as handle:
-        handle.write(data)
+    directory = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for segment in segments[:-1]:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(segment, dir_fd=directory)
+            below = os.open(segment, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = below
+        descriptor = os.open(
+            segments[-1],
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=directory,
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+    finally:
+        os.close(directory)
 
 
 def _run_frame_command(op: str, request: dict[str, object], units: int, out: Path) -> int:
-    """Run ``op`` for the local file in ``request`` and write the parts into ``out``."""
-    limits = sandbox.OP_LIMITS[op]
-    timeout_s = limits.timeout_for(units)
+    """Run ``op`` for the local file in ``request`` and write the parts into ``out``.
+    ``extract`` runs as the service runs it, one child per page (``page_runner``); ``units`` is
+    the number of pages or levels asked for."""
     try:
-        blob = sandbox.run_child_frame(
-            request,
-            timeout_s=timeout_s,
-            limits=limits.limits_for(timeout_s),
-            answer_bytes=limits.answer_bytes,
-        )
-        frame = frames.decode(blob, max_bytes=limits.answer_bytes, op=op)
+        if op == "extract":
+            pages = cast("list[int]", request["pages"])
+            blob = page_runner.extract(Path(str(request["path"])), pages)
+            answer_bytes = frames.MAX_EXTRACT_ANSWER
+        else:
+            limits = sandbox.OP_LIMITS[op]
+            timeout_s = limits.timeout_for(units)
+            blob = sandbox.run_child_frame(
+                request,
+                timeout_s=timeout_s,
+                limits=limits.limits_for(timeout_s),
+                answer_bytes=limits.answer_bytes,
+            )
+            answer_bytes = limits.answer_bytes
+        frame = frames.decode(blob, max_bytes=answer_bytes, op=op)
         if any(part.name == "frame.json" for part in frame.parts):
             raise frames.FrameError("a part is named like the header file")
         out.mkdir(parents=True, exist_ok=True)
@@ -221,6 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         sys.stdout.write(json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n")
         return 0
+    sandbox.forbid_dumping()  # a child of the same user must not reach the server's pipes
     server = make_server(config)
     try:
         server.serve_forever()

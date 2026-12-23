@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 import yaml
+from services.ele_parse import sandbox
 
 _ROOT = Path(__file__).resolve().parents[2]
 _COMPOSE = _ROOT / "docker-compose.yml"
@@ -143,6 +144,31 @@ def test_ele_parse_has_cpu_memory_and_process_limits(parser: dict[str, Any]) -> 
     assert isinstance(limits["pids"], int) and 0 < limits["pids"] <= 128
     # The service-level key is not used next to `deploy.resources.limits` (Compose 5 refuses it).
     assert "pids_limit" not in parser
+
+
+def _default(expression: object) -> str:
+    """The fallback of a ``${KEY:-fallback}`` interpolation: what runs when nothing is set."""
+    match = re.fullmatch(r"\$\{[A-Z_]+:-([^}]+)\}", str(expression))
+    assert match, expression
+    return match[1]
+
+
+def test_ele_parse_memory_holds_every_child_at_its_address_space_limit(
+    parser: dict[str, Any],
+) -> None:
+    """A child must meet ``RLIMIT_AS`` before the container meets its own ceiling: otherwise
+    the kernel's OOM killer may take a healthy sibling. 512 MiB is left for the server."""
+    server_mib = 512
+    children = int(_default(parser["environment"]["ELE_PARSE_MAX_CHILDREN"]))
+    memory = _default(parser["deploy"]["resources"]["limits"]["memory"])
+    ceiling_mib = int(memory[:-1]) * {"m": 1, "g": 1024}[memory[-1]]
+    assert children * sandbox.OP_LIMITS["extract"].memory_mb + server_mib <= ceiling_mib
+
+
+def test_ele_parse_has_a_cpu_for_every_child(parser: dict[str, Any]) -> None:
+    """Two pages at the limits on one CPU take twice the wall time each (design S-9)."""
+    children = int(_default(parser["environment"]["ELE_PARSE_MAX_CHILDREN"]))
+    assert float(_default(parser["deploy"]["resources"]["limits"]["cpus"])) >= children
 
 
 def test_ele_parse_has_a_healthcheck_and_the_child_limits_are_named(

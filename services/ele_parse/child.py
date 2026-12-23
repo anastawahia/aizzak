@@ -7,12 +7,13 @@ hostile PDF does is bounded to this process.
 Schema-2 operations (``extract``, ``render``) answer with a BINARY frame (``frames.py``) instead,
 written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
 
-Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile`` (the limits it applies to itself
-first). Request: ``{"op": "summary", "path": ...}`` or ``{"op": "pages", "path": ..., "first": n,
-"last": m, "token_sample": k}``, ``{"op": "extract", "path": ..., "pages": [n, ...]}`` or
-``{"op": "render", "path": ..., "page": n, "levels": [...]}``. (The request of ``extract`` will
-also carry ``recognize`` and ``options`` once the recogniser exists, ``PR-C``; the parent
-validates them today and does not pass them on.) Answer: ``{"ok": true, "result": ...}`` or
+Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile``, ``--nproc`` (the limits it applies
+to itself first). Request: ``{"op": "open", "path": ...}``, ``{"op": "summary", "path": ...}``,
+``{"op": "pages", "path": ..., "first": n, "last": m, "token_sample": k}``, ``{"op": "extract",
+"path": ..., "page": n, "outline": bool}`` (ONE page, ``page_runner.py``) or ``{"op": "render",
+"path": ..., "page": n, "levels": [...]}``. (The request of ``extract`` will also carry
+``recognize`` and ``options`` once the recogniser exists, ``PR-C``; the parent validates them
+today and does not pass them on.) Answer: ``{"ok": true, "result": ...}`` or
 ``{"ok": false, "code": not_pdf|corrupt|encrypted|bad_range, "detail": ...}``. Exit code 3 is
 "out of memory"; anything else unexpected is exit 4 with only the exception type on stderr (a
 PDF's text never reaches a log).
@@ -24,7 +25,6 @@ import argparse
 import importlib
 import json
 import os
-import re
 import signal
 import sys
 from collections.abc import Callable, Sequence
@@ -32,48 +32,35 @@ from pathlib import Path
 from typing import Any, Final
 
 from services.ele_parse import SERVICE_VERSION, contract, frames, primitives, sandbox
+from services.ele_parse.contract import is_allocation_failure
 
 EXIT_MEMORY = 3
 EXIT_FAILED = 4
 
 
 def _extract(document: Any, request: dict[str, Any]) -> bytes:
-    """The frame of ``extract``: for each page, its page JSON and its primitive bundle; a page
-    past a bound of LLD 3.1.6 comes back as a page JSON that says so, a page that could not be
-    read at all as one that says ``parse_error``, and their neighbours are unaffected. A
-    memory failure is not a verdict on a page: it ends the request (507)."""
+    """The frame of ``extract`` for ONE page: its page JSON and its primitive bundle, or, for a
+    page past a bound of LLD 3.1.6, a page JSON that says ``too_complex``. Anything else that goes
+    wrong ends this child (exit 3 for memory, 4 otherwise), and the parent gives that page its
+    verdict (``page_runner.page_parts``); the neighbours run in children of their own."""
+    number = int(request["page"])
     count = int(document.page_count)
-    numbers = [int(n) for n in request["pages"]]
-    if not numbers or numbers[0] < 1:
+    if number < 1:
         raise contract.ContractError(422, contract.BAD_RANGE, "a page is an integer from 1")
-    if numbers[-1] > count:
+    if number > count:
         raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
-    budget = primitives.ExtractBudget()
-    parts: list[frames.Part] = []
-    # the frame is the header, its magic and length, and the parts: reserve all but the parts
-    room = frames.MAX_EXTRACT_ANSWER - frames.MAX_HEADER_BYTES - len(frames.MAGIC) - 4
-    for position, number in enumerate(numbers):
-        verdict = contract.TOO_COMPLEX
-        try:
-            body, bundle = primitives.extract_page(document, number, budget, outline=position == 0)
-            if len(body) + len(bundle) > room:
-                raise primitives.TooComplex("answer")
-        except primitives.TooComplex:
-            pass
-        except MemoryError:
-            raise
-        except Exception as exc:
-            if is_allocation_failure(exc):
-                raise
-            verdict = contract.PARSE_ERROR
-        else:
-            room -= len(body) + len(bundle)
-            parts.append(frames.Part(number, "page_json", f"p{number}.json", body))
-            parts.append(frames.Part(number, "primitives", f"p{number}.epp1", bundle))
-            continue
-        failed = primitives.failed_page(number, verdict)
-        room -= len(failed)
-        parts.append(frames.Part(number, "page_json", f"p{number}.json", failed))
+    try:
+        body, bundle = primitives.extract_page(
+            document, number, primitives.ExtractBudget(), outline=bool(request.get("outline"))
+        )
+    except primitives.TooComplex:
+        failed = contract.failed_page(number, contract.TOO_COMPLEX)
+        parts = [frames.Part(number, "page_json", f"p{number}.json", failed)]
+    else:
+        parts = [
+            frames.Part(number, "page_json", f"p{number}.json", body),
+            frames.Part(number, "primitives", f"p{number}.epp1", bundle),
+        ]
     return frames.encode("extract", parts, SERVICE_VERSION)
 
 
@@ -90,6 +77,11 @@ def _render(document: Any, request: dict[str, Any]) -> bytes:
     return frames.encode("render", parts, SERVICE_VERSION, extra)
 
 
+def _open(document: Any, _request: dict[str, Any]) -> dict[str, Any]:
+    """That the file opens, and how many pages it has; no page is touched."""
+    return {"ok": True, "result": {"page_count": int(document.page_count)}}
+
+
 def _summary(document: Any, request: dict[str, Any]) -> dict[str, Any]:
     inspect = importlib.import_module("services.ele_parse.inspect")
     return {"ok": True, "result": inspect.summarize(document)}
@@ -104,6 +96,7 @@ def _pages(document: Any, request: dict[str, Any]) -> dict[str, Any]:
 
 
 _OPERATIONS: Final[dict[str, Callable[[Any, dict[str, Any]], dict[str, Any] | bytes]]] = {
+    "open": _open,
     "summary": _summary,
     "pages": _pages,
     "extract": _extract,
@@ -150,51 +143,15 @@ def _write_answer(fd: int, answer: dict[str, Any] | bytes) -> None:
         view = view[os.write(fd, view) :]
 
 
-_ALLOCATION_FAILURE = re.compile(
-    r"\b(?:malloc|calloc|realloc|alloc)\b.*\bfailed\b|out of memory", re.I
-)
-
-
-_MAX_CAUSES: Final = 16
-
-
-def _carries_message(exc: BaseException) -> bool:
-    """Whether ``exc`` is of a kind that reports an allocation failure by text: a
-    ``RuntimeError`` or ``SystemError`` (what C extensions raise) or any PyMuPDF
-    ``FzErrorBase`` (``FzErrorSystem`` is one; it is an ``Exception``, not a ``RuntimeError``)."""
-    return isinstance(exc, RuntimeError | SystemError) or any(
-        cls.__name__ == "FzErrorBase" for cls in type(exc).__mro__
-    )
-
-
-def is_allocation_failure(exc: BaseException) -> bool:
-    """Whether ``exc`` is "out of memory": a ``MemoryError`` anywhere along its ``__cause__`` /
-    ``__context__`` chain (a ``SystemError`` raised from one carries it there), or an error of
-    MuPDF or of a C extension whose text says an allocation failed (the address-space limit
-    refuses ``realloc``; MuPDF writes ``code=2: realloc (N bytes) failed``)."""
-    pending: list[BaseException] = [exc]
-    seen: set[int] = set()
-    while pending and len(seen) < _MAX_CAUSES:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, MemoryError):
-            return True
-        if _carries_message(current) and _ALLOCATION_FAILURE.search(str(current)):
-            return True
-        pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
-    return False
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ele-parse-child")
     parser.add_argument("--memory-mb", type=int, required=True)
     parser.add_argument("--cpu-seconds", type=int, required=True)
     parser.add_argument("--nofile", type=int, default=64)
+    parser.add_argument("--nproc", type=int, default=0)
     args = parser.parse_args(argv)
     # The limits come first: nothing below touches a PDF or imports PyMuPDF before they hold.
-    sandbox.apply_limits(sandbox.Limits(args.memory_mb, args.cpu_seconds, args.nofile))
+    sandbox.apply_limits(sandbox.Limits(args.memory_mb, args.cpu_seconds, args.nofile, args.nproc))
     # A write to a regular file would raise SIGXFSZ under RLIMIT_FSIZE=0 and kill us; make it
     # an ordinary error instead. Nothing here writes a file anyway (no bytecode, read-only fs).
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
