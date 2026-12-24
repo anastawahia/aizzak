@@ -14,8 +14,10 @@ they return into DIR: one file per part (``p3.json``, ``p3.epp1``, ``L0/r000c000
 Every mode first checks that a child can lock itself (``sandbox.require_lock``). Exit code 78
 when it cannot, or when the check itself could not be carried out (the line says which): nothing
 is served and no file is read; 78 too for a setting outside its range. 65 when ``models.json`` of
-the models directory is wrong (``models.py``); no ``models.json`` is not a fault. 2 stays "the
-file is refused".
+the models directory is wrong (``models.py``); no ``models.json`` is not a fault. With models,
+serving also builds their sessions in one locked child first (``sandbox.require_engine``): 65
+when a model or character list does not fit, 78 when that could not be checked or a library is
+missing. 2 stays "the file is refused".
 """
 
 from __future__ import annotations
@@ -323,13 +325,29 @@ def _inspect_command(pdf: Path, config: Config) -> int:
     return 0
 
 
+def _require_engine(config: Config) -> None:
+    """With models installed, one locked child must build their sessions."""
+    found = models.verify(config.models_dir)
+    if found is not None:
+        sandbox.require_engine(
+            config.models_dir,
+            threads=config.ocr_threads,
+            detector=found.detector is not None,
+            memory_mb=config.ocr_memory_mb,
+        )
+
+
 def _serve(config: Config) -> int:
     sandbox.forbid_dumping()  # a child of the same user must not reach the server's pipes
     try:
+        _require_engine(config)  # before the port opens
         server = make_server(config)
     except models.ModelsError as exc:
         sys.stderr.write(f"ele-parse {SERVICE_VERSION}: bad models: {exc}\n")
         return EXIT_BAD_MODELS
+    except sandbox.EngineUnchecked as exc:
+        sys.stderr.write(f"ele-parse {SERVICE_VERSION}: could not check the recogniser: {exc}\n")
+        return EXIT_NOT_LOCKED
     try:
         server.serve_forever()
     finally:

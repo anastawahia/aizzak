@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from typing import Any, Final
 
@@ -59,6 +59,9 @@ _LYING: Final = 1.25
 _MARK_REACH: Final = 0.6  # times the line's height
 _CLEARANCE: Final = 0.5  # times the glyph's height, for a lone glyph
 _SMALL_RECT: Final = 3.0  # times line_height_max: the sides of a box around a lone glyph
+_INSIDE_PT: Final = 0.1  # how far a contained line may reach past the one that holds it
+# the containers one line is compared with, so that a pile of lines stays linear
+_MAX_HOLDERS: Final = 256
 
 Box = tuple[float, float, float, float]
 Array = np.ndarray[Any, Any]
@@ -940,6 +943,47 @@ def _disjoint(lines: list[TextLine]) -> list[TextLine]:
     return found
 
 
+def _merge_contained(lines: list[TextLine], cell: float) -> list[TextLine]:
+    """A line whose box lies in the box of another line of the same angle is part of it (the
+    inner contour of a filled ``0`` or ``O``): its primitives go to the holder. The order of
+    ``lines`` is kept; of two equal boxes the earlier line holds."""
+
+    def area(box: Box) -> float:
+        return (box[2] - box[0]) * (box[3] - box[1])
+
+    holders: dict[tuple[int, int, int], list[int]] = {}
+    prims: dict[int, list[int]] = {}
+    for index in sorted(range(len(lines)), key=lambda i: (-area(lines[i].box), i)):
+        line = lines[index]
+        x0, y0, x1, y1 = line.box
+        # a holder covers this line's corner, so it is filed under the corner's cell
+        corner = (line.angle, math.floor(x0 / cell), math.floor(y0 / cell))
+        for other in holders.get(corner, [])[:_MAX_HOLDERS]:
+            a0, b0, a1, b1 = lines[other].box
+            if (
+                x0 >= a0 - _INSIDE_PT
+                and y0 >= b0 - _INSIDE_PT
+                and x1 <= a1 + _INSIDE_PT
+                and y1 <= b1 + _INSIDE_PT
+            ):
+                prims[other].extend(line.prims)
+                break
+        else:
+            prims[index] = list(line.prims)
+            columns = range(
+                math.floor((x0 - _INSIDE_PT) / cell), math.floor((x1 + _INSIDE_PT) / cell) + 1
+            )
+            rows = range(
+                math.floor((y0 - _INSIDE_PT) / cell), math.floor((y1 + _INSIDE_PT) / cell) + 1
+            )
+            for column in columns:
+                for row in rows:
+                    holders.setdefault((line.angle, column, row), []).append(index)
+    return [
+        replace(line, prims=tuple(sorted(prims[i]))) for i, line in enumerate(lines) if i in prims
+    ]
+
+
 def _uncovered(strokes: _Strokes, options: LineOptions) -> list[Region]:
     """Step 11: cells of 24 pt with many strokes outside every line, neighbours merged."""
     if not strokes.count:
@@ -1051,7 +1095,8 @@ def _isolate(page: _Page, options: LineOptions) -> tuple[list[TextLine], Array]:
     lines = _rejoin(lines, glyphs, options)
     lines += _lone(page, glyphs, group, free, options)
     prims_of = _prims_of(strokes, group, count)
-    text = _disjoint([t for line in lines for t in _text_lines(line, glyphs, options, prims_of)])
+    apart = _disjoint([t for line in lines for t in _text_lines(line, glyphs, options, prims_of)])
+    text = _merge_contained(apart, options.line_height_max)
     used = np.zeros(int(strokes.prim.max()) + 1, dtype=bool)
     used[[p for line in text for p in line.prims]] = True
     return text, used[strokes.prim]

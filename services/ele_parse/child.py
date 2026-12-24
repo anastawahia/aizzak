@@ -14,7 +14,9 @@ written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
 Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile``, ``--threads`` (the limits it
 applies to itself first; without ``--threads`` it can start none). Request: ``{"op": "lock"}``
 (the server's check at start: lock, prove it, answer;
-a step that fails is answered ``not_locked`` with its name), ``{"op": "open", "path": ...}``,
+a step that fails is answered ``not_locked`` with its name), ``{"op": "engine", "models_dir":
+..., "ocr_threads": n, "detector": bool}`` (the other check at start, with ``--threads``: the
+sessions are built under the lock), ``{"op": "open", "path": ...}``,
 ``{"op": "summary", "path": ...}``, ``{"op": "pages", "path": ..., "first": n, "last": m,
 "token_sample": k}``, ``{"op": "extract", "path": ..., "page": n, "outline": bool}`` (ONE page,
 ``page_runner.py``) or ``{"op": "render", "path": ..., "page": n, "levels": [...]}``. ``extract``
@@ -43,6 +45,7 @@ from services.ele_parse import (
     contract,
     frames,
     lockdown,
+    models,
     primitives,
     sandbox,
 )
@@ -204,6 +207,33 @@ def _check_lock(request: dict[str, Any], *, threads: bool) -> dict[str, Any]:
         return {"ok": False, "code": sandbox.NOT_LOCKED, "detail": lockdown.describe(exc)}
 
 
+def _check_engine(request: dict[str, Any]) -> dict[str, Any]:
+    """The answer to op ``engine``, the server's check at start: lock, build the sessions, seal.
+    No PDF is opened. A model or list that does not fit is ``bad_engine``; a library that cannot
+    be imported ``no_engine``. Anything else ends this child, as for a page."""
+    directory = Path(str(request["models_dir"]))
+    try:
+        lockdown.lock(None, threads=True, models_dir=directory)
+        recognize = importlib.import_module("services.ele_parse.recognize")
+        recognize.load(directory, int(request["ocr_threads"]), detector=bool(request["detector"]))
+        lockdown.seal()
+    except lockdown.LockError as exc:
+        return {"ok": False, "code": sandbox.NOT_LOCKED, "detail": lockdown.describe(exc)}
+    except models.ModelsError as exc:
+        return {"ok": False, "code": sandbox.BAD_ENGINE, "detail": str(exc)}
+    except ImportError as exc:
+        detail = f"cannot import {exc.name or 'a library of the recogniser'}"
+        return {"ok": False, "code": sandbox.NO_ENGINE, "detail": detail}
+    except Exception as exc:
+        # ONNX Runtime's own refusal of the bytes of a model (their hash did match)
+        refused = type(exc).__module__.partition(".")[0] == "onnxruntime"
+        if is_allocation_failure(exc) or not refused:
+            raise
+        detail = f"onnxruntime refuses a model ({type(exc).__name__})"
+        return {"ok": False, "code": sandbox.BAD_ENGINE, "detail": detail}
+    return {"ok": True}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ele-parse-child")
     parser.add_argument("--memory-mb", type=int, required=True)
@@ -225,9 +255,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         answer: dict[str, Any] | bytes
         if request.get("op") == "lock":
             answer = _check_lock(request, threads=args.threads)
+        elif request.get("op") == "engine":
+            answer = _check_engine(request)
         else:
-            models = _models_dir(request) if args.threads else {}
-            lockdown.lock(_request_file(request), threads=args.threads, **models)
+            readable = _models_dir(request) if args.threads else {}
+            lockdown.lock(_request_file(request), threads=args.threads, **readable)
             engine = None
             if args.threads:
                 engine = _load_engine(request)

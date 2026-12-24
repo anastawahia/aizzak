@@ -489,3 +489,57 @@ def test_lines_and_numpy_are_loaded_by_nothing_yet() -> None:
         check=True,
     )
     assert done.stdout.split() == ["False", "False"]
+
+
+# ---------------------------------------------------- a filled outline and its hole (design 3.9)
+def _filled_o(page: Any, origin: tuple[float, float], angle: int = 0) -> None:
+    """A filled ``O``: one path of two closed contours, the inner one the hole, at ``origin`` as
+    ``_text`` places a character."""
+    shape = page.new_shape()
+    for margin in (0.0, 1.4):
+        low, right, bottom = margin, _W - margin, _H - margin
+        corners = [(low, low), (right, low), (right, bottom), (low, bottom), (low, low)]
+        points = [_at(origin, u, v, angle) for u, v in corners]
+        for a, b in pairwise(points):
+            shape.draw_line(a, b)
+    shape.finish(color=None, fill=(0, 0, 0), even_odd=True)
+    shape.commit()
+
+
+@pytest.mark.parametrize("angle", [0, 90])
+def test_the_hole_of_a_filled_character_is_no_line_of_its_own(angle: int) -> None:
+    origin = (100.0, 200.0)
+
+    def draw(page: Any) -> None:
+        _text(page, origin, "X1", angle)
+        _filled_o(page, _at(origin, 2 * _PITCH, 0.0, angle), angle)
+
+    found, table = _read(draw)
+    (line,) = found.lines
+    assert line.angle == angle and line.prims == tuple(range(table.count))
+    assert found.covered == 1.0
+
+
+def test_a_filled_character_alone_is_one_line_with_its_hole() -> None:
+    found, table = _read(lambda page: _filled_o(page, (100, 100)))
+    (line,) = found.lines
+    assert line.prims == tuple(range(table.count))
+    assert line.box == pytest.approx((100, 100, 100 + _W, 100 + _H), abs=0.1)
+
+
+def test_only_a_line_of_the_same_angle_takes_a_contained_one() -> None:
+    def line(angle: int, box: lines.Box, prim: int) -> lines.TextLine:
+        return lines.TextLine(angle, box, 8.0, (prim,), (box,))
+
+    holder = line(0, (10.0, 10.0, 90.0, 20.0), 3)
+    inside = line(0, (40.0, 12.0, 45.0, 18.0), 1)
+    turned = line(90, (50.0, 12.0, 55.0, 18.0), 2)
+    across = line(0, (85.0, 12.0, 95.0, 18.0), 4)  # reaches past the holder
+    far = line(0, (400.0, 12.0, 405.0, 18.0), 5)
+    merged = lines._merge_contained([holder, inside, turned, across, far], 16.0)
+    assert [(m.angle, m.box, m.prims) for m in merged] == [
+        (0, holder.box, (1, 3)),
+        (90, turned.box, (2,)),
+        (0, across.box, (4,)),
+        (0, far.box, (5,)),
+    ]

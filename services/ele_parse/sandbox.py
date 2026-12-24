@@ -45,7 +45,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from services.ele_parse import contract, frames, lockdown
+from services.ele_parse import contract, frames, lockdown, models
 
 _MIB: Final = 1024 * 1024
 ROOT: Final = Path(__file__).resolve().parents[2]  # the directory that holds ``services``
@@ -65,6 +65,9 @@ _CANCEL_POLL_S: Final = 0.25  # how often a running child's caller is asked whet
 _PR_SET_DUMPABLE: Final = 4
 _MAX_REFUSAL_BYTES: Final = 4 * 1024  # a refusal is a short JSON object, never a result
 NOT_LOCKED: Final = "not_locked"  # the code of the answer to op ``lock`` when a step failed
+BAD_ENGINE: Final = "bad_engine"  # op ``engine``: a model or character list does not fit
+NO_ENGINE: Final = "no_engine"  # op ``engine``: a library of the recogniser cannot be imported
+_ENGINE_WALL_S: Final = 30.0  # importing the libraries and building two sessions, on a busy host
 _MAX_CAUSE_CHARS: Final = 200
 # one page's frame: its page JSON and its bundle, each at its bound, and the header around them
 PAGE_ANSWER_BYTES: Final = (
@@ -460,18 +463,61 @@ def _require_lock_of(*, threads: bool) -> int:
     raise LockUnavailable(f"{cause}; {where}")
 
 
-def _stated_cause(done: ChildResult) -> str | None:
+def _stated_cause(done: ChildResult, code: str = NOT_LOCKED) -> str | None:
     """Which step failed, as the child of the check said it. It has opened no PDF; the text is
     still cut and kept to printable ASCII, so the line it goes into stays one line."""
     try:
         answer = json.loads(done.stdout)
-        detail = answer["detail"] if answer["code"] == NOT_LOCKED else None
+        detail = answer["detail"] if answer["code"] == code else None
     except (ValueError, KeyError, TypeError, RecursionError):
         return None
     if not isinstance(detail, str):
         return None
     cut = detail[:_MAX_CAUSE_CHARS]
     return "".join(c if c.isascii() and c.isprintable() else " " for c in cut) or None
+
+
+class EngineUnchecked(RuntimeError):
+    """The sessions could not be tried (a package is missing, or the check did not run to an
+    answer); the text is one line that says why."""
+
+
+def require_engine(models_dir: Path, *, threads: int, detector: bool, memory_mb: int) -> None:
+    """One locked child builds the sessions of the models in ``models_dir``, exactly as a page
+    child will, so that the service does not start when every page would fail.
+    ``models.ModelsError`` when a model or a character list does not fit; ``EngineUnchecked``
+    when the check could not be carried out."""
+    op = OpLimits(memory_mb=memory_mb, page_wall_s=_ENGINE_WALL_S, threads=True, cpus=threads)
+    request = {
+        "op": "engine",
+        "models_dir": str(models_dir),
+        "ocr_threads": threads,
+        "detector": detector,
+    }
+    try:
+        done = run(
+            request,
+            timeout_s=_ENGINE_WALL_S,
+            limits=op.limits_for(_ENGINE_WALL_S),
+            answer_bytes=_MAX_REFUSAL_BYTES,
+        )
+    except NotStarted as exc:
+        raise EngineUnchecked("no child process could be started") from exc
+    if done.outcome is Outcome.OK:
+        try:
+            if json.loads(done.stdout)["ok"] is True:
+                return
+        except (ValueError, KeyError, TypeError, RecursionError):
+            pass
+    bad = _stated_cause(done, BAD_ENGINE)
+    if bad is not None:
+        raise models.ModelsError(bad)
+    if done.outcome is Outcome.TIMEOUT:
+        raise EngineUnchecked(f"the check did not finish within {_ENGINE_WALL_S:g} s")
+    if done.outcome is Outcome.MEMORY:
+        raise EngineUnchecked("the child of the check ran out of memory or was killed")
+    cause = _stated_cause(done, NO_ENGINE) or _stated_cause(done)
+    raise EngineUnchecked(cause or f"the child of the check ended {done.outcome.value}")
 
 
 def child_env() -> dict[str, str]:

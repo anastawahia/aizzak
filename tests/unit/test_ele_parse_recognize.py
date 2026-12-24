@@ -213,6 +213,10 @@ def test_ac_c5_a_line_that_reads_as_nothing_is_no_line_but_is_not_covered(tmp_pa
     [
         (0.95, 0.99, "up", 90.0, 1),  # sure enough upwards: never read downwards
         (0.55, 0.90, "down", 270.0, 2),
+        # design 3.9: below min_accept_confidence, not min_line_confidence (0.76 was seen for a
+        # downward line read upside down)
+        (0.76, 0.99, "down", 270.0, 2),
+        (0.80, 0.99, "up", 90.0, 1),
         (0.58, 0.52, "up", 90.0, 2),  # both weak: the surer one
     ],
 )
@@ -876,6 +880,136 @@ def test_the_command_line_recognises_and_takes_the_options_from_a_file(
     assert cli.main(command) == 65
 
 
+# -------------------------------- design 3.9: the sessions are tried before the port opens
+class _Served:
+    def serve_forever(self) -> None:
+        return None
+
+    def server_close(self) -> None:
+        return None
+
+
+def _start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str | None
+) -> tuple[int, list[app.Config]]:
+    """``python -m services.ele_parse`` with the models directory of ``tmp_path``: the real
+    check child (running ``program`` when given), a server that is never bound."""
+    opened: list[app.Config] = []
+    monkeypatch.setenv("ELE_PARSE_STAGE_ROOT", str(tmp_path / "stage"))
+    monkeypatch.setenv("ELE_PARSE_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(cli, "_children_can_lock", lambda: True)
+    monkeypatch.setattr(sandbox, "forbid_dumping", lambda: None)
+    monkeypatch.setattr(cli, "make_server", lambda config: opened.append(config) or _Served())
+    if program is not None:
+        monkeypatch.setattr(sandbox, "DEFAULT_ARGV", (sys.executable, "-c", program))
+    return cli.main([]), opened
+
+
+def test_the_sessions_of_good_models_are_built_before_the_port_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _models_dir(tmp_path)
+    code, opened = _start(tmp_path, monkeypatch, _FAKE_ORT)
+    assert (code, len(opened), capsys.readouterr().err) == (0, 1, "")
+
+
+def test_no_models_json_means_no_check_at_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sandbox, "run", lambda *a, **k: pytest.fail("a child was started"))
+    code, opened = _start(tmp_path, monkeypatch, None)
+    assert (code, len(opened)) == (0, 1)
+
+
+_REFUSING_ORT: Final = _FAKE_ORT.replace(
+    "        seen('session ' + data.decode())\n",
+    "        raise type('InvalidProtobuf', (Exception,), "
+    "{'__module__': 'onnxruntime.capi.state'})('secret')\n",
+)
+
+
+@pytest.mark.parametrize(
+    ("how", "said"),
+    [
+        ("list_of_the_model", "the character list does not have the hash"),
+        ("list_too_short", "the character list does not fit the model"),
+        ("not_a_model", "onnxruntime refuses a model (InvalidProtobuf)"),
+    ],
+)
+def test_a_model_or_list_that_does_not_match_stops_the_start_with_65(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+    said: str,
+) -> None:
+    """Regression: the hashes of the files match, so only a child that builds the sessions
+    can tell."""
+    directory = _models_dir(tmp_path)
+    record = json.loads((directory / "models.json").read_text())
+    program = _FAKE_ORT
+    if how == "list_of_the_model":
+        record["recognizer"]["charset_sha256"] = "0" * 64
+    elif how == "list_too_short":
+        (directory / "keys.txt").write_text("A")
+        record["recognizer"]["charset_file"] = "keys.txt"
+        record["recognizer"]["charset_sha256"] = hashlib.sha256(b"A").hexdigest()
+    else:
+        program = _REFUSING_ORT
+    (directory / "models.json").write_text(json.dumps(record))
+    assert models.verify(directory) is not None  # the parent's own check passes
+    code, opened = _start(tmp_path, monkeypatch, program)
+    error = capsys.readouterr().err
+    assert (code, opened) == (65, [])
+    assert error.startswith("ele-parse 2.3.0: bad models: ") and said in error
+    assert error.count("\n") == 1 and "secret" not in error
+
+
+def test_a_missing_package_stops_the_start_with_78(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The real child: ``.venv`` has no ONNX Runtime."""
+    if importlib.util.find_spec("onnxruntime") is not None:
+        pytest.skip("this environment has ONNX Runtime")
+    _models_dir(tmp_path)
+    code, opened = _start(tmp_path, monkeypatch, None)
+    assert (code, opened) == (78, [])
+    assert capsys.readouterr().err == (
+        "ele-parse 2.3.0: could not check the recogniser: cannot import onnxruntime\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "said"),
+    [
+        (None, "no child process could be started"),
+        (sandbox.Outcome.TIMEOUT, "the check did not finish within 30 s"),
+        (sandbox.Outcome.MEMORY, "the child of the check ran out of memory or was killed"),
+        (sandbox.Outcome.CRASHED, "the child of the check ended crashed"),
+        (sandbox.Outcome.FAILED, "the child of the check ended failed"),
+    ],
+)
+def test_a_check_that_could_not_be_carried_out_stops_the_start_with_78(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    outcome: sandbox.Outcome | None,
+    said: str,
+) -> None:
+    def run(request: dict[str, Any], **kwargs: Any) -> sandbox.ChildResult:
+        assert request["op"] == "engine" and request["detector"] is True
+        assert kwargs["limits"] == sandbox.Limits(2560, 60, 64, True)
+        if outcome is None:
+            raise sandbox.NotStarted
+        return sandbox.ChildResult(outcome)
+
+    _models_dir(tmp_path)
+    monkeypatch.setattr(sandbox, "run", run)
+    code, opened = _start(tmp_path, monkeypatch, None)
+    assert (code, opened) == (78, [])
+    assert capsys.readouterr().err == f"ele-parse 2.3.0: could not check the recogniser: {said}\n"
+
+
 # -------------------------------------------------------------- live_ocr: the real engine (AC-C-11)
 def _live_models() -> Path | None:
     directory = os.environ.get("ELE_PARSE_TEST_MODELS_DIR")
@@ -927,7 +1061,7 @@ def test_live_a_weak_upward_reading_is_read_downwards(tmp_path: Path) -> None:
     page = _live_read(
         tmp_path,
         lambda p: _text(p, (300, 100), "EF27-K1X", 270),
-        lines={"min_line_confidence": 0.9},
+        lines={"min_accept_confidence": 0.99},
         angles=[0, 270],
     )
     print([(line["text"], line["reading"], line["conf"]) for line in page["lines"]])

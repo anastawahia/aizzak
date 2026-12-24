@@ -11,8 +11,8 @@ nothing but the models directory, and PyMuPDF is imported where a picture is dra
 * Batches of like widths, padded to a multiple of ``WIDTH_STEP``. CTC is decoded greedily: a
   character's confidence is its highest probability over its steps, its alternative the best
   other character at that step.
-* A vertical line is read upwards first, and downwards too when that reading is weak; the better
-  one stays.
+* A vertical line is read upwards first, and downwards too when that reading is below
+  ``min_accept_confidence`` (``inc-2/pr-c/design.md`` 3.9); the better one stays.
 
 Text read from a drawing is returned to the caller and goes nowhere else: nothing here logs.
 """
@@ -441,7 +441,7 @@ def _transcribe_lines(
         weak = [
             i
             for i, (line, result) in enumerate(zip(found, read, strict=True))
-            if line.angle in _VERTICAL and result.conf < options.min_line_confidence
+            if line.angle in _VERTICAL and result.conf < options.min_accept_confidence
         ]
         down = _read_at(document, table, engine, [(found[i], 270) for i in weak], ratio)
     for place, result in zip(weak, down, strict=True):
