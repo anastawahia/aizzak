@@ -174,6 +174,14 @@ async def test_a_503_and_every_transport_fault_are_unavailable_and_nothing_httpx
         await _client(lambda r: httpx.Response(502)).summary(SOURCE)
 
 
+async def test_a_file_that_changed_while_it_was_read_is_unavailable_not_refused() -> None:
+    client = _client(lambda r: httpx.Response(503, json={"code": "source_changed"}))
+    with pytest.raises(InspectionUnavailable):
+        await client.summary(SOURCE)
+    with pytest.raises(InspectionUnavailable):
+        await client.pages(SOURCE, 1, 5)
+
+
 @pytest.mark.parametrize(
     "response",
     [

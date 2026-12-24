@@ -27,6 +27,7 @@ from typing import Any, Final
 
 import pymupdf
 import pytest
+from services.ele_parse import __main__ as command_line
 from services.ele_parse import app, contract, frames, lockdown, page_runner, sandbox
 
 from tests.unit.test_ele_parse_lockdown import (
@@ -489,12 +490,14 @@ def _one_page() -> bytes:
     return data
 
 
+@pytest.mark.parametrize("change", ["replaced", "deleted"])
 @pytest.mark.parametrize("operation", sorted(_OPERATION_BODIES))
-def test_qa_b3_1_a_staged_file_replaced_after_the_lock_is_a_503_not_corrupt(
+def test_qa_b3_1_a_staged_file_changed_after_the_lock_is_a_503_not_corrupt(
     served: tuple[Path, Callable[[str], tuple[int, Any]]],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
+    change: str,
 ) -> None:
     """The stager publishes with ``os.replace``. The rule is on the old file's inode, so the new
     one is not readable to the child, which says ``corrupt``; the parent sees the file changed."""
@@ -510,7 +513,11 @@ def test_qa_b3_1_a_staged_file_replaced_after_the_lock_is_a_503_not_corrupt(
     def publish() -> None:
         ready, _, _ = select.select([reader], [], [], 30)
         if ready:
-            os.replace(f"{path}.part", path)
+            if change == "deleted":
+                path.unlink()
+                Path(f"{path}.part").unlink()  # what lets the child go on
+            else:
+                os.replace(f"{path}.part", path)
 
     stager = threading.Thread(target=publish)
     stager.start()
@@ -519,10 +526,58 @@ def test_qa_b3_1_a_staged_file_replaced_after_the_lock_is_a_503_not_corrupt(
     finally:
         stager.join(timeout=60)
         os.close(reader)
-    assert not Path(f"{path}.part").exists(), "the file was not replaced"
+    assert not Path(f"{path}.part").exists(), "the file was not changed"
     assert (status, answer["code"]) == (503, "source_changed")
     monkeypatch.undo()
-    assert call(operation)[0] == 200  # the caller asks again and reads the new file
+    # the caller asks again: it reads the new file, or learns that there is none
+    assert call(operation)[0] == (200 if change == "replaced" else 404)
+
+
+_PAST_THE_END: Final[dict[str, dict[str, Any]]] = {
+    "pages": {"first_page": 2, "last_page": 2},
+    "extract": {"pages": [2]},
+    "render": {"page": 2, "levels": [0, 1]},
+}
+
+
+@pytest.mark.parametrize("operation", sorted(_PAST_THE_END))
+def test_qa_b3_1_a_page_past_the_end_of_an_unchanged_file_keeps_its_bad_range(
+    served: tuple[Path, Callable[[str], tuple[int, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    path, call = served
+    path.write_bytes(_one_page())
+    monkeypatch.setitem(_OPERATION_BODIES, operation, _PAST_THE_END[operation])
+    status, answer = call(operation)
+    assert (status, answer["code"]) == (422, "bad_range")
+
+
+# a check at start that did not run to an answer, or that a step of the lock failed
+_NO_PROOF: Final = {
+    "timeout": ("import time; time.sleep(60)", "could not check that children can be locked"),
+    "no memory": ("import sys; sys.exit(3)", "could not check that children can be locked"),
+    "a step failed": (
+        'print(\'{"ok": false, "code": "not_locked", "detail": "a step failed"}\')',
+        "children cannot be locked: a step failed",
+    ),
+}
+
+
+@pytest.mark.parametrize("why", sorted(_NO_PROOF))
+def test_no_port_is_opened_when_the_check_at_start_gives_no_proof(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], why: str
+) -> None:
+    program, said = _NO_PROOF[why]
+    quick = sandbox.OpLimits(memory_mb=1024, page_wall_s=2.0, answer_bytes=4096)
+    monkeypatch.setattr(sandbox, "OP_LIMITS", {**sandbox.OP_LIMITS, "open": quick})
+    monkeypatch.setattr(sandbox, "DEFAULT_ARGV", (sys.executable, "-c", program))
+    monkeypatch.setattr(
+        command_line, "make_server", lambda *_a, **_k: pytest.fail("a port was opened")
+    )
+    assert command_line.main([]) == command_line.EXIT_NOT_LOCKED == 78
+    (line,) = capsys.readouterr().err.splitlines()
+    assert said in line
 
 
 @pytest.mark.parametrize(("content", "code"), [(b"hello", "not_pdf"), (b"%PDF-1.7\n", "corrupt")])
