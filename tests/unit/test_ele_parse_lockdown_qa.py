@@ -1,0 +1,500 @@
+"""QA of the child's lock (PR-B3, ``inc-2/pr-b3/design.md``): what AC-B3-1..12 leave untried.
+
+Escape routes outside the design's table, the filter-less half of Landlock, images, fonts and
+repaired or encrypted files locked against unlocked, awkward paths, concurrent requests, the
+command line's exit codes, and the two defects found (strict ``xfail``, QA-B3-1 and QA-B3-2).
+
+As in ``test_ele_parse_lockdown``, every attempt is made inside a real child of ``child.main``.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zlib
+from pathlib import Path
+from typing import Any, Final
+
+import pymupdf
+import pytest
+from services.ele_parse import contract, frames, lockdown, page_runner, sandbox
+
+from tests.unit.test_ele_parse_lockdown import (
+    _free_port,
+    _output,
+    _probe,
+    _requests,
+    _start_victim,
+)
+
+ROOT: Final = sandbox.ROOT
+
+
+# ------------------------------------------------------------ escape routes outside the table
+_ESCAPES: Final = """
+def probes(request):
+    pid, me = request["victim"], os.getpid()
+    own, other = request["path"], request["other"]
+
+    def reopen_a_path_descriptor():
+        read(f"/proc/self/fd/{os.open(other, os.O_PATH)}")
+
+    def writable_mapping():
+        descriptor = os.open(own, os.O_RDONLY)
+        address = raw(nr(9, 222), 0, 4096, mmap.PROT_READ, mmap.MAP_SHARED, descriptor, 0)
+        raw(nr(10, 226), address, 4096, mmap.PROT_READ | mmap.PROT_WRITE)
+
+    return outcomes({
+        "tgkill own group, another's thread": lambda: raw(nr(234, 131), me, pid, 9),
+        "kill with high bits": lambda: raw(nr(62, 129), pid | (1 << 32), 9),
+        "F_SETOWN with high bits": lambda: raw(nr(72, 25), 2, 8 | (1 << 32), pid),
+        "O_PATH then reopen": reopen_a_path_descriptor,
+        "through /proc/self/root": lambda: read("/proc/self/root" + other),
+        "through /usr/..": lambda: read("/usr/.." + other),
+        "access mode 3": lambda: use(3, own),
+        "reopen stderr for writing": lambda: use(os.O_WRONLY, "/proc/self/fd/2"),
+        "make a shared mapping writable": writable_mapping,
+    })
+"""
+_ESCAPE_REFUSALS: Final = {
+    "tgkill own group, another's thread": "ESRCH",  # the kernel: that thread is not in the group
+    "kill with high bits": "ENOSYS",
+    "F_SETOWN with high bits": "ENOSYS",
+    "O_PATH then reopen": "EACCES",
+    "through /proc/self/root": "EACCES",
+    "through /usr/..": "EACCES",
+    "access mode 3": "ENOSYS",
+    "reopen stderr for writing": "ENOSYS",
+    "make a shared mapping writable": "EACCES",  # the descriptor is read-only
+}
+
+
+def _two_files(tmp_path: Path) -> dict[str, str]:
+    paths = {}
+    for key, workspace in (("path", "ws1"), ("other", "ws2")):
+        folder = tmp_path / workspace
+        folder.mkdir()
+        (folder / "a.pdf").write_bytes(b"%PDF-1.7\n" + b"x" * 8192)
+        paths[key] = str(folder / "a.pdf")
+    return paths
+
+
+def test_no_side_route_reaches_a_neighbour_or_another_file(tmp_path: Path) -> None:
+    victim = _start_victim()
+    try:
+        found = _probe(_ESCAPES, {**_two_files(tmp_path), "victim": victim.pid})
+        assert found == _ESCAPE_REFUSALS
+        assert victim.poll() is None
+    finally:
+        victim.kill()
+        victim.wait(timeout=10)
+
+
+def test_control_those_routes_are_open_without_the_lock(tmp_path: Path) -> None:
+    victim = _start_victim()
+    try:
+        found = _probe(_ESCAPES, {**_two_files(tmp_path), "victim": victim.pid}, unlocked=True)
+        for name in (
+            "kill with high bits", "O_PATH then reopen", "through /proc/self/root",
+            "through /usr/..", "access mode 3", "reopen stderr for writing",
+        ):  # fmt: skip
+            assert found[name] == "OK", (name, found[name])
+    finally:
+        victim.kill()
+        victim.wait(timeout=10)
+
+
+def test_landlock_alone_also_refuses_to_run_a_program() -> None:
+    """No rule grants EXECUTE, so a gap in the filter would still start nothing."""
+    probes = """
+def probes(request):
+    program = text("/usr/bin/true")
+    argv = (ctypes.c_long * 2)(ctypes.addressof(program), 0)
+    return outcomes({"execve": lambda: raw(nr(59, 221), program, ctypes.addressof(argv), 0)})
+"""
+    found = _probe(probes, {}, before="lockdown._install_filter = lambda *a, **k: None\n")
+    assert found == {"execve": "EACCES"}
+
+
+# ------------------------------------------------- images, fonts, repaired and encrypted files
+# a 32 x 32 gray JPEG 2000 (JP2), its left half black
+_JP2: Final = base64.b64decode(
+    "AAAADGpQICANCocKAAAAFGZ0eXBqcDIgAAAAAGpwMiAAAAAtanAyaAAAABZpaGRyAAAAIAAAACAAAQcHAAAAAAAP"
+    "Y29scgEAAAAAABEAAADJanAyY/9P/1EAKQAAAAAAIAAAACAAAAAAAAAAAAAAACAAAAAgAAAAAAAAAAAAAQcBAf9S"
+    "AAwAAAABAAUEBAAB/1wAE0BASEhQSEhQSEhQSEhQSEhQ/2QAJQABQ3JlYXRlZCBieSBPcGVuSlBFRyB2ZXJzaW9u"
+    "IDIuNS40/5AACgAAAAAASAAB/5PPtAgGx8/ACAF3x9oKAAgVrQ1vz8AgFyxzgmCwStvPwEAhbg0YvnpISucBD3C5"
+    "2hw/x9oKADXyP6q9/9k="
+)
+
+
+def _group4(rows: int) -> bytes:
+    """CCITT Group 4 of a black picture 64 wide: the first row in horizontal mode (white 0,
+    black 64), every other row the same as the one above (two "V0")."""
+    bits = "001" + "00110101" + "0000001111" + "0000110111" + "11" * (rows - 1)
+    bits += "0" * (-len(bits) % 8)
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
+
+
+def _jbig2() -> bytes:
+    """An embedded JBIG2 stream: page information, then one MMR generic region."""
+
+    def segment(number: int, kind: int, data: bytes) -> bytes:
+        head = number.to_bytes(4, "big") + bytes([kind, 0, 1])
+        return head + len(data).to_bytes(4, "big") + data
+
+    def numbers(*values: int) -> bytes:
+        return b"".join(v.to_bytes(4, "big") for v in values)
+
+    page = numbers(64, 64, 0, 0) + bytes(3)
+    region = numbers(64, 64, 0, 0) + bytes([0, 1]) + _group4(64)
+    return segment(0, 48, page) + segment(1, 38, region)
+
+
+def _image_pdf(path: Path, data: bytes, keys: dict[str, str]) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=200, height=200)
+    image = doc.get_new_xref()
+    doc.update_object(image, "<<>>")
+    doc.update_stream(image, data, compress=False)
+    for key, value in {"Type": "/XObject", "Subtype": "/Image", **keys}.items():
+        doc.xref_set_key(image, key, value)
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(content, b"q 160 0 0 160 20 20 cm /Im Do Q")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.xref_set_key(page.xref, "Resources", f"<</XObject<</Im {image} 0 R>>>>")
+    path.write_bytes(doc.tobytes())
+
+
+def _bilevel(**extra: str) -> dict[str, str]:
+    return {"Width": "64", "Height": "64", "BitsPerComponent": "1",
+            "ColorSpace": "/DeviceGray", **extra}  # fmt: skip
+
+
+def _codec(name: str, path: Path) -> None:
+    if name == "jpx":
+        keys = {"Width": "32", "Height": "32", "Filter": "/JPXDecode"}
+        _image_pdf(path, _JP2, keys)
+    elif name == "jbig2":
+        _image_pdf(path, _jbig2(), _bilevel(Filter="/JBIG2Decode"))
+    elif name == "ccitt":
+        parms = "<</K -1/Columns 64/Rows 64>>"
+        _image_pdf(path, _group4(64), _bilevel(Filter="/CCITTFaxDecode", DecodeParms=parms))
+    else:
+        keys = {"Width": "8", "Height": "8", "BitsPerComponent": "8", "Filter": "/FlateDecode",
+                "ColorSpace": "/DeviceCMYK"}  # fmt: skip
+        _image_pdf(path, zlib.compress(bytes([0, 0, 0, 255]) * 64), keys)
+
+
+@pytest.mark.parametrize("codec", ["ccitt", "cmyk", "jbig2", "jpx"])
+def test_an_image_is_decoded_under_the_lock_as_without_it(tmp_path: Path, codec: str) -> None:
+    """A decoder refused a call could draw nothing and still succeed: the pixels are compared, and
+    the picture must not be blank."""
+    path = tmp_path / f"{codec}.pdf"
+    _codec(codec, path)
+    request = {"op": "render", "path": str(path), "page": 1, "levels": [0, 1]}
+    locked = _output(request, unlocked=False)
+    assert locked == _output(request, unlocked=True)
+    frame = frames.decode(locked, op="render")
+    darkest = min(min(pymupdf.Pixmap(part.data).samples) for part in frame.parts)
+    assert darkest < 100, darkest
+
+
+def _text_pdf(path: Path, kind: str) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=400)
+    if kind == "arabic and fallback glyphs":
+        page.insert_htmlbox(
+            (20, 20, 580, 380),
+            "<p>لوحة التوزيع ١٢٣</p><p>עברית ไทย हिन्दी</p><p>⚡ ∑ ≤ ∂</p><p>中文 かな 한글</p>",
+        )
+    else:  # CID fonts that are not embedded, over the predefined CMaps
+        fonts = ""
+        content = b""
+        for index, (cmap, ordering) in enumerate(
+            [("UniGB-UCS2-H", "GB1"), ("UniJIS-UCS2-H", "Japan1"), ("Identity-H", "Identity")]
+        ):
+            font = doc.get_new_xref()
+            doc.update_object(
+                font,
+                f"<</Type/Font/Subtype/Type0/BaseFont/Missing/Encoding/{cmap}/DescendantFonts"
+                "[<</Type/Font/Subtype/CIDFontType0/BaseFont/Missing/CIDSystemInfo"
+                f"<</Registry(Adobe)/Ordering({ordering})/Supplement 2>>>>]>>",
+            )
+            fonts += f"/C{index} {font} 0 R"
+            content += b"BT /C%d 20 Tf 30 %d Td <4E2D65870041> Tj ET " % (index, 300 - 40 * index)
+        stream = doc.get_new_xref()
+        doc.update_object(stream, "<<>>")
+        doc.update_stream(stream, content)
+        doc.xref_set_key(page.xref, "Contents", f"{stream} 0 R")
+        doc.xref_set_key(page.xref, "Resources", f"<</Font<<{fonts}>>>>")
+    path.write_bytes(doc.tobytes())
+
+
+def _damaged_or_protected(path: Path, kind: str) -> None:
+    doc = pymupdf.open()
+    doc.new_page().insert_text((40, 40), "=A1 -K1 X1:14")
+    if kind == "owner password only":
+        data = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="o")
+    elif kind == "user password":
+        data = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o")
+    else:
+        data = doc.tobytes()
+        cut = data.rfind(b"xref") if kind == "no xref" else len(data) // 2
+        data = data[:cut]
+    path.write_bytes(data)
+
+
+def _timeless(blob: bytes) -> list[tuple[str, Any]]:
+    """The parts of an ``extract`` frame without ``extract_ms``; a failed page's record, which a
+    damaged file may get, has no ``stats``."""
+    parts: list[tuple[str, Any]] = []
+    for part in frames.decode(blob, op="extract").parts:
+        data: Any = part.data
+        if part.kind == "page_json":
+            data = json.loads(data)
+            data.get("stats", {}).pop("extract_ms", None)
+        parts.append((part.name, data))
+    return parts
+
+
+@pytest.mark.parametrize("op", sorted(sandbox.OP_LIMITS))
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "arabic and fallback glyphs",
+        "unembedded cid fonts",
+        "owner password only",
+        "user password",
+        "no xref",
+        "truncated",
+    ],
+)
+def test_fonts_and_damaged_files_get_the_same_answer_locked_and_unlocked(
+    tmp_path: Path, kind: str, op: str
+) -> None:
+    path = tmp_path / "f.pdf"
+    if kind in ("arabic and fallback glyphs", "unembedded cid fonts"):
+        _text_pdf(path, kind)
+    else:
+        _damaged_or_protected(path, kind)
+    request = _requests(str(path))[op]
+    if op == "pages":
+        request["last"] = 1
+    locked, unlocked = _output(request, unlocked=False), _output(request, unlocked=True)
+    if op == "extract" and locked.startswith(frames.MAGIC):
+        assert _timeless(locked) == _timeless(unlocked)
+    else:
+        assert locked == unlocked
+
+
+# -------------------------------------------------------------------------------------- paths
+@pytest.mark.parametrize("shape", ["arabic and spaces", "linked parent", "dot dot", "not utf-8"])
+def test_the_request_file_is_readable_however_its_path_is_written(
+    tmp_path: Path, shape: str
+) -> None:
+    folder = tmp_path / "مساحة العمل 1 (copy)"
+    folder.mkdir()
+    name = os.fsdecode(b"\xff\xfe.pdf") if shape == "not utf-8" else "لوحة رئيسية 中 #1.pdf"
+    doc = pymupdf.open()
+    doc.new_page().insert_text((40, 40), "=A1")
+    (folder / name).write_bytes(doc.tobytes())
+    if shape == "linked parent":
+        (tmp_path / "linked").symlink_to(folder, target_is_directory=True)
+        path = str(tmp_path / "linked" / name)
+    elif shape == "dot dot":
+        path = f"{folder}/../{folder.name}/{name}"
+    else:
+        path = str(folder / name)
+    summary = sandbox.run_child(
+        {"op": "summary", "path": path}, timeout_s=30, limits=sandbox.Limits(1024, 30)
+    )
+    assert summary["page_count"] == 1
+    frame = frames.decode(page_runner.extract(Path(path), [1]), op="extract")
+    assert [part.kind for part in frame.parts] == ["page_json", "primitives"]
+
+
+# -------------------------------------------------------------------------- concurrent requests
+def test_concurrent_requests_of_two_workspaces_each_get_their_own_answer(tmp_path: Path) -> None:
+    workspaces = {str(uuid.UUID(int=1)): ("=A1", 1), str(uuid.UUID(int=2)): ("=B2", 3)}
+    name = f"{uuid.UUID(int=3)}.pdf"
+    for workspace, (token, pages) in workspaces.items():
+        (tmp_path / workspace).mkdir()
+        doc = pymupdf.open()
+        for number in range(pages):
+            doc.new_page().insert_text((40, 40), f"{token} -K{number}")
+        (tmp_path / workspace / name).write_bytes(doc.tobytes())
+    port = _free_port()
+    server = subprocess.Popen(
+        [sys.executable, "-m", "services.ele_parse"],
+        cwd=ROOT,
+        env={
+            **sandbox.child_env(),
+            "ELE_PARSE_PORT": str(port),
+            "ELE_PARSE_STAGE_ROOT": str(tmp_path),
+            "ELE_PARSE_MAX_CHILDREN": "4",
+        },
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    def call(method: str, url: str, body: object = None) -> tuple[int, Any]:
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            connection.request(method, url, body=None if body is None else json.dumps(body))
+            answer = connection.getresponse()
+            return answer.status, json.loads(answer.read())
+        finally:
+            connection.close()
+
+    answers: list[tuple[str, int, Any]] = []
+
+    def ask(workspace: str) -> None:
+        for _ in range(3):
+            body = {"file": f"{workspace}/{name}", "first_page": 1, "last_page": 3,
+                    "token_sample": 50}  # fmt: skip
+            status, answer = call("POST", "/v1/documents/pages", body)
+            answers.append((workspace, status, answer))
+
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                call("GET", "/health")
+                break
+            except OSError:
+                assert server.poll() is None and time.monotonic() < deadline
+                time.sleep(0.1)
+        threads = [
+            threading.Thread(target=ask, args=(workspace,)) for workspace in [*workspaces] * 4
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+    assert len(answers) == 24 and {status for _, status, _ in answers} <= {200, 503}
+    served = [(workspace, answer) for workspace, status, answer in answers if status == 200]
+    assert served
+    for workspace, answer in served:
+        tokens = {token for page in answer["pages"] for token in page["tokens"]}
+        token, pages = workspaces[workspace]
+        assert token in tokens and len(answer["pages"]) == pages
+
+
+# ------------------------------------------------------------------------------ the command line
+@pytest.mark.parametrize(
+    ("content", "code"), [(b"hello", "not_pdf"), (b"%PDF-1.7\n", "corrupt"), (None, "encrypted")]
+)
+def test_the_command_line_keeps_exit_2_and_a_clean_stdout(
+    tmp_path: Path, content: bytes | None, code: str
+) -> None:
+    path = tmp_path / "ملف.pdf"
+    if content is None:
+        _damaged_or_protected(path, "user password")
+    else:
+        path.write_bytes(content)
+    done = subprocess.run(
+        [sys.executable, "-m", "services.ele_parse", "inspect", str(path)],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        env=sandbox.child_env(),
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (2, "")
+    locked, refusal = done.stderr.splitlines()
+    abi = lockdown.landlock_abi()
+    assert locked == f"ele-parse: children are locked (landlock abi {abi})"
+    assert refusal.startswith(f"{code}: ")
+
+
+# ---------------------------------------------------------------------------------- the defects
+# the child says it is locked, then waits for the parent to publish the new file
+_REPLACED_AFTER_THE_LOCK: Final = """
+import os, sys
+from services.ele_parse import child
+
+real = child.handle
+
+
+def waiting(request):
+    os.write(2, b".")
+    while os.path.exists(request["path"] + ".part"):
+        pass
+    return real(request)
+
+
+child.handle = waiting
+sys.exit(child.main(["--memory-mb", "1024", "--cpu-seconds", "30"]))
+"""
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="QA-B3-1: a file replaced between the lock and the open is refused as corrupt",
+)
+def test_qa_b3_1_a_staged_file_replaced_after_the_lock_is_not_called_corrupt(
+    tmp_path: Path,
+) -> None:
+    """The stager publishes with ``os.replace``. The rule is on the old file's inode, so the new
+    one is not readable and a sound file gets ``422 corrupt``, a permanent refusal. Without the
+    lock the child reads the new file."""
+    path = tmp_path / "d.pdf"
+    doc = pymupdf.open()
+    doc.new_page()
+    data = doc.tobytes()
+    path.write_bytes(data)
+    Path(f"{path}.part").write_bytes(data)
+    with subprocess.Popen(
+        [sys.executable, "-c", _REPLACED_AFTER_THE_LOCK],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=ROOT,
+        env=sandbox.child_env(),
+    ) as child:
+        assert child.stdin is not None and child.stdout is not None and child.stderr is not None
+        try:
+            child.stdin.write(json.dumps({"op": "open", "path": str(path)}).encode())
+            child.stdin.close()
+            if child.stderr.read(1) != b".":
+                pytest.fail("the child did not reach its operation")
+            os.replace(f"{path}.part", path)
+            answer = json.loads(child.stdout.read())
+            child.wait(timeout=30)
+        finally:
+            child.kill()
+    assert answer == {"ok": True, "result": {"page_count": 1}}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=contract.ContractError,
+    reason="QA-B3-2 (on master too): pages fails for a font dictionary written in the page",
+)
+def test_qa_b3_2_pages_reads_a_page_whose_font_is_a_direct_object(tmp_path: Path) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    stream = doc.get_new_xref()
+    doc.update_object(stream, "<<>>")
+    doc.update_stream(stream, b"BT /F0 12 Tf 40 40 Td (=A1) Tj ET")
+    doc.xref_set_key(page.xref, "Contents", f"{stream} 0 R")
+    font = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"
+    doc.xref_set_key(page.xref, "Resources", f"<</Font<</F0{font}>>>>")
+    path = tmp_path / "direct.pdf"
+    path.write_bytes(doc.tobytes())
+    request = {"op": "pages", "path": str(path), "first": 1, "last": 1, "token_sample": 50}
+    found = sandbox.run_child(request, timeout_s=30, limits=sandbox.Limits(1024, 30))
+    assert [p["page_no"] for p in found["pages"]] == [1]

@@ -284,7 +284,8 @@ def test_ac1_control_the_same_attempts_reach_an_unlocked_neighbour(
     for name in (
         "kill the parent", "kill", "tkill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo",
         "pidfd_open", "pidfd_send_signal", "prlimit64 read", "prlimit64 set", "setpriority",
-        "sched_setaffinity", "proc cmdline", "F_SETOWN", "F_SETSIG", "F_SETFL O_ASYNC",
+        "sched_setaffinity", "proc cmdline", "proc environ", "proc fd", "F_SETOWN", "F_SETSIG",
+        "F_SETFL O_ASYNC",
     ):  # fmt: skip
         assert found[name] == "OK", (name, found[name])
     assert victim.wait(timeout=10) == -10  # SIGUSR1 arrived through fcntl
