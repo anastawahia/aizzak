@@ -269,13 +269,13 @@ docker compose up -d --no-deps app
 - **`--profile electrical` في كلّ أمر** يخصّ الخدمتين، وإلا قال Compose «no such service». ويمكن بدلاً منه إضافة `electrical` إلى `COMPOSE_PROFILES` في `.env`.
 - **الحجم المؤقّت `ele-stage`** نسخةٌ مؤقتة لفحصٍ واحد ينظّفها العامل؛ حذفه بـ`docker volume rm` يمنعه الخطّاف، ولا حاجة إليه.
 - **`ele-parse` لا يصله أحد من المضيف:** شبكته `internal: true` ولا منفذ منشور. فالفحص اليدويّ يمرّ عبر 18‑ج لا عبر `curl`.
-- **بعد بناء الصورة** يُقرأ الإصدار من داخل الحاوية، والمنتظر `"service_version":"2.2.0"` (الصورة فيها قفل الطفل):
+- **بعد بناء الصورة** يُقرأ الإصدار من داخل الحاوية، والمنتظر `"service_version":"2.3.0"` (الصورة فيها قفل الطفل):
 
 ```bash
 docker compose --profile electrical exec ele-parse python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2).read().decode())"
 ```
 
-- **`ele-parse` في حال `Restarting` ولا يصير `healthy`:** اقرأ `docker compose --profile electrical logs ele-parse`. السطر `ele-parse 2.2.0: children cannot be locked: …` (مع السبب وإصدار Landlock ومعمارية الجهاز، وخروج 78) يعني أنّ المضيف لا يستطيع قفل الطفل: نواةٌ أقدم من 5.13، أو بلا Landlock مفعّلاً، أو ملفُّ seccomp يمنع نداءاته، أو معمارية غير `x86_64` و`aarch64`. لا منفذَ يُفتح ولا طلبَ يُقبل، والعاملُ يرى الخدمة غير متاحة. العلاج في المضيف لا في الإعدادات: لا مفتاحَ يعطّل القفل، ولا تُضاف `seccomp=unconfined`. والسطر يسمّي الخطوة التي فشلت (Landlock، أو إحدى قواعده، أو seccomp). أمّا `could not check that children can be locked` (مهلة 10 ثوانٍ، أو نفاد ذاكرة، أو لم يبدأ طفل) فالفحص لم يكتمل: حِملٌ على المضيف لا حكمٌ على نواته، ورمزه 78 أيضاً، وتعيده `unless-stopped`. والسطرُ السليم عند البدء: `ele-parse: children are locked (landlock abi N)`.
+- **`ele-parse` في حال `Restarting` ولا يصير `healthy`:** اقرأ `docker compose --profile electrical logs ele-parse`. السطر `ele-parse 2.3.0: children cannot be locked: …` (مع السبب وإصدار Landlock ومعمارية الجهاز، وخروج 78) يعني أنّ المضيف لا يستطيع قفل الطفل: نواةٌ أقدم من 5.13، أو بلا Landlock مفعّلاً، أو ملفُّ seccomp يمنع نداءاته، أو معمارية غير `x86_64` و`aarch64`. لا منفذَ يُفتح ولا طلبَ يُقبل، والعاملُ يرى الخدمة غير متاحة. العلاج في المضيف لا في الإعدادات: لا مفتاحَ يعطّل القفل، ولا تُضاف `seccomp=unconfined`. والسطر يسمّي الخطوة التي فشلت (Landlock، أو إحدى قواعده، أو seccomp). أمّا `could not check that children can be locked` (مهلة 10 ثوانٍ، أو نفاد ذاكرة، أو لم يبدأ طفل) فالفحص لم يكتمل: حِملٌ على المضيف لا حكمٌ على نواته، ورمزه 78 أيضاً، وتعيده `unless-stopped`. والسطرُ السليم عند البدء: `ele-parse: children are locked (landlock abi N)`.
 
 ### 18‑ج · `ele-parse inspect` — حاوية مؤقتة معزولة
 
