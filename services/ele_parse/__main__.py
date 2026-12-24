@@ -10,6 +10,9 @@ DIR`` run the schema-2 operations the same way as the service (limited children 
 one per page -- and the frame checked) and write what they return into DIR: one file per part
 (``p3.json``, ``p3.epp1``, ``L0/r000c000.png``) and ``frame.json``, the frame header. They too work
 off the stack.
+
+Every mode first checks that a child can lock itself (``sandbox.require_lock``). Exit code 78
+when it cannot: nothing is served and no file is read. 2 stays "the file is refused".
 """
 
 from __future__ import annotations
@@ -21,12 +24,13 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Final, cast
 
-from services.ele_parse import contract, frames, page_runner, sandbox
+from services.ele_parse import SERVICE_VERSION, contract, frames, page_runner, sandbox
 from services.ele_parse.app import Config, make_server
 from services.ele_parse.contract import ContractError
 
+EXIT_NOT_LOCKED: Final = 78  # EX_CONFIG
 _CHUNK_PAGES = 200
 _RANGE_FAILURES = {(504, "timeout"): "parse_timeout", (507, "memory_limit"): "memory_limit"}
 
@@ -216,6 +220,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     render_parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     config = Config.from_env()
+    try:
+        abi = sandbox.require_lock()
+    except sandbox.LockUnavailable as exc:
+        sys.stderr.write(f"ele-parse {SERVICE_VERSION}: children cannot be locked: {exc}\n")
+        return EXIT_NOT_LOCKED
+    sys.stderr.write(f"ele-parse: children are locked (landlock abi {abi})\n")
+    sys.stderr.flush()
     if args.command == "extract":
         request: dict[str, object] = {
             "op": "extract",

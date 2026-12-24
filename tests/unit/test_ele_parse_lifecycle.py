@@ -161,9 +161,9 @@ def test_s21_a_child_can_neither_fork_nor_start_a_thread(attempt: str) -> None:
 
 
 def test_s21_the_process_limit_is_the_operations() -> None:
-    assert all(limit.nproc == 0 for limit in sandbox.OP_LIMITS.values())
-    other = sandbox.OpLimits(memory_mb=256, page_wall_s=1.0, nproc=5_000).limits_for(1.0)
-    assert sandbox.child_argv(other)[-2:] == ["--nproc", "5000"]
+    assert all(limit.threads is False for limit in sandbox.OP_LIMITS.values())
+    other = sandbox.OpLimits(memory_mb=256, page_wall_s=1.0, threads=True).limits_for(1.0)
+    assert sandbox.child_argv(other)[-1] == "--threads"
 
 
 def _free_port() -> int:
