@@ -27,8 +27,8 @@
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-b3` | الشجرة نظيفة، و`master` = `origin/master` |
 | 6 | البيانات | data-engineer | ⏭ | | لا تغيير في قاعدة البيانات |
 | 7 | البناء | backend-developer، ثم devops-engineer | ✅ | `9f6a5be`، `076ac87`، `bba09e2`، `e559563` | 2026-12-24: نحو 23 و37 دقيقة، و338 ألف رمز. البوابات خضراء (11,615). و25 اختبار حاوية نجحت على `aizzak/ele-parse:b3-trial` |
-| 8 | الجودة | qa-engineer | 🟡 | `inc-2/pr-b3/test-plan.md` | |
-| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ⏸ | `inc-2/pr-b3/review.md`، `security-review.md` | |
+| 8 | الجودة | qa-engineer | ✅ PASS | `inc-2/pr-b3/test-plan.md`، `b0d50f6` | 2026-12-24: كل معيار له اختبار ناجح. والناتج مطابق مع القفل وبدونه على 34 ملفاً. خللان صغيران غير حاجبين: QA‑B3‑1 (من هذا الـPR)، وQA‑B3‑2 (قديم في `master`) |
+| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-b3/review.md`، `security-review.md` | |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-b3/acceptance.md` | |
 | 11 | بوابة ② الدمج | بشري | ⏸ | | |
 | 12 | النشر إلى staging | devops-engineer | ⏭ | | لا هدف staging (CLAUDE.md) |
