@@ -26,7 +26,7 @@
 | 4 | التصميم | software-architect | ✅ | `inc-2/pr-c/design.md` | 2026-12-24، نحو 19 دقيقة و346 ألف رمز. حسم المالك قراريه، وطُبّقت التعديلات (LLD 0.7) |
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-c` | أول إيداع فيه إغلاق دورة `PR‑B3` |
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
-| 7 | البناء | backend-developer، وdevops-engineer | 🟡 | `32b9362`، `a5cd450` | الخطوة 1 من 3 ✅ (نحو 28 دقيقة و286 ألف رمز، 11,773 اختباراً)، وما ثبّتته في `design.md` §3.8. الخطوة 2 جارية |
+| 7 | البناء | backend-developer، وdevops-engineer | 🟡 | `32b9362`، `a5cd450`، `51e0763` | الخطوتان 1 و2 من 3 ✅ (28 و20 دقيقة، و286 و290 ألف رمز)، وما ثبّتتاه في `design.md` §3.8 و§3.9. الخطوة 3 جارية، ثم الصورة (2′ و3′) |
 | 8 | الجودة | qa-engineer | ⏸ | `inc-2/pr-c/test-plan.md` | |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ⏸ | `inc-2/pr-c/review.md`، `security-review.md` | |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
