@@ -167,8 +167,21 @@ class LockError(OSError):
     """The process could not be locked; it must not go on."""
 
 
+def describe(exc: LockError) -> str:
+    """The step that failed and the name of its errno, for the answer to op ``lock``."""
+    return f"{exc.strerror} ({errno.errorcode.get(exc.errno or 0, str(exc.errno))})"
+
+
 class _SockFprog(ctypes.Structure):
     _fields_ = (("len", ctypes.c_ushort), ("filter", ctypes.c_void_p))
+
+
+_STEPS: Final = {
+    _CREATE_RULESET: "creating the Landlock ruleset",
+    _ADD_RULE: "adding a Landlock rule",
+    _RESTRICT_SELF: "applying the Landlock ruleset",
+    **{arch[2]: "installing the seccomp filter" for arch in _ARCHES.values()},
+}
 
 
 def _call(number: int, *args: int) -> int:
@@ -178,7 +191,8 @@ def _call(number: int, *args: int) -> int:
     result = int(_syscall(number, *padded))
     if result < 0:
         code = ctypes.get_errno()
-        raise LockError(code, f"system call {number} failed: {os.strerror(code)}")
+        step = _STEPS.get(number, "the system call")
+        raise LockError(code, f"{step} (system call {number}) failed: {os.strerror(code)}")
     return result
 
 

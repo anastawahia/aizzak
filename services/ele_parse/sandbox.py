@@ -64,6 +64,8 @@ _DRAIN_S: Final = 1.0  # what is left in a pipe of a child that has exited is re
 _CANCEL_POLL_S: Final = 0.25  # how often a running child's caller is asked whether it still waits
 _PR_SET_DUMPABLE: Final = 4
 _MAX_REFUSAL_BYTES: Final = 4 * 1024  # a refusal is a short JSON object, never a result
+NOT_LOCKED: Final = "not_locked"  # the code of the answer to op ``lock`` when a step failed
+_MAX_CAUSE_CHARS: Final = 200
 # one page's frame: its page JSON and its bundle, each at its bound, and the header around them
 PAGE_ANSWER_BYTES: Final = (
     len(frames.MAGIC)
@@ -396,12 +398,17 @@ def run_child_frame(
 
 
 class LockUnavailable(RuntimeError):
-    """A child cannot lock itself here; the text is one line that says why."""
+    """No child has shown that it can lock itself here; the text is one line that says why."""
+
+
+class LockUnchecked(LockUnavailable):
+    """The check did not run to an answer (load): nothing is known about the host."""
 
 
 def require_lock() -> int:
     """Start a real child that locks itself and proves it (``lockdown.proof``), the way every
-    child of the service will; the Landlock ABI, or ``LockUnavailable``."""
+    child of the service will; the Landlock ABI, or ``LockUnavailable`` (``LockUnchecked`` when
+    the check could not be carried out)."""
     wall = OP_LIMITS["open"].page_wall_s
     try:
         done = run(
@@ -411,7 +418,7 @@ def require_lock() -> int:
             answer_bytes=_MAX_REFUSAL_BYTES,
         )
     except NotStarted as exc:
-        raise LockUnavailable("no child process could be started") from exc
+        raise LockUnchecked("no child process could be started") from exc
     if done.outcome is Outcome.OK:
         try:
             found = json.loads(done.stdout)["result"]["landlock_abi"]
@@ -420,12 +427,32 @@ def require_lock() -> int:
         if type(found) is int and found > 0:
             return found
     abi = lockdown.landlock_abi()
-    cause = (
-        "the kernel offers no Landlock (it needs Linux 5.13 or newer with Landlock enabled)"
-        if abi == 0
-        else f"the child ended {done.outcome.value} without proving its lock"
-    )
-    raise LockUnavailable(f"{cause}; landlock abi {abi}, machine {os.uname().machine}")
+    where = f"landlock abi {abi}, machine {os.uname().machine}"
+    if abi == 0:
+        raise LockUnavailable(
+            f"the kernel offers no Landlock (it needs Linux 5.13 or newer with Landlock enabled); "
+            f"{where}"
+        )
+    if done.outcome is Outcome.TIMEOUT:
+        raise LockUnchecked(f"the check did not finish within {wall:g} s; {where}")
+    if done.outcome is Outcome.MEMORY:
+        raise LockUnchecked(f"the child of the check ran out of memory or was killed; {where}")
+    cause = _stated_cause(done) or f"the child ended {done.outcome.value} without proving its lock"
+    raise LockUnavailable(f"{cause}; {where}")
+
+
+def _stated_cause(done: ChildResult) -> str | None:
+    """Which step failed, as the child of the check said it. It has opened no PDF; the text is
+    still cut and kept to printable ASCII, so the line it goes into stays one line."""
+    try:
+        answer = json.loads(done.stdout)
+        detail = answer["detail"] if answer["code"] == NOT_LOCKED else None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    if not isinstance(detail, str):
+        return None
+    cut = detail[:_MAX_CAUSE_CHARS]
+    return "".join(c if c.isascii() and c.isprintable() else " " for c in cut) or None
 
 
 def child_env() -> dict[str, str]:

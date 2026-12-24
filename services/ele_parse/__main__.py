@@ -12,7 +12,8 @@ one per page -- and the frame checked) and write what they return into DIR: one 
 off the stack.
 
 Every mode first checks that a child can lock itself (``sandbox.require_lock``). Exit code 78
-when it cannot: nothing is served and no file is read. 2 stays "the file is refused".
+when it cannot, or when the check itself could not be carried out (the line says which): nothing
+is served and no file is read. 2 stays "the file is refused".
 """
 
 from __future__ import annotations
@@ -204,6 +205,24 @@ def _run_frame_command(op: str, request: dict[str, object], units: int, out: Pat
     return 0
 
 
+def _children_can_lock() -> bool:
+    """``sandbox.require_lock``, with its one line on stderr."""
+    try:
+        abi = sandbox.require_lock()
+    except sandbox.LockUnavailable as exc:
+        # a check that was not carried out is load, not a verdict on the host
+        said = (
+            "could not check that children can be locked"
+            if isinstance(exc, sandbox.LockUnchecked)
+            else "children cannot be locked"
+        )
+        sys.stderr.write(f"ele-parse {SERVICE_VERSION}: {said}: {exc}\n")
+        return False
+    sys.stderr.write(f"ele-parse: children are locked (landlock abi {abi})\n")
+    sys.stderr.flush()
+    return True
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m services.ele_parse")
     commands = parser.add_subparsers(dest="command")
@@ -220,13 +239,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     render_parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     config = Config.from_env()
-    try:
-        abi = sandbox.require_lock()
-    except sandbox.LockUnavailable as exc:
-        sys.stderr.write(f"ele-parse {SERVICE_VERSION}: children cannot be locked: {exc}\n")
+    if not _children_can_lock():
         return EXIT_NOT_LOCKED
-    sys.stderr.write(f"ele-parse: children are locked (landlock abi {abi})\n")
-    sys.stderr.flush()
     if args.command == "extract":
         request: dict[str, object] = {
             "op": "extract",

@@ -779,6 +779,15 @@ _WITHOUT: Final = {
 }
 
 
+_STEP: Final = {  # what the answer to op ``lock`` and the line of exit 78 call each failure
+    "no Landlock": "the kernel offers no Landlock (ENOSYS)",
+    "add_rule refused": "adding a Landlock rule (system call 445) failed",
+    "restrict_self refused": "applying the Landlock ruleset (system call 446) failed",
+    "seccomp refused": "installing the seccomp filter",
+    "no_new_privs refused": "prctl(PR_SET_NO_NEW_PRIVS) failed (EPERM)",
+}
+
+
 def _without(what: str, *arguments: str) -> list[str]:
     return [sys.executable, "-c", _DENY, *(str(v) for v in _WITHOUT[what]), *arguments]
 
@@ -802,7 +811,13 @@ def test_ac9_a_child_that_cannot_lock_exits_before_the_request(
         timeout=60,
         check=False,
     )
-    assert (done.returncode, done.stdout, done.stderr) == (4, b"", b"LockError")
+    if op == "lock":  # the check at start: no PDF, and the step that failed is named
+        assert (done.returncode, done.stderr) == (0, b""), done.stderr
+        answer = json.loads(done.stdout)
+        assert (answer["ok"], answer["code"]) == (False, "not_locked")
+        assert _STEP[what] in answer["detail"]
+    else:
+        assert (done.returncode, done.stdout, done.stderr) == (4, b"", b"LockError")
 
 
 def _free_port() -> int:
@@ -881,6 +896,62 @@ def test_ac9_the_server_says_it_is_locked_and_then_serves(tmp_path: Path) -> Non
         server.wait(timeout=10)
 
 
+@pytest.mark.parametrize("what", sorted(set(_WITHOUT) - {"no Landlock"}))
+def test_ac9_the_line_of_exit_78_names_the_step_that_failed(
+    stage: dict[str, str], what: str
+) -> None:
+    done = subprocess.run(
+        _without(what, "-m", "services.ele_parse", "inspect", stage["path"]),
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        env=sandbox.child_env(),
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (EXIT_NOT_LOCKED, ""), done.stderr
+    (line,) = done.stderr.splitlines()
+    assert f"children cannot be locked: {_STEP[what]}" in line
+    assert f"landlock abi {lockdown.landlock_abi()}, machine {os.uname().machine}" in line
+    assert stage["path"] not in line
+
+
+@pytest.mark.parametrize(
+    ("program", "cause"),
+    [
+        ("import time; time.sleep(60)", "the check did not finish within 0.5 s"),
+        ("import sys; sys.exit(3)", "ran out of memory or was killed"),
+    ],
+    ids=["timeout", "memory"],
+)
+def test_ac9_a_check_that_did_not_finish_is_not_called_a_host_that_cannot_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    program: str,
+    cause: str,
+) -> None:
+    quick = sandbox.OpLimits(memory_mb=1024, page_wall_s=0.5, answer_bytes=4096)
+    monkeypatch.setattr(sandbox, "OP_LIMITS", {**sandbox.OP_LIMITS, "open": quick})
+    monkeypatch.setattr(sandbox, "DEFAULT_ARGV", (sys.executable, "-c", program))
+    assert main(["inspect", "never-read.pdf"]) == EXIT_NOT_LOCKED
+    said = capsys.readouterr()
+    (line,) = said.err.splitlines()
+    assert said.out == "" and "cannot be locked" not in line
+    assert "could not check that children can be locked: " in line and cause in line
+
+
+def test_ac9_the_stated_cause_stays_one_short_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    detail = "step\nforged line\x1b[31m\u2028" + "x" * 1000
+    answer = json.dumps({"ok": False, "code": "not_locked", "detail": detail})
+    program = f"import sys; sys.stdin.read(); sys.stdout.write({answer!r})"
+    monkeypatch.setattr(sandbox, "DEFAULT_ARGV", (sys.executable, "-c", program))
+    with pytest.raises(sandbox.LockUnavailable) as raised:
+        sandbox.require_lock()
+    line = str(raised.value)
+    assert line.startswith("step forged line [31m x")
+    assert line.isprintable() and line.isascii() and len(line) < 300
+
+
 @pytest.mark.parametrize("missing", ["_restrict_paths", "_install_filter"])
 def test_ac9_a_lock_that_refuses_nothing_does_not_pass_the_check_at_start(
     monkeypatch: pytest.MonkeyPatch, missing: str
@@ -891,7 +962,8 @@ def test_ac9_a_lock_that_refuses_nothing_does_not_pass_the_check_at_start(
         "sys.exit(child.main())\n"
     )
     monkeypatch.setattr(sandbox, "DEFAULT_ARGV", (sys.executable, "-c", program))
-    with pytest.raises(sandbox.LockUnavailable, match="ended failed without proving its lock"):
+    probe = {"_restrict_paths": "reading /proc/self/status", "_install_filter": "signalling"}
+    with pytest.raises(sandbox.LockUnavailable, match=probe[missing]):
         sandbox.require_lock()
 
 
@@ -915,7 +987,7 @@ def test_ac9_a_child_that_cannot_start_fails_the_check_at_start(
         raise BlockingIOError(11, "Resource temporarily unavailable")
 
     monkeypatch.setattr(sandbox.subprocess, "Popen", popen)
-    with pytest.raises(sandbox.LockUnavailable, match="no child process could be started"):
+    with pytest.raises(sandbox.LockUnchecked, match="no child process could be started"):
         sandbox.require_lock()
 
 
@@ -963,7 +1035,14 @@ def test_ac10_a_call_through_another_architecture_kills_the_child() -> None:
     page.write(bytes([0x53, 0xB8, 20, 0, 0, 0, 0xCD, 0x80, 0x5B, 0xC3]))
     address = ctypes.addressof(ctypes.c_char.from_buffer(page))
     assert ctypes.CFUNCTYPE(ctypes.c_int)(address)() > 0"""
-    assert _ending(body, unlocked=True) is sandbox.Outcome.OK
+    control = _ending(body, unlocked=True)
+    if control is sandbox.Outcome.CRASHED:
+        sandbox.require_lock()  # the skip never stands in for a lock that does not work
+        pytest.skip(
+            "int 0x80 faults without the lock too (a kernel without IA32 emulation): "
+            "there is no other entry to close"
+        )
+    assert control is sandbox.Outcome.OK
     assert _ending(body) is sandbox.Outcome.CRASHED
 
 

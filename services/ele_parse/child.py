@@ -11,7 +11,8 @@ written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
 
 Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile``, ``--threads`` (the limits it
 applies to itself first; without ``--threads`` it can start none). Request: ``{"op": "lock"}``
-(the server's check at start: lock, prove it, answer), ``{"op": "open", "path": ...}``,
+(the server's check at start: lock, prove it, answer;
+a step that fails is answered ``not_locked`` with its name), ``{"op": "open", "path": ...}``,
 ``{"op": "summary", "path": ...}``, ``{"op": "pages", "path": ..., "first": n, "last": m,
 "token_sample": k}``, ``{"op": "extract", "path": ..., "page": n, "outline": bool}`` (ONE page,
 ``page_runner.py``) or ``{"op": "render", "path": ..., "page": n, "levels": [...]}``. (The request
@@ -159,6 +160,16 @@ def _request_file(request: dict[str, Any]) -> Path | None:
     return Path(str(request["path"])) if "path" in request else None
 
 
+def _check_lock(request: dict[str, Any], *, threads: bool) -> dict[str, Any]:
+    """The answer to op ``lock``: the proof, or which step failed. No PDF is ever opened for
+    it, so the words are this code's and the kernel's (``sandbox.require_lock`` prints them)."""
+    try:
+        lockdown.lock(_request_file(request), threads=threads)
+        return {"ok": True, "result": lockdown.proof()}
+    except lockdown.LockError as exc:
+        return {"ok": False, "code": sandbox.NOT_LOCKED, "detail": lockdown.describe(exc)}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ele-parse-child")
     parser.add_argument("--memory-mb", type=int, required=True)
@@ -177,10 +188,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     answer_fd = _claim_answer_channel()
     try:
         request = json.loads(sys.stdin.buffer.read())  # the parent's JSON, no byte of a PDF
-        lockdown.lock(_request_file(request), threads=args.threads)
+        answer: dict[str, Any] | bytes
         if request.get("op") == "lock":
-            answer: dict[str, Any] | bytes = {"ok": True, "result": lockdown.proof()}
+            answer = _check_lock(request, threads=args.threads)
         else:
+            lockdown.lock(_request_file(request), threads=args.threads)
             answer = handle(request)
         _write_answer(answer_fd, answer)
     except MemoryError:
