@@ -30,7 +30,7 @@ import pytest
 from services.ele_parse import __main__ as command_line
 from services.ele_parse import app, contract, frames, lockdown, page_runner, sandbox
 
-from tests.unit.test_ele_parse_lockdown import (
+from tests.unit.support_ele_parse_lock import (
     _free_port,
     _output,
     _probe,

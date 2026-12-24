@@ -39,7 +39,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -130,12 +130,16 @@ class OpLimits:
     threads: bool = False
     answer_bytes: int = contract.MAX_ANSWER_BYTES
     range_cap_s: float = 300.0
+    # the threads that can be busy at once: the kernel adds up the CPU time of all of them, so
+    # the CPU limit is the deadline that many times
+    cpus: int = 1
 
     def timeout_for(self, units: int) -> float:
         return min(self.page_wall_s * units, self.range_cap_s)
 
     def limits_for(self, timeout_s: float) -> Limits:
-        return Limits(self.memory_mb, cpu_seconds_for(timeout_s), self.nofile, self.threads)
+        cpu_seconds = cpu_seconds_for(timeout_s * self.cpus)
+        return Limits(self.memory_mb, cpu_seconds, self.nofile, self.threads)
 
 
 # summary and pages keep today's numbers (``app.Config`` can still override them from the
@@ -406,15 +410,21 @@ class LockUnchecked(LockUnavailable):
 
 
 def require_lock() -> int:
-    """Start a real child that locks itself and proves it (``lockdown.proof``), the way every
-    child of the service will; the Landlock ABI, or ``LockUnavailable`` (``LockUnchecked`` when
-    the check could not be carried out)."""
+    """Start real children that lock themselves and prove it (``lockdown.proof``), the way every
+    child of the service will: one without threads, then one with them (which also seals
+    itself). The Landlock ABI, or ``LockUnavailable`` (``LockUnchecked`` when a check could not
+    be carried out)."""
+    _require_lock_of(threads=False)
+    return _require_lock_of(threads=True)
+
+
+def _require_lock_of(*, threads: bool) -> int:
     wall = OP_LIMITS["open"].page_wall_s
     try:
         done = run(
             {"op": "lock"},
             timeout_s=wall,
-            limits=OP_LIMITS["open"].limits_for(wall),
+            limits=replace(OP_LIMITS["open"], threads=threads).limits_for(wall),
             answer_bytes=_MAX_REFUSAL_BYTES,
         )
     except NotStarted as exc:

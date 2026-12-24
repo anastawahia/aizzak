@@ -4,7 +4,9 @@ Reads one JSON object on stdin, writes one on stdout. It first puts itself under
 ``sandbox.py`` (address space, CPU seconds, no file writes, few descriptors), then, once it has
 read the request, locks itself (``lockdown.py``: it can read the request's file and the code and
 nothing else, and cannot signal, start or reach another process); only then is PyMuPDF imported
-and the file opened. So whatever a hostile PDF does is bounded to this process.
+and the file opened. So whatever a hostile PDF does is bounded to this process. With
+``--threads`` it starts what needs threads right after the lock and then seals itself
+(``lockdown.seal``: no further thread), still before PyMuPDF is imported.
 
 Schema-2 operations (``extract``, ``render``) answer with a BINARY frame (``frames.py``) instead,
 written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
@@ -160,12 +162,18 @@ def _request_file(request: dict[str, Any]) -> Path | None:
     return Path(str(request["path"])) if "path" in request else None
 
 
+def _load_engine(request: dict[str, Any]) -> None:
+    """Where a child with ``--threads`` starts all its threads: after ``lock``, before ``seal``,
+    and before any byte of the request's file is read. Nothing yet: the recogniser's sessions are
+    built here (``PR-C``)."""
+
+
 def _check_lock(request: dict[str, Any], *, threads: bool) -> dict[str, Any]:
     """The answer to op ``lock``: the proof, or which step failed. No PDF is ever opened for
     it, so the words are this code's and the kernel's (``sandbox.require_lock`` prints them)."""
     try:
         lockdown.lock(_request_file(request), threads=threads)
-        return {"ok": True, "result": lockdown.proof()}
+        return {"ok": True, "result": lockdown.proof(threads=threads)}
     except lockdown.LockError as exc:
         return {"ok": False, "code": sandbox.NOT_LOCKED, "detail": lockdown.describe(exc)}
 
@@ -193,6 +201,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             answer = _check_lock(request, threads=args.threads)
         else:
             lockdown.lock(_request_file(request), threads=args.threads)
+            if args.threads:
+                _load_engine(request)
+                lockdown.seal()
             answer = handle(request)
         _write_answer(answer_fd, answer)
     except MemoryError:

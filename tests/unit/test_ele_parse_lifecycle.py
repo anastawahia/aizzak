@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -22,6 +21,7 @@ import pytest
 from services.ele_parse import app, contract, frames, page_runner, sandbox
 
 from tests.unit.support_ele_parse import same_descriptors
+from tests.unit.support_ele_parse_lock import _free_port
 
 _APPLY: Final = (
     "import os, signal, sys, threading, time; from services.ele_parse import sandbox; "
@@ -164,12 +164,6 @@ def test_s21_the_process_limit_is_the_operations() -> None:
     assert all(limit.threads is False for limit in sandbox.OP_LIMITS.values())
     other = sandbox.OpLimits(memory_mb=256, page_wall_s=1.0, threads=True).limits_for(1.0)
     assert sandbox.child_argv(other)[-1] == "--threads"
-
-
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
 
 
 @_NOT_ROOT
@@ -331,3 +325,59 @@ def test_r5_room_is_kept_for_the_verdicts_still_to_come(
     taken = sum(len(part.data) for part in frame.parts)
     assert taken <= bound - frames.MAX_HEADER_BYTES - len(frames.MAGIC) - 4
     assert [part.kind for part in frame.parts if part.page == 2] == ["page_json"]
+
+
+# ------------------------------------------------ AC-C-9: the CPU limit of an operation's threads
+@pytest.mark.parametrize(
+    ("cpus", "timeout_s", "seconds"),
+    [(1, 25.0, 25), (1, 0.2, 1), (2, 45.0, 90), (2, 44.6, 90), (4, 90.0, 360)],
+)
+def test_ac_c9_the_cpu_limit_is_the_deadline_times_the_threads(
+    cpus: int, timeout_s: float, seconds: int
+) -> None:
+    op = sandbox.OpLimits(memory_mb=256, page_wall_s=timeout_s, cpus=cpus)
+    assert op.limits_for(timeout_s).cpu_seconds == seconds
+
+
+def test_ac_c9_the_operations_of_today_keep_their_cpu_limit() -> None:
+    for name, op in sandbox.OP_LIMITS.items():
+        assert op.cpus == 1, name
+        for timeout_s in (op.page_wall_s, 3 * op.page_wall_s + 0.5):
+            assert op.limits_for(timeout_s).cpu_seconds == sandbox.cpu_seconds_for(timeout_s)
+
+
+_TWO_BUSY_THREADS: Final = """
+import sys, threading, time
+from services.ele_parse import sandbox
+sandbox.apply_limits(sandbox.OpLimits(512, 1.0, threads=True, cpus={cpus}).limits_for(1.0))
+sys.stdin.read()
+import hashlib
+
+
+def busy():
+    block = bytes(1 << 20)
+    while time.process_time() < 1.6:  # of all threads: past one deadline, under two
+        hashlib.sha256(block).digest()  # releases the GIL, so both threads are busy at once
+
+
+threads = [threading.Thread(target=busy) for _ in range(2)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print("done")
+"""
+
+
+@pytest.mark.parametrize(
+    ("cpus", "outcome"), [(1, sandbox.Outcome.TIMEOUT), (2, sandbox.Outcome.OK)]
+)
+def test_ac_c9_the_kernel_adds_up_the_time_of_both_threads(
+    cpus: int, outcome: sandbox.Outcome
+) -> None:
+    limits = sandbox.OpLimits(512, 1.0, threads=True, cpus=cpus).limits_for(1.0)
+    program = _TWO_BUSY_THREADS.format(cpus=cpus)
+    done = sandbox.run(
+        {}, timeout_s=30.0, limits=limits, answer_bytes=64, argv=[sys.executable, "-c", program]
+    )
+    assert done.outcome is outcome
