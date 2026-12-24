@@ -28,7 +28,7 @@
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
 | 7 | البناء | backend-developer، وdevops-engineer | 🟡 | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
 | 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL، خمسة أخطاء في عزل السطور واتجاهها. وما عداها أخضر |
-| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | على نسخة ثابتة من `a9e122a`، بالتوازي مع الإصلاح. ويُراجع فرق الإصلاح بعده |
+| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS**، وأُغلقت S‑30 ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة جارية، على نسخة ثابتة بالتوازي مع الإصلاح. ويُراجع فرق الإصلاح بعده |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
 | 11 | بوابة `G1`: التراخيص | بشري | ⏸ | `inc-2/notices.md` | شرط قبل الدمج |
 | 12 | بوابة ② الدمج | بشري | ⏸ | | |
@@ -80,6 +80,8 @@
 | قبل `G2` | **المالك:** مراجعة وسم 14 صفحة أخرى على الأقل ونص 200 سطر (`H3`) | LLD §2.4 |
 | `G2` | **qa-engineer:** دوائر الأطراف الصغيرة (دون 9.6 pt) الملاصقة لنص: هل تُقرأ `Q`؟ | [`design.md`](inc-2/pr-c/design.md) §3.8 |
 | `G2` | **backend-developer:** أعلى رموز وبايتات نص للصفحة في `f1_ms1.py`، وتجربة صفحة واحدة عبر `docker run` أولاً | [`design.md`](inc-2/pr-c/design.md) §3.10 |
+| `G2`، وشرط لـ`PR‑F` | **qa-engineer ثم المالك:** S‑35: حدّ ذاكرة ابن التعرّف. 1,280 MiB ضيق (قيس 1,240 في صفحة عدائية)، واثنان عند 2,560 فوق سقف الحاوية | [`security-review.md`](inc-2/pr-c/security-review.md) |
+| قبل `PR‑F` | **backend-developer:** S‑34: S‑26 تشمل التعرّف والمسح (صفحة عدائية تحجز خانة 45 ث، والطلب حتى 300). وعند تثبيت النموذج يُفحص أنه بلا `external_data` (S‑32) | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | `G2`، قبل `PR‑F` | **المالك:** قبول قياس `F1‑MS‑1`. ويُعاد فيه قياس حدّ العناصر وميزانية النص على العيّنات الحقيقية | LLD §6.2 |
 | قبل `PR‑H` | **المالك:** QA‑B‑6 (ج)، السطر العربي أو العبري الخالص يُعكس | `inc-2/pr-b/test-plan.md` |
 | `PR‑H` | S‑2 وS‑3 وS‑5 من `PR‑A`: المحارف الخفية وأرقام النصوص الأخرى في `read_quantity` قبل تخزين الكميات | `inc-2/pr-a/security-review.md` |

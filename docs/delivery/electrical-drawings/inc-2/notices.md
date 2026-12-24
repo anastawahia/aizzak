@@ -2,7 +2,7 @@
 
 # سجلّ `G1`: ما تحمله العجلات داخل ثنائياتها (INC‑2 `PR‑C`)
 
-**الحالة:** مسودة للمالك. يراجعها `security-reviewer`، ويقبلها المالك قبل الدمج. **التاريخ:** 2026‑12‑25.
+**الحالة:** راجعه `security-reviewer` ([`security-review.md`](pr-c/security-review.md))، وصُحّح السطران ⚠️ 2 و3 بمراجعته. ينتظر قبول المالك قبل الدمج. **التاريخ:** 2026‑12‑25.
 
 ## الملخص للمالك
 
@@ -16,8 +16,8 @@
 | ⚠️ | المكوّن وموضعه | لماذا لا يغطيه القائم | توصيتي (القرار لك) |
 |---|---|---|---|
 | 1 | `libstdc++_nonshared.a` مربوطة ساكنةً داخل `onnxruntime` (`GPL-3.0-or-later WITH GCC-exception-3.1`) | D‑38 أقرّت هذا الترخيص لـ`numpy` وحدها، وأقرّت لـ`onnxruntime` ‏`curl` و`BSL-1.0` فقط | **إقرارها.** الاستثناء نفسه الذي أقررته، ويسمح بالتوزيع مع أي ترخيص |
-| 2 | **Intel IPP ICV** داخل `cv2` في `app` (amd64 وحدها): ‏Intel Simplified Software License | مملوك: ثنائي فقط، ويمنع الهندسة العكسية. وNFR‑LIC‑07 يرفض المملوك المربوط داخل العملية متى أتيحت المنصة بـAGPL | **لا يُقرّ دائماً.** إقرار مؤقت ما دامت المنصة `Proprietary` (D‑24)، وشرطه أن يُحلّ قبل أي انتقال إلى AGPL: ببناء OpenCV بـ`WITH_IPP=OFF`، أو بالاستغناء عنه |
-| 3 | **OpenSSL 1.1.1w** مربوطة ساكنةً في `libavformat` في `app` | ترخيص OpenSSL/SSLeay خارج القائمة. والإصدار انتهى دعمه في 2023‑09 | **قرار أمني أكثر منه ترخيصياً.** لا أوصي بإقراره بلا متابعة: `camelot` لا يحتاج فيديو ولا شبكة (تقديري، لم أختبره). أقرّه مؤقتاً بموعد، وتُفحص إزالة FFmpeg (ببناء خاص) |
+| 2 | **Intel IPP ICV** داخل `cv2` في `app` (amd64 وحدها): ‏Intel Simplified Software License | مملوك: ثنائي فقط، ويمنع الهندسة العكسية. وNFR‑LIC‑07 يرفض المملوك المربوط داخل العملية، **وهو نافذ اليوم** (D‑24 أبقته سارياً) | **لا يُقرّ دائماً.** استثناء مؤقت مكتوب من متطلب نافذ، وموعده قبل أول نشر على خادم. والحلّ بناء OpenCV بـ`WITH_IPP=OFF` |
+| 3 | **OpenSSL 1.1.1w** مربوطة ساكنةً في `libavformat` في `app` | ترخيص OpenSSL/SSLeay خارج القائمة، وفيه شرط إعلان يُعرف أنه لا يتوافق مع عائلة GPL، فيمسّه NFR‑LIC‑07 أيضاً. والإصدار انتهى دعمه في 2023‑09 | **استثناء مؤقت بالموعد نفسه.** لم تجد المراجعة الأمنية طريقاً إليه من مدخل غير موثوق (قراءة شيفرة، لا تتبّع): لا يعمل إلا حين يفتح `cv2.VideoCapture` عنواناً شبكياً، ولا شيء عندنا يفعل ذلك. وبناء OpenCV بـ`WITH_FFMPEG=OFF` يزيله ومعه السطر 4 |
 | 4 | FFmpeg (`libavcodec` و`avformat` و`avutil` و`swscale` و`swresample`) في `app`: ‏`LGPL-2.1-or-later` | LGPL ليست في القائمة (أُقرّت لـ`pyphen` وحدها) | **إقرارها لهذه الحزمة.** مربوطة ديناميكياً ومتوافقة مع AGPL. ومعها التزام عند التوزيع: نص الترخيص، وإتاحة مصدرها |
 | 5 | `libquadmath` في `app` (amd64 وحدها): ‏`LGPL-2.1-or-later` | كذلك | **إقرارها** مع الرابعة |
 | 6 | `libgfortran` (`GPL-3.0 WITH GCC-exception`) وLAPACK (`BSD-3-Clause-Open-MPI`) داخل OpenCV | D‑38 لـ`onnxruntime` و`numpy` وحدهما | **إقرارها** على سابقة D‑38 |
@@ -70,7 +70,7 @@
 | pybind11 (في وحدة بايثون) | لم يُحدد | BSD-3-Clause | قسم في الإشعارات | NFR‑LIC‑01 |
 | **`libstdc++_nonshared.a`** | من GCC toolset (‏`.comment`: ‏14.2.1 و8.5.0) | `GPL-3.0-or-later WITH GCC-exception-3.1` | `Privacy.md`، قسم «Disabling Telemetry»: يذكرها مربوطة ضمناً | ⚠️ 1 |
 
-**ما في الإشعارات ولم أجد له أثراً:** ‏ggml، وTensorFlow، وCaffe، وCNTK، وgoogletest، وbenchmark، وglog، وOpenSSL، وRapidJSON (ومعه رخصة JSON)، وLLVM، وPIL، وOpenMPI، وopenucx، وmpi4py، وTriton، وcutlass، وDawn، وcoremltools، وemsdk، وغيرها. أغلبها لنسخ GPU أو منصات أخرى أو لأدوات البناء. انظر ⚠️ 8.
+**ما في الإشعارات ولم أجد له أثراً:** ‏ggml، وTensorFlow، وCaffe، وCNTK، وgoogletest، وbenchmark، وglog، وOpenSSL، وRapidJSON (ومعه رخصة JSON)، وLLVM، وPIL، وOpenMPI، وopenucx، وmpi4py، وTriton، وcutlass، وDawn، وcoremltools، وemsdk، وXNNPACK (‏BSD)، و`intel/dnnl` (‏Apache‑2.0)، وxbyak (‏BSD)، وغيرها. أغلبها لنسخ GPU أو منصات أخرى أو لأدوات البناء. انظر ⚠️ 8.
 
 **ثلاثة نماذج مثال داخل العجلة:** ‏`onnxruntime/datasets/` فيه `logreg_iris.onnx` و`mul_1.onnx` و`sigmoid.onnx`. هي أمثلة صغيرة من Microsoft ضمن ترخيص العجلة (MIT)، لا نماذج قراءة، ولا يفتحها شيء في الخدمة. فهي تدخل الصورة، ولم أحذفها.
 
