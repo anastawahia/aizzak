@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 import yaml
-from services.ele_parse import sandbox
+from services.ele_parse import app, sandbox
 
 _ROOT = Path(__file__).resolve().parents[2]
 _COMPOSE = _ROOT / "docker-compose.yml"
@@ -141,7 +141,10 @@ def test_ele_parse_has_cpu_memory_and_process_limits(parser: dict[str, Any]) -> 
     limits = parser["deploy"]["resources"]["limits"]
     assert re.fullmatch(r"\$\{ELE_PARSE_CPUS:-[0-9.]+\}", str(limits["cpus"]))
     assert re.fullmatch(r"\$\{ELE_PARSE_MEM:-[0-9]+[mg]\}", str(limits["memory"]))
-    assert isinstance(limits["pids"], int) and 0 < limits["pids"] <= 128
+    # exactly the numbers the owner set for INC-2 PR-C (LLD 3.7.6): raising one is a decision
+    assert _default(limits["cpus"]) == "3.0"
+    assert _default(limits["memory"]) == "3g"
+    assert limits["pids"] == 192
     # The service-level key is not used next to `deploy.resources.limits` (Compose 5 refuses it).
     assert "pids_limit" not in parser
 
@@ -185,6 +188,49 @@ def test_ele_parse_has_a_healthcheck_and_the_child_limits_are_named(
     ):
         assert key in env, key
     assert env["ELE_PARSE_STAGE_ROOT"] == _STAGE_MOUNT
+
+
+# the settings of recognition (INC-2 PR-C, LLD 3.7.3): name -> the value Compose falls back to
+_RECOGNITION = {
+    "ELE_PARSE_OCR_THREADS": "2",
+    "ELE_PARSE_MODELS_DIR": "/app/models",
+    "ELE_PARSE_EXTRACT_MEMORY_MB": "1280",
+    "ELE_PARSE_OCR_MEMORY_MB": "2560",
+    "ELE_PARSE_PAGE_TIMEOUT_OCR_S": "45",
+    "ELE_PARSE_PAGE_TIMEOUT_SCAN_S": "90",
+}
+
+
+def test_ele_parse_is_given_the_settings_of_recognition_at_the_codes_own_defaults(
+    parser: dict[str, Any],
+) -> None:
+    env = parser["environment"]
+    assert {name: _default(env[name]) for name in _RECOGNITION} == _RECOGNITION
+    assert set(app.RANGES) == set(_RECOGNITION) - {"ELE_PARSE_MODELS_DIR"}
+    for name, (default, _low, _high) in app.RANGES.items():
+        assert _RECOGNITION[name] == str(default), name
+    assert _RECOGNITION["ELE_PARSE_MODELS_DIR"] == str(app.DEFAULT_MODELS_DIR)
+    # and the service accepts exactly what Compose hands it
+    config = app.Config.from_env({k: _default(v) for k, v in env.items() if ":-" in str(v)})
+    assert config == app.Config.from_env({})
+
+
+def test_the_settings_of_recognition_reach_no_other_service(compose: dict[str, Any]) -> None:
+    for name, spec in compose["services"].items():
+        if name != "ele-parse":
+            assert not set(_RECOGNITION) & set(spec.get("environment") or {}), name
+
+
+def test_every_setting_of_recognition_is_named_in_env_example_without_a_value() -> None:
+    lines = _ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    for name in _RECOGNITION:
+        assert f"{name}=" in lines, name
+
+
+def test_no_model_is_mounted_into_ele_parse(parser: dict[str, Any]) -> None:
+    """PR-C ships no model: recognition stays off (``recognizer: null``) until PR-F bakes one
+    into the image; a volume or a bind mount would be a second, unreviewed way in."""
+    assert not any("models" in str(volume) for volume in parser["volumes"])
 
 
 def test_ele_parse_image_is_its_own_not_the_app_image(parser: dict[str, Any]) -> None:

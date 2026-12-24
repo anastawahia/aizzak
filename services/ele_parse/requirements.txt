@@ -3,15 +3,45 @@
 # O16), so every line carries the hashes pip may accept. A requirement without a hash, or a
 # version other than the one pinned, fails the install.
 #
-# pymupdf: the one third-party runtime dependency, pinned to the version CI resolved for the
-# project's own `pymupdf>=1.24,<2` (pyproject.toml, `parsers` extra) on 2026-11-02. It has no
-# dependencies of its own and ships as a self-contained abi3 wheel, so the image needs no
-# compiler. Hashes: the two manylinux_2_28 wheels (linux/amd64, the platform build-push.sh
-# builds, and linux/aarch64); no sdist, so a platform without a wheel fails instead of
-# compiling. Licence: AGPL-3.0 -- flagged by `deploy/supply-chain/scan.sh`.
+# Two groups of runtime packages, and no other (tests/unit/test_supply_chain_check.py pins the
+# list): PyMuPDF, which reads the PDF, and ONNX Runtime with NumPy and its three dependencies,
+# which read the text drawn as strokes (WireTwin INC-2 PR-C; no RapidOCR and no OpenCV, owner
+# C-Q-1). Hashes: the wheels of linux/amd64 (the platform build-push.sh builds) and of
+# linux/aarch64, checked against PyPI; no sdist, so a platform without a wheel fails instead of
+# compiling. A pure-Python wheel is one file, so one hash, for both.
+#
+# The licences scan.sh reads are the DECLARED ones. What onnxruntime and numpy carry inside
+# their binaries is recorded in docs/delivery/electrical-drawings/inc-2/notices.md (SRS D-38),
+# and that record is read again on every change of either version.
+#
+# pymupdf: pinned to the version CI resolved for the project's own `pymupdf>=1.24,<2`
+# (pyproject.toml, `parsers` extra) on 2026-11-02. It has no dependencies of its own and ships
+# as a self-contained abi3 wheel. Licence: AGPL-3.0 -- flagged by
+# `deploy/supply-chain/scan.sh`.
 pymupdf==1.28.2 \
     --hash=sha256:397d6715c1f0df7548a92d0afd8ce370fc48fa47aeefac16be2bc04a16a8227f \
     --hash=sha256:3050a233dde1211efe89ada74e2add6238436434159f46097a1423aad2842545
+
+# onnxruntime (CPU): the recogniser's and the detector's sessions. MIT. It carries telemetry on
+# Linux, ON unless told otherwise: the service sets ORT_DISABLE_TELEMETRY for its children
+# (sandbox.child_env) and calls disable_telemetry_events (recognize.py).
+onnxruntime==1.32.0 \
+    --hash=sha256:99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8 \
+    --hash=sha256:e36c187006e7a7c8b8d6d57f1a209dd63f52430dca6c282b177718ad6b841054
+
+# numpy: the pictures of the lines, the CTC decoding and the detector's map.
+numpy==2.5.5 \
+    --hash=sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507 \
+    --hash=sha256:a0750f2156d53446caca85663d0b65d67214e1664b9050454a731ea1418d176a
+
+# Required by onnxruntime (with numpy): BSD-3-Clause, Apache-2.0, Apache-2.0 OR BSD-2-Clause.
+protobuf==7.37.1 \
+    --hash=sha256:bd78ca54d30a0569dafd4230d20891906145c06a98343e83bf71b186fca81417 \
+    --hash=sha256:c494ba8431716cae99d878cf5c7bacb778e4037b0da3c9b060e93e799705801b
+flatbuffers==26.12.11 \
+    --hash=sha256:d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
 
 # pip itself: upgraded in the same install (the base image seeds an older pip with six known
 # advisories, INC0-Q-10). 26.3 and not 26.2: pip 26.2 vendors certifi 2026.06.17, which still

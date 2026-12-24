@@ -2,16 +2,23 @@
 #
 # The isolated PDF inspector: PyMuPDF behind a stdlib HTTP server, one limited child process per
 # request. It holds no secret, no database client and no Vault client, and Compose puts it on an
-# `internal: true` network only. Nothing in `src/` is copied in: the service imports the standard
-# library and PyMuPDF and nothing else.
+# `internal: true` network only. Nothing in `src/` is copied in. The server imports the standard
+# library only; its children import PyMuPDF, and the ones that read drawn text NumPy and ONNX
+# Runtime too.
+#
+# NO RECOGNISER OR DETECTOR MODEL is in this image (WireTwin INC-2 PR-C): the model is chosen at
+# G2 and baked in by PR-F (the only .onnx files are the three toy examples inside the onnxruntime
+# wheel). Until then ELE_PARSE_MODELS_DIR (/app/models) does not exist here, `/health` answers
+# `recognizer: null`, and a request to recognise or to scan is 503.
 #
 # Base image PINNED by tag AND by the digest of the multi-arch index (security review C-12): the
 # tag documents the intent, the digest is what is pulled, so a rebuilt tag cannot change this
 # image silently. Refresh both together on purpose (docker buildx imagetools inspect <tag>).
-# Dependencies install with `--require-hashes` from requirements.txt (PyMuPDF and pip, hashes
-# of every wheel pip may accept). Single stage and no OS packages: PyMuPDF's manylinux wheel
-# bundles MuPDF, so there is no compiler, no apt layer and no build tool in the final image. (The
-# healthcheck uses python's urllib, not curl, for the same reason.)
+# Dependencies install with `--require-hashes` from requirements.txt (the runtime packages and
+# pip, with the hash of every wheel pip may accept). Single stage and no OS packages: every
+# wheel is manylinux and carries its own libraries, so there is no compiler, no apt layer and no
+# build tool in the final image. (The healthcheck uses python's urllib, not curl, for the same
+# reason.) The wheels' own licence and notice files stay in the image with them.
 FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
 
 ENV PYTHONUNBUFFERED=1 \
