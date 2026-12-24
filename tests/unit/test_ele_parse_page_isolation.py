@@ -490,7 +490,7 @@ def test_ac6_no_header_field_a_child_wrote_reaches_the_client(tmp_path: Path) ->
 
     blob = page_runner.extract(_plain_file(tmp_path), [1], run=_runner(pages))
     assert set(frames.decode(blob).header) == {"schema", "op", "service_version", "parts"}
-    assert frames.decode(blob).header["service_version"] == "2.1.1"
+    assert frames.decode(blob).header["service_version"] == "2.2.0"
 
 
 def test_ac6_a_page_that_does_not_fit_the_answer_is_not_attempted(

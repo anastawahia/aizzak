@@ -28,6 +28,7 @@ from services.ele_parse import (
     child,
     contract,
     frames,
+    lockdown,
     page_runner,
     sandbox,
 )
@@ -235,7 +236,7 @@ def test_rework_s3_a_long_word_never_takes_the_sample_past_its_cap() -> None:
 
 def test_the_service_and_pipeline_versions_are_the_expected_ones() -> None:
     # INC-2 PR-B: schema 2 operations arrive, so the major version moves (LLD 6.1)
-    assert SERVICE_VERSION == "2.1.1" and PIPELINE_VERSION == "1.4.0"
+    assert SERVICE_VERSION == "2.2.0" and PIPELINE_VERSION == "1.4.0"
 
 
 def test_two_inspections_of_one_file_are_the_same_bytes(tmp_path: Path) -> None:
@@ -364,8 +365,10 @@ def test_the_child_sets_its_limits_before_it_touches_a_pdf(monkeypatch: pytest.M
     monkeypatch.setattr(sandbox, "apply_limits", lambda limits: order.append(f"limits:{limits}"))
     monkeypatch.setattr(child, "handle", handle)
     monkeypatch.setattr(sys, "stdin", _Stdin())
+    # never the real lock here: it cannot be undone and would lock the pytest process itself
+    monkeypatch.setattr(lockdown, "lock", lambda path, *, threads: order.append(f"lock:{path}"))
     assert child.main(["--memory-mb", "256", "--cpu-seconds", "9"]) == 0
-    assert order == [f"limits:{sandbox.Limits(256, 9, 64)}", "handle"]
+    assert order == [f"limits:{sandbox.Limits(256, 9, 64)}", "lock:None", "handle"]
 
 
 def test_the_real_child_command_line_carries_the_limits() -> None:
@@ -742,7 +745,7 @@ def test_the_real_child_answers_an_extract_with_a_frame_under_its_limits(tmp_pat
         (2, "page_json"),
         (2, "primitives"),
     ]
-    assert frame.header["service_version"] == SERVICE_VERSION == "2.1.1"
+    assert frame.header["service_version"] == SERVICE_VERSION == "2.2.0"
     assert json.loads(frame.parts[0].data)["attribution"] == "exact"
 
 
@@ -821,7 +824,7 @@ def test_health_lists_the_schemas_and_no_recogniser_yet(server: Any) -> None:
     conn.request("GET", "/health")
     body = json.loads(conn.getresponse().read())
     assert body["schema"] == 1 and body["schemas"] == [1, 2]
-    assert body["recognizer"] is None and body["service_version"] == "2.1.1"
+    assert body["recognizer"] is None and body["service_version"] == "2.2.0"
     assert app.recognizer_status() is None
 
 

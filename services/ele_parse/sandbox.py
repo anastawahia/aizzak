@@ -2,8 +2,11 @@
 
 Every request gets its own ``python -m services.ele_parse.child``, which calls ``apply_limits``
 as the FIRST thing it does -- before it imports PyMuPDF or opens the file: ``RLIMIT_AS``
-(memory), ``RLIMIT_CPU``, ``RLIMIT_FSIZE = 0`` (no file writes), ``RLIMIT_NOFILE`` and
-``RLIMIT_NPROC`` (no new process or thread). Neither the child nor the server can be read through
+(memory), ``RLIMIT_CPU``, ``RLIMIT_FSIZE = 0`` (no file writes), ``RLIMIT_NOFILE`` and, unless
+the operation needs threads, ``RLIMIT_NPROC = 0`` (no new process or thread). Once it has read
+its request and before it touches the file, the child also locks itself with Landlock and seccomp
+(``lockdown.py``, S-21). The server does not start on a host where that lock does not work
+(``require_lock``). Neither the child nor the server can be read through
 ``/proc`` by another process of the same user (``forbid_dumping``). The limits
 travel as arguments of the child. (``subprocess``'s ``preexec_fn`` would set them one step
 earlier, between ``fork`` and ``exec``, but Python documents it as unsafe in a threaded parent
@@ -42,7 +45,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from services.ele_parse import contract, frames
+from services.ele_parse import contract, frames, lockdown
 
 _MIB: Final = 1024 * 1024
 ROOT: Final = Path(__file__).resolve().parents[2]  # the directory that holds ``services``
@@ -61,6 +64,8 @@ _DRAIN_S: Final = 1.0  # what is left in a pipe of a child that has exited is re
 _CANCEL_POLL_S: Final = 0.25  # how often a running child's caller is asked whether it still waits
 _PR_SET_DUMPABLE: Final = 4
 _MAX_REFUSAL_BYTES: Final = 4 * 1024  # a refusal is a short JSON object, never a result
+NOT_LOCKED: Final = "not_locked"  # the code of the answer to op ``lock`` when a step failed
+_MAX_CAUSE_CHARS: Final = 200
 # one page's frame: its page JSON and its bundle, each at its bound, and the header around them
 PAGE_ANSWER_BYTES: Final = (
     len(frames.MAGIC)
@@ -107,7 +112,7 @@ class Limits:
     memory_mb: int
     cpu_seconds: int
     nofile: int = _NOFILE
-    nproc: int = 0
+    threads: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +124,10 @@ class OpLimits:
     memory_mb: int  # RLIMIT_AS
     page_wall_s: float
     nofile: int = _NOFILE  # RLIMIT_NOFILE
-    # RLIMIT_NPROC: 0 refuses every fork and thread. The kernel compares it with the processes
-    # and threads of the whole USER, so another value must count the server and the other child.
-    nproc: int = 0
+    # False: RLIMIT_NPROC = 0 and the filter allows no ``clone``. True: threads, never a process
+    # (the filter alone holds that; the kernel counts RLIMIT_NPROC over the whole USER, so no
+    # number would bound one child).
+    threads: bool = False
     answer_bytes: int = contract.MAX_ANSWER_BYTES
     range_cap_s: float = 300.0
 
@@ -129,7 +135,7 @@ class OpLimits:
         return min(self.page_wall_s * units, self.range_cap_s)
 
     def limits_for(self, timeout_s: float) -> Limits:
-        return Limits(self.memory_mb, cpu_seconds_for(timeout_s), self.nofile, self.nproc)
+        return Limits(self.memory_mb, cpu_seconds_for(timeout_s), self.nofile, self.threads)
 
 
 # summary and pages keep today's numbers (``app.Config`` can still override them from the
@@ -172,8 +178,9 @@ def apply_limits(limits: Limits) -> None:
     unprivileged process (the hard limit is lowered with the soft one). The CPU hard limit is one
     second above the soft one: at the soft limit the kernel sends SIGXCPU (a timeout), at the hard
     one SIGKILL, which would read as out of memory. The child cannot dump core, neither to a file
-    nor to the pipe program ``core_pattern`` may name (``forbid_dumping``). With ``nproc`` 0 it
-    cannot fork or start a thread, so nothing of it outlives it (not enforced for root)."""
+    nor to the pipe program ``core_pattern`` may name (``forbid_dumping``). Without ``threads`` it
+    cannot fork or start a thread (not enforced for root; the lock that follows refuses a new
+    process to every child, so nothing of one outlives it)."""
     forbid_dumping()  # before the address-space limit holds
     memory = limits.memory_mb * _MIB
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -181,7 +188,8 @@ def apply_limits(limits: Limits) -> None:
     resource.setrlimit(resource.RLIMIT_CPU, (limits.cpu_seconds, limits.cpu_seconds + 1))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (limits.nofile, limits.nofile))
-    resource.setrlimit(resource.RLIMIT_NPROC, (limits.nproc, limits.nproc))
+    if not limits.threads:
+        resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
 
 
 def child_argv(limits: Limits) -> list[str]:
@@ -194,7 +202,7 @@ def child_argv(limits: Limits) -> list[str]:
         str(limits.cpu_seconds),
         "--nofile",
         str(limits.nofile),
-        *(("--nproc", str(limits.nproc)) if limits.nproc else ()),  # the child's default is 0
+        *(("--threads",) if limits.threads else ()),
     ]
 
 
@@ -387,6 +395,64 @@ def run_child_frame(
     if done.stdout.startswith(frames.MAGIC):
         return done.stdout
     raise contract.ContractError(500, "parse_error", "the child sent no frame")
+
+
+class LockUnavailable(RuntimeError):
+    """No child has shown that it can lock itself here; the text is one line that says why."""
+
+
+class LockUnchecked(LockUnavailable):
+    """The check did not run to an answer (load): nothing is known about the host."""
+
+
+def require_lock() -> int:
+    """Start a real child that locks itself and proves it (``lockdown.proof``), the way every
+    child of the service will; the Landlock ABI, or ``LockUnavailable`` (``LockUnchecked`` when
+    the check could not be carried out)."""
+    wall = OP_LIMITS["open"].page_wall_s
+    try:
+        done = run(
+            {"op": "lock"},
+            timeout_s=wall,
+            limits=OP_LIMITS["open"].limits_for(wall),
+            answer_bytes=_MAX_REFUSAL_BYTES,
+        )
+    except NotStarted as exc:
+        raise LockUnchecked("no child process could be started") from exc
+    if done.outcome is Outcome.OK:
+        try:
+            found = json.loads(done.stdout)["result"]["landlock_abi"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            found = None
+        if type(found) is int and found > 0:
+            return found
+    abi = lockdown.landlock_abi()
+    where = f"landlock abi {abi}, machine {os.uname().machine}"
+    if abi == 0:
+        raise LockUnavailable(
+            f"the kernel offers no Landlock (it needs Linux 5.13 or newer with Landlock enabled); "
+            f"{where}"
+        )
+    if done.outcome is Outcome.TIMEOUT:
+        raise LockUnchecked(f"the check did not finish within {wall:g} s; {where}")
+    if done.outcome is Outcome.MEMORY:
+        raise LockUnchecked(f"the child of the check ran out of memory or was killed; {where}")
+    cause = _stated_cause(done) or f"the child ended {done.outcome.value} without proving its lock"
+    raise LockUnavailable(f"{cause}; {where}")
+
+
+def _stated_cause(done: ChildResult) -> str | None:
+    """Which step failed, as the child of the check said it. It has opened no PDF; the text is
+    still cut and kept to printable ASCII, so the line it goes into stays one line."""
+    try:
+        answer = json.loads(done.stdout)
+        detail = answer["detail"] if answer["code"] == NOT_LOCKED else None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    if not isinstance(detail, str):
+        return None
+    cut = detail[:_MAX_CAUSE_CHARS]
+    return "".join(c if c.isascii() and c.isprintable() else " " for c in cut) or None
 
 
 def child_env() -> dict[str, str]:

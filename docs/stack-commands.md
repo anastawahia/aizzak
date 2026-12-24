@@ -269,6 +269,13 @@ docker compose up -d --no-deps app
 - **`--profile electrical` في كلّ أمر** يخصّ الخدمتين، وإلا قال Compose «no such service». ويمكن بدلاً منه إضافة `electrical` إلى `COMPOSE_PROFILES` في `.env`.
 - **الحجم المؤقّت `ele-stage`** نسخةٌ مؤقتة لفحصٍ واحد ينظّفها العامل؛ حذفه بـ`docker volume rm` يمنعه الخطّاف، ولا حاجة إليه.
 - **`ele-parse` لا يصله أحد من المضيف:** شبكته `internal: true` ولا منفذ منشور. فالفحص اليدويّ يمرّ عبر 18‑ج لا عبر `curl`.
+- **بعد بناء الصورة** يُقرأ الإصدار من داخل الحاوية، والمنتظر `"service_version":"2.2.0"` (الصورة فيها قفل الطفل):
+
+```bash
+docker compose --profile electrical exec ele-parse python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2).read().decode())"
+```
+
+- **`ele-parse` في حال `Restarting` ولا يصير `healthy`:** اقرأ `docker compose --profile electrical logs ele-parse`. السطر `ele-parse 2.2.0: children cannot be locked: …` (مع السبب وإصدار Landlock ومعمارية الجهاز، وخروج 78) يعني أنّ المضيف لا يستطيع قفل الطفل: نواةٌ أقدم من 5.13، أو بلا Landlock مفعّلاً، أو ملفُّ seccomp يمنع نداءاته، أو معمارية غير `x86_64` و`aarch64`. لا منفذَ يُفتح ولا طلبَ يُقبل، والعاملُ يرى الخدمة غير متاحة. العلاج في المضيف لا في الإعدادات: لا مفتاحَ يعطّل القفل، ولا تُضاف `seccomp=unconfined`. والسطر يسمّي الخطوة التي فشلت (Landlock، أو إحدى قواعده، أو seccomp). أمّا `could not check that children can be locked` (مهلة 10 ثوانٍ، أو نفاد ذاكرة، أو لم يبدأ طفل) فالفحص لم يكتمل: حِملٌ على المضيف لا حكمٌ على نواته، ورمزه 78 أيضاً، وتعيده `unless-stopped`. والسطرُ السليم عند البدء: `ele-parse: children are locked (landlock abi N)`.
 
 ### 18‑ج · `ele-parse inspect` — حاوية مؤقتة معزولة
 
@@ -284,6 +291,7 @@ docker run --rm --pull never --network none --read-only --cap-drop ALL \
 - الصورة تُبنى بـ18‑ب (الخطوة 1) أو `docker build -f services/ele_parse/Dockerfile -t aizzak/ele-parse:dev .`.
 - اسم ملف الناتج هو **SHA‑256 للـPDF** (`sha256sum`)، فأداة التوصيف لا تقبل غير ذلك هويةً للملف.
 - رمز الخروج 2 وسطر `code: detail` على `stderr` يعنيان أنّ الملف مرفوض (غير PDF، تالف، مشفّر)، ولا يُكتب له ناتج.
+- رمز الخروج **78** وسطر `children cannot be locked` على `stderr` يعنيان أنّ هذا المضيف لا يستطيع قفل الطفل (نواةٌ أقدم من 5.13 أو بلا Landlock، انظر 18‑ب)، فلا يُقرأ الملف أصلاً. وهذا هو فحصُ متطلَّب المضيف. و78 مع `could not check` فحصٌ لم يكتمل، فيُعاد. والسطر `ele-parse: children are locked (landlock abi N)` على `stderr` يعني أنّ القفل يعمل.
 
 ### 18‑د · أداة التوصيف — `app.ops.electrical_characterize`
 

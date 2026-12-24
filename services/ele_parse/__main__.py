@@ -10,6 +10,10 @@ DIR`` run the schema-2 operations the same way as the service (limited children 
 one per page -- and the frame checked) and write what they return into DIR: one file per part
 (``p3.json``, ``p3.epp1``, ``L0/r000c000.png``) and ``frame.json``, the frame header. They too work
 off the stack.
+
+Every mode first checks that a child can lock itself (``sandbox.require_lock``). Exit code 78
+when it cannot, or when the check itself could not be carried out (the line says which): nothing
+is served and no file is read. 2 stays "the file is refused".
 """
 
 from __future__ import annotations
@@ -21,12 +25,13 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import Final, cast
 
-from services.ele_parse import contract, frames, page_runner, sandbox
+from services.ele_parse import SERVICE_VERSION, contract, frames, page_runner, sandbox
 from services.ele_parse.app import Config, make_server
 from services.ele_parse.contract import ContractError
 
+EXIT_NOT_LOCKED: Final = 78  # EX_CONFIG
 _CHUNK_PAGES = 200
 _RANGE_FAILURES = {(504, "timeout"): "parse_timeout", (507, "memory_limit"): "memory_limit"}
 
@@ -200,6 +205,24 @@ def _run_frame_command(op: str, request: dict[str, object], units: int, out: Pat
     return 0
 
 
+def _children_can_lock() -> bool:
+    """``sandbox.require_lock``, with its one line on stderr."""
+    try:
+        abi = sandbox.require_lock()
+    except sandbox.LockUnavailable as exc:
+        # a check that was not carried out is load, not a verdict on the host
+        said = (
+            "could not check that children can be locked"
+            if isinstance(exc, sandbox.LockUnchecked)
+            else "children cannot be locked"
+        )
+        sys.stderr.write(f"ele-parse {SERVICE_VERSION}: {said}: {exc}\n")
+        return False
+    sys.stderr.write(f"ele-parse: children are locked (landlock abi {abi})\n")
+    sys.stderr.flush()
+    return True
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m services.ele_parse")
     commands = parser.add_subparsers(dest="command")
@@ -216,6 +239,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     render_parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     config = Config.from_env()
+    if not _children_can_lock():
+        return EXIT_NOT_LOCKED
     if args.command == "extract":
         request: dict[str, object] = {
             "op": "extract",

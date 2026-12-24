@@ -1,20 +1,25 @@
 """The child process: ONE request, then exit (``python -m services.ele_parse.child``).
 
-Reads one JSON object on stdin, writes one on stdout. It runs under the limits ``sandbox.py``
-set before ``exec`` (address space, CPU seconds, no file writes, few descriptors), so whatever a
-hostile PDF does is bounded to this process.
+Reads one JSON object on stdin, writes one on stdout. It first puts itself under the limits of
+``sandbox.py`` (address space, CPU seconds, no file writes, few descriptors), then, once it has
+read the request, locks itself (``lockdown.py``: it can read the request's file and the code and
+nothing else, and cannot signal, start or reach another process); only then is PyMuPDF imported
+and the file opened. So whatever a hostile PDF does is bounded to this process.
 
 Schema-2 operations (``extract``, ``render``) answer with a BINARY frame (``frames.py``) instead,
 written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
 
-Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile``, ``--nproc`` (the limits it applies
-to itself first). Request: ``{"op": "open", "path": ...}``, ``{"op": "summary", "path": ...}``,
-``{"op": "pages", "path": ..., "first": n, "last": m, "token_sample": k}``, ``{"op": "extract",
-"path": ..., "page": n, "outline": bool}`` (ONE page, ``page_runner.py``) or ``{"op": "render",
-"path": ..., "page": n, "levels": [...]}``. (The request of ``extract`` will also carry
-``recognize`` and ``options`` once the recogniser exists, ``PR-C``; the parent validates them
-today and does not pass them on.) Answer: ``{"ok": true, "result": ...}`` or
-``{"ok": false, "code": not_pdf|corrupt|encrypted|bad_range, "detail": ...}``. Exit code 3 is
+Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile``, ``--threads`` (the limits it
+applies to itself first; without ``--threads`` it can start none). Request: ``{"op": "lock"}``
+(the server's check at start: lock, prove it, answer;
+a step that fails is answered ``not_locked`` with its name), ``{"op": "open", "path": ...}``,
+``{"op": "summary", "path": ...}``, ``{"op": "pages", "path": ..., "first": n, "last": m,
+"token_sample": k}``, ``{"op": "extract", "path": ..., "page": n, "outline": bool}`` (ONE page,
+``page_runner.py``) or ``{"op": "render", "path": ..., "page": n, "levels": [...]}``. (The request
+of ``extract`` will also carry ``recognize`` and ``options`` once the recogniser exists,
+``PR-C``; the parent validates them today and does not pass them on.) Answer:
+``{"ok": true, "result": ...}`` or ``{"ok": false, "code": not_pdf|corrupt|encrypted|bad_range,
+"detail": ...}``. Exit code 3 is
 "out of memory"; anything else unexpected is exit 4 with only the exception type on stderr (a
 PDF's text never reaches a log).
 """
@@ -31,7 +36,14 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from services.ele_parse import SERVICE_VERSION, contract, frames, primitives, sandbox
+from services.ele_parse import (
+    SERVICE_VERSION,
+    contract,
+    frames,
+    lockdown,
+    primitives,
+    sandbox,
+)
 from services.ele_parse.contract import is_allocation_failure
 
 EXIT_MEMORY = 3
@@ -107,7 +119,7 @@ _OPERATIONS: Final[dict[str, Callable[[Any, dict[str, Any]], dict[str, Any] | by
 def handle(request: dict[str, Any]) -> dict[str, Any] | bytes:
     """The pure part: a request in, an answer out (a dict, or a frame for the schema-2
     operations). PyMuPDF is imported here, on first use, which in the child is after ``main``
-    has applied the limits."""
+    has applied the limits and locked the process."""
     inspect = importlib.import_module("services.ele_parse.inspect")
     try:
         with inspect.open_document(Path(str(request["path"]))) as document:
@@ -143,23 +155,45 @@ def _write_answer(fd: int, answer: dict[str, Any] | bytes) -> None:
         view = view[os.write(fd, view) :]
 
 
+def _request_file(request: dict[str, Any]) -> Path | None:
+    """The one file the request lets the child read."""
+    return Path(str(request["path"])) if "path" in request else None
+
+
+def _check_lock(request: dict[str, Any], *, threads: bool) -> dict[str, Any]:
+    """The answer to op ``lock``: the proof, or which step failed. No PDF is ever opened for
+    it, so the words are this code's and the kernel's (``sandbox.require_lock`` prints them)."""
+    try:
+        lockdown.lock(_request_file(request), threads=threads)
+        return {"ok": True, "result": lockdown.proof()}
+    except lockdown.LockError as exc:
+        return {"ok": False, "code": sandbox.NOT_LOCKED, "detail": lockdown.describe(exc)}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ele-parse-child")
     parser.add_argument("--memory-mb", type=int, required=True)
     parser.add_argument("--cpu-seconds", type=int, required=True)
     parser.add_argument("--nofile", type=int, default=64)
-    parser.add_argument("--nproc", type=int, default=0)
+    parser.add_argument("--threads", action="store_true")
     args = parser.parse_args(argv)
     # The limits come first: nothing below touches a PDF or imports PyMuPDF before they hold.
-    sandbox.apply_limits(sandbox.Limits(args.memory_mb, args.cpu_seconds, args.nofile, args.nproc))
+    sandbox.apply_limits(
+        sandbox.Limits(args.memory_mb, args.cpu_seconds, args.nofile, args.threads)
+    )
     # A write to a regular file would raise SIGXFSZ under RLIMIT_FSIZE=0 and kill us; make it
     # an ordinary error instead. Nothing here writes a file anyway (no bytecode, read-only fs).
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     sys.dont_write_bytecode = True
     answer_fd = _claim_answer_channel()
     try:
-        request = json.loads(sys.stdin.buffer.read())
-        answer = handle(request)
+        request = json.loads(sys.stdin.buffer.read())  # the parent's JSON, no byte of a PDF
+        answer: dict[str, Any] | bytes
+        if request.get("op") == "lock":
+            answer = _check_lock(request, threads=args.threads)
+        else:
+            lockdown.lock(_request_file(request), threads=args.threads)
+            answer = handle(request)
         _write_answer(answer_fd, answer)
     except MemoryError:
         return EXIT_MEMORY

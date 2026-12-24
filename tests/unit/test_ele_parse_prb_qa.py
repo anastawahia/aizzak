@@ -1154,5 +1154,5 @@ def test_ac29_nothing_of_the_service_reaches_into_the_platform() -> None:
 def test_ac29_the_import_contracts_and_the_service_version_moved_together() -> None:
     config = (ROOT / ".importlinter").read_text()
     assert config.count("[importlinter:contract:") == 9
-    assert SERVICE_VERSION == "2.1.1" and contract.SCHEMAS == (1, 2)
+    assert SERVICE_VERSION == "2.2.0" and contract.SCHEMAS == (1, 2)
     assert set(sandbox.OP_LIMITS) == {"summary", "pages", "open", "extract", "render"}
