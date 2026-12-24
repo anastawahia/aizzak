@@ -28,7 +28,7 @@
 | 6 | البيانات | data-engineer | ⏭ | | لا تغيير في قاعدة البيانات |
 | 7 | البناء | backend-developer، ثم devops-engineer | ✅ | `9f6a5be`، `076ac87`، `bba09e2`، `e559563` | 2026-12-24: نحو 23 و37 دقيقة، و338 ألف رمز. البوابات خضراء (11,615). و25 اختبار حاوية نجحت على `aizzak/ele-parse:b3-trial` |
 | 8 | الجودة | qa-engineer | ✅ PASS | `inc-2/pr-b3/test-plan.md`، `b0d50f6` | 2026-12-24: كل معيار له اختبار ناجح. والناتج مطابق مع القفل وبدونه على 34 ملفاً. خللان صغيران غير حاجبين: QA‑B3‑1 (من هذا الـPR)، وQA‑B3‑2 (قديم في `master`) |
-| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-b3/review.md`، `security-review.md` | |
+| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ✅ PASS ‖ ✅ PASS | `inc-2/pr-b3/review.md`، `security-review.md` | 2026-12-24: لا حاجب. CR‑1..4 وCR‑6 تُصلح في الإعادة 1. وS‑21 قابلة للإغلاق عند الدمج |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-b3/acceptance.md` | |
 | 11 | بوابة ② الدمج | بشري | ⏸ | | |
 | 12 | النشر إلى staging | devops-engineer | ⏭ | | لا هدف staging (CLAUDE.md) |
@@ -39,7 +39,11 @@
 
 ## دورات الإعادة
 
-للدورة الجارية وحدها. لا شيء الآن.
+للدورة الجارية وحدها.
+
+| المرحلة | الدورة | السبب | النتيجة |
+|---|---|---|---|
+| المراجعة | 1 | CR‑2 = QA‑B3‑1 (`422` دائم لملف استُبدل)، وCR‑1 (الوثائق تسبق قرار المالك)، وCR‑3 (سبب الخروج 78)، وCR‑4 وCR‑6 (اختباران) | 🟡 |
 
 ## قرارات وتصعيدات
 
@@ -59,6 +63,10 @@
 | `PR‑B3` (الجارية)، وشرط قبل `PR‑E` | قفل الابن (S‑21). حُسم `INC2‑Q‑8` بالخيار (أ). **ويلزم قبل تفعيل ملف `electrical` لأكثر من مستأجر** | [`design.md`](inc-2/pr-b2/design.md) §7.1 |
 | عند تحديث الصور على أي بيئة | **devops-engineer:** تُحدَّث صورة `ele-parse` قبل `app` أو معها، ويُتحقق أن `/health` يعطي 2.2.0 (بعد دمج `PR‑B3`). وإلا خُزّنت نسب خاطئة موسومة 1.4.0 | [`review.md`](inc-2/fix-qa-b2-5/review.md) |
 | بعد تحديث الصور | **المالك:** الملفات المفحوصة قبل إصلاح QA‑B2‑5 تبقى بنسبتها القديمة. تُعدّ الصفحات المتأثرة (90 و270 وفيها صور)، ثم يقرر إعادة معالجتها | [`review.md`](inc-2/fix-qa-b2-5/review.md) |
+| `PR‑C` | **backend-developer:** S‑30، أربعة شروط على الخيوط (`TSYNC` = 0، ومنع `seccomp` بعد المرشّح الثاني، وفحص البدء مع الخيوط، وخيط واحد عند القفل). ومعها CR‑5: نقل أدوات الاختبار المشتركة إلى `support_*` | [`design.md`](inc-2/pr-b3/design.md) §3.5 و§7.2 |
+| `PR‑E` | **backend-developer:** S‑29 (منخفضة): سقف جواب لكل عملية. جواب `summary` كاذب بـ16 MiB يرفع ذاكرة الأب إلى 459 MiB، واثنان معاً 845 MiB والهامش 512 | [`security-review.md`](inc-2/pr-b3/security-review.md) |
+| `PR‑E` | **backend-developer:** QA‑B3‑2 (قديم): `pages` تعطي 500 لصفحة قاموس خطها مكتوب مباشرة في `/Resources` | [`test-plan.md`](inc-2/pr-b3/test-plan.md) |
+| كل رفع لصورة الأساس أو PyMuPDF | **devops-engineer:** إعادة AC‑B3‑13 (اختبار الحاوية)، لأنه لا يعمل في CI | [`security-review.md`](inc-2/pr-b3/security-review.md) |
 | `PR‑E` | **backend-developer:** S‑28 (منخفضة): قيمة `/Rotate` ضخمة تكلّف نحو 3 ث لكل صفحة. تُفحص القيمة الخام وتُرفض قبل أي قراءة | [`security-review.md`](inc-2/fix-qa-b2-5/security-review.md) |
 | `PR‑E`، O6 | **المالك:** `medium` و`small` لا يسعان ابنين للاستخراج. التوصية: رفع `medium` إلى 2.0 و3072m، وإعلان `small` غير مدعوم للرسومات | `inc-2/pr-b2/design.md` §7 |
 | `PR‑E` | **backend-developer:** S‑26: ميزانية زمن لكل وثيقة وحدّ لكل مساحة عمل، لأن صفحة عدائية تحجز خانة حتى 25 ث | [`security-review.md`](inc-2/pr-b2/security-review.md) |
