@@ -215,6 +215,12 @@ def _stroke_count(kind: Array, rows: Array) -> int:
     return int(sum(np.count_nonzero(found == k) * n for k, n in per_kind))
 
 
+def stroke_count(columns: Mapping[str, Sequence[int]], rows: Sequence[int]) -> int:
+    """The strokes of the primitives ``rows``."""
+    kind = np.asarray(columns["kind"], dtype=np.int64)
+    return _stroke_count(kind, np.asarray(rows, dtype=np.int64))
+
+
 # ------------------------------------------------------------------------------------ neighbours
 def _ranges(starts: Array, counts: Array) -> Array:
     """``starts[0] .. starts[0]+counts[0]-1, starts[1] ..``, concatenated."""

@@ -145,14 +145,22 @@ class OpLimits:
 # summary and pages keep today's numbers (``app.Config`` can still override them from the
 # environment); extract and render are the schema-2 operations. ``extract`` costs one child per
 # PAGE (``page_runner.py``), after one ``open`` child per request; its wall is the page's, to which
-# the parent adds the time the file took to open. ``scan`` and ``extract`` with recognition arrive
-# with the recogniser.
+# the parent adds the time the file took to open. ``extract_ocr`` is ``extract`` with recognition:
+# the only child with threads (``app.Config.op_limits`` can change its numbers from the
+# environment). ``scan`` arrives with its operation.
 OP_LIMITS: Final[Mapping[str, OpLimits]] = MappingProxyType(
     {
         "summary": OpLimits(memory_mb=1024, page_wall_s=10.0),
         "pages": OpLimits(memory_mb=1024, page_wall_s=10.0),
         "open": OpLimits(memory_mb=1024, page_wall_s=10.0, answer_bytes=_MAX_REFUSAL_BYTES),
         "extract": OpLimits(memory_mb=1280, page_wall_s=25.0, answer_bytes=PAGE_ANSWER_BYTES),
+        "extract_ocr": OpLimits(
+            memory_mb=2560,
+            page_wall_s=45.0,
+            answer_bytes=PAGE_ANSWER_BYTES,
+            threads=True,
+            cpus=2,
+        ),
         "render": OpLimits(
             memory_mb=1024,
             page_wall_s=30.0,
@@ -162,6 +170,7 @@ OP_LIMITS: Final[Mapping[str, OpLimits]] = MappingProxyType(
     }
 )
 # one thread per numeric library: the container's CPU cap is the budget, not the host's cores
+# (the recogniser's sessions set their own number)
 THREAD_ENV: Final = {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
@@ -474,6 +483,8 @@ def child_env() -> dict[str, str]:
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONHASHSEED": "0",
         "LANG": "C.UTF-8",
+        # ONNX Runtime's Linux wheel reports its use to its maker unless told not to
+        "ORT_DISABLE_TELEMETRY": "1",
         **THREAD_ENV,
     }
 

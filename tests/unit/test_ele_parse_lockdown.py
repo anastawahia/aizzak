@@ -38,9 +38,11 @@ from services.ele_parse import (
 from services.ele_parse.__main__ import EXIT_NOT_LOCKED, main
 
 from tests.unit.support_ele_parse_lock import (
+    _ENGINE_STUB,
     _LIMITS,
     _PRELUDE,
     _UNLOCKED,
+    _child_argv,
     _free_port,
     _output,
     _probe,
@@ -458,8 +460,8 @@ _AFTER_THE_OPERATION: Final = """
 real = child.handle
 
 
-def handle(request):
-    answer = real(request)
+def handle(request, *engine):
+    answer = real(request, *engine)
     sys.stderr.write(json.dumps(few()))
     return answer
 
@@ -476,8 +478,9 @@ def test_ac6_the_attempts_are_refused_in_every_operation(
     program = (
         _refusals(stage["other"], str(tmp_path / "written"))
         + _AFTER_THE_OPERATION
+        + _ENGINE_STUB
         + (_UNLOCKED if unlocked else "")
-        + "sys.exit(child.main(['--memory-mb', '1280', '--cpu-seconds', '60']))\n"
+        + f"sys.exit(child.main({_child_argv(_requests(stage['path'])[op])!r}))\n"
     )
     done = _python(program, _requests(stage["path"])[op])
     assert done.returncode == 0, done.stderr.decode()
@@ -592,8 +595,8 @@ def test_ac7_the_filter_alone_refuses_a_thread(stage: dict[str, str]) -> None:
     assert found == {"thread": "refused"}
 
 
-def test_ac7_no_operation_has_threads_and_only_threads_leave_the_process_limit() -> None:
-    assert all(limit.threads is False for limit in sandbox.OP_LIMITS.values())
+def test_ac7_only_recognition_has_threads_and_only_threads_leave_the_process_limit() -> None:
+    assert {name for name, limit in sandbox.OP_LIMITS.items() if limit.threads} == {"extract_ocr"}
     assert "--threads" not in sandbox.child_argv(sandbox.OP_LIMITS["extract"].limits_for(1.0))
     inherited = str(resource.getrlimit(resource.RLIMIT_NPROC))
     for threads, expected in ((False, "(0, 0)"), (True, inherited)):
@@ -614,7 +617,7 @@ def _without_the_time(blob: bytes) -> tuple[Any, ...]:
         if part.kind == "page_json":
             data = json.loads(data)
             assert "failed" not in data
-            del data["stats"]["extract_ms"]
+            del data["stats"]["extract_ms"], data["stats"]["recognize_ms"]
         parts.append((part.page, part.kind, part.name, data))
     header = {key: value for key, value in frame.header.items() if key != "parts"}
     return header, parts
@@ -624,7 +627,7 @@ def _without_the_time(blob: bytes) -> tuple[Any, ...]:
 def test_ac8_the_lock_changes_no_byte_of_an_answer(stage: dict[str, str], op: str) -> None:
     request = _requests(stage["path"])[op]
     locked, unlocked = _output(request, unlocked=False), _output(request, unlocked=True)
-    if op == "extract":
+    if op.startswith("extract"):
         assert _without_the_time(locked) == _without_the_time(unlocked)
     else:
         assert locked == unlocked
@@ -775,7 +778,7 @@ def test_ac9_the_server_says_it_is_locked_and_then_serves(tmp_path: Path) -> Non
                 time.sleep(0.1)
             finally:
                 connection.close()
-        assert body["service_version"] == "2.2.0"
+        assert body["service_version"] == "2.3.0"
         assert f"ele-parse: children are locked (landlock abi {lockdown.landlock_abi()})" in (
             log.read_text()
         )

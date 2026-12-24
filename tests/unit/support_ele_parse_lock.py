@@ -74,7 +74,29 @@ def use(flags, path):
     os.close(os.open(path, flags, 0o600))
 """
 
-_UNLOCKED: Final = "lockdown.lock = lambda *args, **kwargs: None\n"
+_UNLOCKED: Final = "lockdown.lock = lambda *args, **kwargs: None\nlockdown.seal = lambda: None\n"
+# a made-up engine for the recognising child: ``.venv`` has no ONNX Runtime
+_ENGINE_STUB: Final = """
+def engine(request):
+    if not request.get("recognize"):
+        return None
+    from services.ele_parse import recognize
+
+    class Session:
+        def get_inputs(self):
+            return [type("Input", (), {"name": "x"})()]
+
+        def run(self, outputs, feed):
+            import numpy as np
+
+            batch = feed["x"]
+            return [np.zeros((len(batch), batch.shape[3] // 8, 4), dtype=np.float32)]
+
+    return recognize.Engine(Session(), "AB")
+
+
+child._load_engine = engine
+"""
 
 
 def _python(
@@ -126,15 +148,33 @@ def _requests(path: str) -> dict[str, dict[str, Any]]:
         "summary": {"op": "summary", "path": path},
         "pages": {"op": "pages", "path": path, "first": 1, "last": 2, "token_sample": 50},
         "extract": {"op": "extract", "path": path, "page": 1, "outline": True},
+        "extract_ocr": {
+            "op": "extract",
+            "path": path,
+            "page": 1,
+            "outline": True,
+            "recognize": True,
+            "lines": {},
+            "angles": [0, 90],
+            "models_dir": "/nonexistent-models",
+            "ocr_threads": 2,
+        },
         "render": {"op": "render", "path": path, "page": 1, "levels": [0, 1]},
     }
+
+
+def _child_argv(request: dict[str, Any]) -> list[str]:
+    """The limits of ``child.main`` for ``request``: a recognising child has threads."""
+    threads = ["--threads"] if request.get("recognize") else []
+    return ["--memory-mb", "1280", "--cpu-seconds", "60", *threads]
 
 
 def _output(request: dict[str, Any], *, unlocked: bool) -> bytes:
     program = (
         "import sys; from services.ele_parse import child, lockdown\n"
+        + _ENGINE_STUB
         + (_UNLOCKED if unlocked else "")
-        + "sys.exit(child.main(['--memory-mb', '1280', '--cpu-seconds', '60']))\n"
+        + f"sys.exit(child.main({_child_argv(request)!r}))\n"
     )
     done = _python(program, request)
     assert done.returncode == 0 and done.stderr == b"", done.stderr.decode()

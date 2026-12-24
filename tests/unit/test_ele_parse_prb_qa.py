@@ -904,8 +904,10 @@ def test_contract_extract_accepts_the_edges() -> None:
         range(1, 9)
     )
     assert contract.parse_extract({"file": FILE, "pages": [1_000_000]}).pages == (1_000_000,)
-    big = contract.parse_extract({"file": FILE, "pages": [5], "options": {"lines": {"a": 1e9}}})
-    assert big.lines == {"a": 1e9} and big.angles == (0, 90) and big.recognize is False
+    widest = {"lines": {"uncovered_min_strokes": 1000, "max_stroke_pt": 40}}
+    big = contract.parse_extract({"file": FILE, "pages": [5], "options": widest})
+    assert big.lines == {"max_stroke_pt": 40.0, "uncovered_min_strokes": 1000.0}
+    assert big.angles == (0, 90) and big.recognize is False
 
 
 @pytest.mark.parametrize(
@@ -1154,5 +1156,12 @@ def test_ac29_nothing_of_the_service_reaches_into_the_platform() -> None:
 def test_ac29_the_import_contracts_and_the_service_version_moved_together() -> None:
     config = (ROOT / ".importlinter").read_text()
     assert config.count("[importlinter:contract:") == 9
-    assert SERVICE_VERSION == "2.2.0" and contract.SCHEMAS == (1, 2)
-    assert set(sandbox.OP_LIMITS) == {"summary", "pages", "open", "extract", "render"}
+    assert SERVICE_VERSION == "2.3.0" and contract.SCHEMAS == (1, 2)
+    assert set(sandbox.OP_LIMITS) == {
+        "summary",
+        "pages",
+        "open",
+        "extract",
+        "extract_ocr",
+        "render",
+    }

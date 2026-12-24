@@ -11,8 +11,9 @@ root, is a symlink or is not a regular file is ``400``/``404``. At most
 ``ELE_PARSE_MAX_CHILDREN`` children run at once; the next request is ``503 busy`` with
 ``Retry-After``.
 
-No secret, no DSN, no network client: the service is configured by five non-secret variables
-and reads one read-only volume (DEC-04).
+No secret, no DSN, no network client: the service is configured by a few non-secret variables
+and reads one read-only volume and its models directory (DEC-04). Without models it serves all
+but recognition.
 """
 
 from __future__ import annotations
@@ -23,20 +24,58 @@ import os
 import select
 import socket
 import threading
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Final
 
-from services.ele_parse import SERVICE_VERSION, contract, page_runner, sandbox
+from services.ele_parse import SERVICE_VERSION, contract, models, page_runner, sandbox
 
 PYMUPDF_VERSION_KEY: Final = "pymupdf_version"
 FRAME_TYPE: Final = "application/octet-stream"
 RETRY_AFTER_S: Final = 5
 SOCKET_TIMEOUT_S: Final = 30.0
+ENGINE: Final = "onnxruntime"
+DEFAULT_MODELS_DIR: Final = Path("/app/models")
+# variable: (default, lowest, highest) of the settings of recognition (LLD 3.7.3)
+RANGES: Final[Mapping[str, tuple[int, int, int]]] = {
+    "ELE_PARSE_OCR_THREADS": (2, 1, 4),
+    "ELE_PARSE_EXTRACT_MEMORY_MB": (1280, 512, 3072),
+    "ELE_PARSE_OCR_MEMORY_MB": (2560, 1024, 3072),
+    "ELE_PARSE_PAGE_TIMEOUT_OCR_S": (45, 10, 300),
+    "ELE_PARSE_PAGE_TIMEOUT_SCAN_S": (90, 10, 300),
+}
+
+
+class ConfigError(ValueError):
+    """A setting outside what it may be; the text names it."""
+
+
+def _bounded(source: Mapping[str, str], name: str) -> int:
+    default, low, high = RANGES[name]
+    text = source.get(name, "")
+    try:
+        value = int(text) if text else default
+    except ValueError:
+        value = low - 1
+    if not low <= value <= high:
+        raise ConfigError(f"{name} must be an integer from {low} to {high}")
+    return value
+
+
+def _models_dir(source: Mapping[str, str], stage_root: Path) -> Path:
+    """A recognising child may read this whole directory: it is absolute, and neither holds the
+    staged files nor lies among them."""
+    path = Path(source.get("ELE_PARSE_MODELS_DIR") or DEFAULT_MODELS_DIR)
+    here, stage = path.resolve(), stage_root.resolve()
+    if not path.is_absolute() or here.is_relative_to(stage) or stage.is_relative_to(here):
+        raise ConfigError(
+            "ELE_PARSE_MODELS_DIR must be an absolute path apart from ELE_PARSE_STAGE_ROOT"
+        )
+    return path
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,23 +87,76 @@ class Config:
     memory_mb: int = 1024
     max_children: int = 2
     token_sample: int = 200
+    models_dir: Path = DEFAULT_MODELS_DIR
+    ocr_threads: int = 2
+    extract_memory_mb: int = 1280
+    ocr_memory_mb: int = 2560
+    page_timeout_ocr_s: float = 45.0
+    page_timeout_scan_s: float = 90.0  # ``scan``
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
         source = os.environ if env is None else env
+        stage_root = Path(source.get("ELE_PARSE_STAGE_ROOT", "/var/lib/aizzak/ele-stage"))
         return cls(
-            stage_root=Path(source.get("ELE_PARSE_STAGE_ROOT", "/var/lib/aizzak/ele-stage")),
+            stage_root=stage_root,
             port=int(source.get("ELE_PARSE_PORT", "8090")),
             page_timeout_s=float(source.get("ELE_PARSE_PAGE_TIMEOUT_S", "10")),
             range_timeout_s=float(source.get("ELE_PARSE_RANGE_TIMEOUT_S", "300")),
             memory_mb=int(source.get("ELE_PARSE_MEMORY_MB", "1024")),
             max_children=int(source.get("ELE_PARSE_MAX_CHILDREN", "2")),
             token_sample=int(source.get("ELE_PARSE_TOKEN_SAMPLE", "200")),
+            models_dir=_models_dir(source, stage_root),
+            ocr_threads=_bounded(source, "ELE_PARSE_OCR_THREADS"),
+            extract_memory_mb=_bounded(source, "ELE_PARSE_EXTRACT_MEMORY_MB"),
+            ocr_memory_mb=_bounded(source, "ELE_PARSE_OCR_MEMORY_MB"),
+            page_timeout_ocr_s=_bounded(source, "ELE_PARSE_PAGE_TIMEOUT_OCR_S"),
+            page_timeout_scan_s=_bounded(source, "ELE_PARSE_PAGE_TIMEOUT_SCAN_S"),
         )
+
+    def op_limits(self) -> dict[str, sandbox.OpLimits]:
+        """``sandbox.OP_LIMITS`` with what the environment says about ``extract``."""
+        limits = dict(sandbox.OP_LIMITS)
+        limits["extract"] = replace(limits["extract"], memory_mb=self.extract_memory_mb)
+        limits["extract_ocr"] = replace(
+            limits["extract_ocr"],
+            memory_mb=self.ocr_memory_mb,
+            page_wall_s=self.page_timeout_ocr_s,
+            cpus=self.ocr_threads,
+        )
+        return limits
 
     def timeout_for(self, pages: int) -> float:
         """``page_timeout_s x pages``, capped by the range ceiling."""
         return min(self.page_timeout_s * pages, self.range_timeout_s)
+
+
+def extract_pages(
+    path: Path,
+    request: contract.ExtractRequest,
+    config: Config,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> bytes:
+    """``page_runner.extract`` for a validated request: with ``recognize``, under the limits of
+    recognition and with what its children need."""
+    options: dict[str, Any] | None = None
+    if request.recognize:
+        options = {
+            "recognize": True,
+            "lines": request.lines,
+            "angles": list(request.angles),
+            "models_dir": str(config.models_dir),
+            "ocr_threads": config.ocr_threads,
+        }
+    return page_runner.extract(
+        path,
+        request.pages,
+        op="extract_ocr" if request.recognize else "extract",
+        options=options,
+        limits=config.op_limits(),
+        cancelled=cancelled,
+    )
 
 
 def resolve(stage_root: Path, name: str) -> Path:
@@ -103,6 +195,8 @@ class EleParseServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address: tuple[str, int], config: Config) -> None:
+        # ``ModelsError`` before the port is taken: a wrong models directory serves nothing
+        self.models = models.verify(config.models_dir)
         super().__init__(address, _Handler)
         self.config = config
         self.children = threading.BoundedSemaphore(config.max_children)
@@ -135,7 +229,8 @@ class _Handler(BaseHTTPRequestHandler):
                 PYMUPDF_VERSION_KEY: version,
                 "schema": contract.SCHEMA,
                 "schemas": list(contract.SCHEMAS),
-                "recognizer": recognizer_status(),
+                "recognizer": recognizer_status(self.server.models, self.server.config.ocr_threads),
+                "detector": detector_status(self.server.models),
             },
         )
 
@@ -186,7 +281,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _extract(self, body: object) -> None:
         request = contract.parse_extract(body)
-        if request.recognize and recognizer_status() is None:
+        if request.recognize and self.server.models is None:
             raise contract.ContractError(
                 503, contract.RECOGNIZER_UNAVAILABLE, "no text recogniser is installed"
             )
@@ -195,7 +290,7 @@ class _Handler(BaseHTTPRequestHandler):
             raise contract.ContractError(503, "busy", "all inspection slots are in use")
         try:
             # one slot, one child at a time in it, however many pages (``page_runner``)
-            frame = page_runner.extract(path, request.pages, cancelled=self._client_gone)
+            frame = extract_pages(path, request, self.server.config, cancelled=self._client_gone)
         except sandbox.Cancelled:
             self.close_connection = True  # nobody is left to answer
             return
@@ -304,16 +399,36 @@ class _Handler(BaseHTTPRequestHandler):
         print(f"ele-parse {command} {path} {status}", flush=True)
 
 
-def recognizer_status() -> dict[str, Any] | None:
+def recognizer_status(
+    found: models.Models | None = None, threads: int = 2
+) -> dict[str, Any] | None:
     """The text recogniser this image carries, for ``/health``; ``None`` while there is none (a
-    request for recognition is then ``503 recognizer_unavailable``). The recogniser is a later
-    change: this is its one seam."""
-    return None
+    request for recognition is then ``503 recognizer_unavailable``)."""
+    if found is None:
+        return None
+    return {
+        "engine": ENGINE,
+        "engine_version": _version_of(ENGINE),
+        "model": found.recognizer.name,
+        "model_sha256": found.recognizer.sha256,
+        "charset_sha256": found.recognizer.charset_sha256,
+        "threads": threads,
+    }
+
+
+def detector_status(found: models.Models | None) -> dict[str, str] | None:
+    if found is None or found.detector is None:
+        return None
+    return {"model": found.detector.name, "model_sha256": found.detector.sha256}
+
+
+def _version_of(package: str) -> str:
+    """A package's version without importing it (the server stays free of the libraries)."""
+    try:
+        return metadata.version(package)
+    except metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def _pymupdf_version() -> str:
-    """PyMuPDF's version without importing it here (the server stays free of the library)."""
-    try:
-        return metadata.version("pymupdf")
-    except metadata.PackageNotFoundError:
-        return "unknown"
+    return _version_of("pymupdf")
