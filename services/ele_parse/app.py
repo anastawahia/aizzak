@@ -17,11 +17,13 @@ and reads one read-only volume (DEC-04).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import select
 import socket
 import threading
+from collections.abc import Iterator
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,6 +81,19 @@ def resolve(stage_root: Path, name: str) -> Path:
     if not resolved.is_file():
         raise contract.ContractError(404, "not_found", "no such staged file")
     return resolved
+
+
+@contextlib.contextmanager
+def _refusal_of_an_unchanged_file(path: Path) -> Iterator[None]:
+    """A child's 422 stands only for the file that was staged when it started; if that one was
+    replaced meanwhile, the answer is 503 ``source_changed`` (``page_runner.check_unchanged``)."""
+    before = page_runner.file_identity(path)
+    try:
+        yield
+    except contract.ContractError as exc:
+        if exc.status == HTTPStatus.UNPROCESSABLE_ENTITY:
+            page_runner.check_unchanged(path, before)
+        raise
 
 
 _FRAME_PATHS: Final = frozenset({"/v1/documents/extract", "/v1/documents/render"})
@@ -207,9 +222,10 @@ class _Handler(BaseHTTPRequestHandler):
             raise contract.ContractError(503, "busy", "all inspection slots are in use")
         try:
             limits = sandbox.Limits(config.memory_mb, sandbox.cpu_seconds_for(timeout_s))
-            return sandbox.run_child(
-                {**request, "path": str(path)}, timeout_s=timeout_s, limits=limits
-            )
+            with _refusal_of_an_unchanged_file(path):
+                return sandbox.run_child(
+                    {**request, "path": str(path)}, timeout_s=timeout_s, limits=limits
+                )
         finally:
             self.server.children.release()
 
@@ -221,12 +237,13 @@ class _Handler(BaseHTTPRequestHandler):
         if not self.server.children.acquire(blocking=False):
             raise contract.ContractError(503, "busy", "all inspection slots are in use")
         try:
-            return sandbox.run_child_frame(
-                {**request, "path": str(path)},
-                timeout_s=timeout_s,
-                limits=op.limits_for(timeout_s),
-                answer_bytes=op.answer_bytes,
-            )
+            with _refusal_of_an_unchanged_file(path):
+                return sandbox.run_child_frame(
+                    {**request, "path": str(path)},
+                    timeout_s=timeout_s,
+                    limits=op.limits_for(timeout_s),
+                    answer_bytes=op.answer_bytes,
+                )
         finally:
             self.server.children.release()
 

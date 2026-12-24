@@ -2,7 +2,8 @@
 
 Escape routes outside the design's table, the filter-less half of Landlock, images, fonts and
 repaired or encrypted files locked against unlocked, awkward paths, concurrent requests, the
-command line's exit codes, and the two defects found (strict ``xfail``, QA-B3-1 and QA-B3-2).
+command line's exit codes, and the two defects found: a file replaced under a locked child
+(QA-B3-1) and a font written in the page (QA-B3-2, strict ``xfail``).
 
 As in ``test_ele_parse_lockdown``, every attempt is made inside a real child of ``child.main``.
 """
@@ -13,18 +14,20 @@ import base64
 import http.client
 import json
 import os
+import select
 import subprocess
 import sys
 import threading
 import time
 import uuid
 import zlib
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
 import pymupdf
 import pytest
-from services.ele_parse import contract, frames, lockdown, page_runner, sandbox
+from services.ele_parse import app, contract, frames, lockdown, page_runner, sandbox
 
 from tests.unit.test_ele_parse_lockdown import (
     _free_port,
@@ -420,63 +423,144 @@ def test_the_command_line_keeps_exit_2_and_a_clean_stdout(
 
 
 # ---------------------------------------------------------------------------------- the defects
-# the child says it is locked, then waits for the parent to publish the new file
-_REPLACED_AFTER_THE_LOCK: Final = """
+# QA-B3-1: the first child locks itself (its rule is on the file it was given), says so and waits
+# for the test to publish another file under the same name; only then does it open it
+_WAITS_AFTER_THE_LOCK: Final = """
 import os, sys
 from services.ele_parse import child
 
+pipe = os.open({pipe!r}, os.O_WRONLY)  # before the lock, which would refuse it
 real = child.handle
 
 
 def waiting(request):
-    os.write(2, b".")
+    os.write(pipe, b".")
     while os.path.exists(request["path"] + ".part"):
         pass
     return real(request)
 
 
 child.handle = waiting
-sys.exit(child.main(["--memory-mb", "1024", "--cpu-seconds", "30"]))
+sys.exit(child.main())
 """
 
+_OPERATION_BODIES: Final[dict[str, dict[str, Any]]] = {
+    "summary": {},
+    "pages": {"first_page": 1, "last_page": 1},
+    "extract": {"pages": [1]},
+    "render": {"page": 1, "levels": [0, 1]},
+}
+_WORKSPACE: Final = str(uuid.UUID(int=1))
+_STAGED: Final = f"{_WORKSPACE}/{uuid.UUID(int=2)}.pdf"
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="QA-B3-1: a file replaced between the lock and the open is refused as corrupt",
-)
-def test_qa_b3_1_a_staged_file_replaced_after_the_lock_is_not_called_corrupt(
-    tmp_path: Path,
-) -> None:
-    """The stager publishes with ``os.replace``. The rule is on the old file's inode, so the new
-    one is not readable and a sound file gets ``422 corrupt``, a permanent refusal. Without the
-    lock the child reads the new file."""
-    path = tmp_path / "d.pdf"
+
+@pytest.fixture
+def served(tmp_path: Path) -> Iterator[tuple[Path, Callable[[str], tuple[int, Any]]]]:
+    """The HTTP server in this process (its children are real), the staged file's path and a
+    call of one operation on it: ``(status, the JSON body or the frame's bytes)``."""
+    (tmp_path / _WORKSPACE).mkdir()
+    server = app.make_server(app.Config(stage_root=tmp_path, port=0), host="127.0.0.1")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def call(operation: str) -> tuple[int, Any]:
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=60)
+        try:
+            body = {"file": _STAGED, **_OPERATION_BODIES[operation]}
+            connection.request("POST", f"/v1/documents/{operation}", body=json.dumps(body))
+            answer = connection.getresponse()
+            data = answer.read()
+            return answer.status, data if data.startswith(frames.MAGIC) else json.loads(data)
+        finally:
+            connection.close()
+
+    try:
+        yield tmp_path / _STAGED, call
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+
+def _one_page() -> bytes:
     doc = pymupdf.open()
     doc.new_page()
-    data = doc.tobytes()
-    path.write_bytes(data)
-    Path(f"{path}.part").write_bytes(data)
-    with subprocess.Popen(
-        [sys.executable, "-c", _REPLACED_AFTER_THE_LOCK],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    data: bytes = doc.tobytes()
+    return data
+
+
+@pytest.mark.parametrize("operation", sorted(_OPERATION_BODIES))
+def test_qa_b3_1_a_staged_file_replaced_after_the_lock_is_a_503_not_corrupt(
+    served: tuple[Path, Callable[[str], tuple[int, Any]]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """The stager publishes with ``os.replace``. The rule is on the old file's inode, so the new
+    one is not readable to the child, which says ``corrupt``; the parent sees the file changed."""
+    path, call = served
+    path.write_bytes(_one_page())
+    Path(f"{path}.part").write_bytes(_one_page())
+    pipe = tmp_path / "locked"
+    os.mkfifo(pipe)
+    reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    program = _WAITS_AFTER_THE_LOCK.format(pipe=str(pipe))
+    monkeypatch.setattr(sandbox, "DEFAULT_ARGV", (sys.executable, "-c", program))
+
+    def publish() -> None:
+        ready, _, _ = select.select([reader], [], [], 30)
+        if ready:
+            os.replace(f"{path}.part", path)
+
+    stager = threading.Thread(target=publish)
+    stager.start()
+    try:
+        status, answer = call(operation)
+    finally:
+        stager.join(timeout=60)
+        os.close(reader)
+    assert not Path(f"{path}.part").exists(), "the file was not replaced"
+    assert (status, answer["code"]) == (503, "source_changed")
+    monkeypatch.undo()
+    assert call(operation)[0] == 200  # the caller asks again and reads the new file
+
+
+@pytest.mark.parametrize(("content", "code"), [(b"hello", "not_pdf"), (b"%PDF-1.7\n", "corrupt")])
+@pytest.mark.parametrize("operation", sorted(_OPERATION_BODIES))
+def test_qa_b3_1_a_bad_file_that_did_not_change_keeps_its_422(
+    served: tuple[Path, Callable[[str], tuple[int, Any]]],
+    operation: str,
+    content: bytes,
+    code: str,
+) -> None:
+    path, call = served
+    path.write_bytes(content)
+    status, answer = call(operation)
+    assert (status, answer["code"]) == (422, code)
+
+
+@pytest.mark.parametrize(("content", "code"), [(b"hello", "not_pdf"), (b"%PDF-1.7\n", "corrupt")])
+@pytest.mark.parametrize(
+    "arguments", [["extract", "--pages", "1"], ["render", "--page", "1"]], ids=["extract", "render"]
+)
+def test_qa_b3_1_the_command_line_still_refuses_a_bad_file(
+    tmp_path: Path, arguments: list[str], content: bytes, code: str
+) -> None:
+    path = tmp_path / "bad.pdf"
+    path.write_bytes(content)
+    command, *options = arguments
+    done = subprocess.run(
+        [sys.executable, "-m", "services.ele_parse", command, str(path), *options,
+         "--out", str(tmp_path / "out")],
+        capture_output=True,
+        text=True,
         cwd=ROOT,
         env=sandbox.child_env(),
-    ) as child:
-        assert child.stdin is not None and child.stdout is not None and child.stderr is not None
-        try:
-            child.stdin.write(json.dumps({"op": "open", "path": str(path)}).encode())
-            child.stdin.close()
-            if child.stderr.read(1) != b".":
-                pytest.fail("the child did not reach its operation")
-            os.replace(f"{path}.part", path)
-            answer = json.loads(child.stdout.read())
-            child.wait(timeout=30)
-        finally:
-            child.kill()
-    assert answer == {"ok": True, "result": {"page_count": 1}}
+        timeout=60,
+        check=False,
+    )  # fmt: skip
+    assert (done.returncode, done.stdout) == (2, "")
+    assert done.stderr.splitlines()[-1].startswith(f"{code}: ")
 
 
 @pytest.mark.xfail(

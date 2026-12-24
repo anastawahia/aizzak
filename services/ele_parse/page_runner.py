@@ -35,7 +35,7 @@ _VERDICTS: Final[Mapping[sandbox.Outcome, str]] = {
 Runner = Callable[..., sandbox.ChildResult]
 
 
-def _identity(path: Path) -> tuple[int, int, int, int, int] | None:
+def file_identity(path: Path) -> tuple[int, int, int, int, int] | None:
     """What tells one version of the staged file from another; ``None`` when it is gone."""
     try:
         found = os.stat(path)
@@ -43,6 +43,17 @@ def _identity(path: Path) -> tuple[int, int, int, int, int] | None:
         return None
     # ctime too: a writer can put the old mtime back, never the old ctime
     return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns, found.st_ctime_ns
+
+
+def check_unchanged(path: Path, before: tuple[int, int, int, int, int] | None) -> None:
+    """503 ``source_changed`` when the file at ``path`` is no longer the one ``before`` names.
+
+    Also asked before a refusal stands: a locked child may read only the file that was there when
+    it locked itself, so one replaced right after reads to it as damaged (a permanent 422)."""
+    if file_identity(path) != before:
+        raise contract.ContractError(
+            503, contract.SOURCE_CHANGED, "the file changed while it was read"
+        )
 
 
 def _page_count(opened: sandbox.ChildResult) -> int:
@@ -109,7 +120,7 @@ def extract(
     attempted and always fits). A request of one page whose child cannot start fails instead
     (``sandbox.NotStarted``, 503 ``busy``)."""
     started = time.monotonic()
-    identity = _identity(path)
+    identity = file_identity(path)
     if identity is None:
         raise contract.ContractError(404, "not_found", "no such staged file")
 
@@ -126,6 +137,8 @@ def extract(
 
     opening = limits["open"]
     opened = child({"op": "open", "path": str(path)}, opening, opening.page_wall_s)
+    if opened.outcome is sandbox.Outcome.REFUSED:
+        check_unchanged(path, identity)
     count = _page_count(opened)
     if pages[-1] > count:  # the same status, code and fixed text as a child's refusal
         sandbox.raise_for(sandbox.ChildResult(sandbox.Outcome.REFUSED, code=contract.BAD_RANGE))
@@ -158,8 +171,5 @@ def extract(
                 found = _verdict(number, contract.NOT_ATTEMPTED)
         room -= sum(len(part.data) for part in found)
         parts.extend(found)
-    if _identity(path) != identity:
-        raise contract.ContractError(
-            503, contract.SOURCE_CHANGED, "the file changed while it was read"
-        )
+    check_unchanged(path, identity)
     return frames.encode("extract", parts, SERVICE_VERSION)
