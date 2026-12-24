@@ -264,6 +264,7 @@ def test_the_container_has_no_network_no_capability_and_no_log() -> None:
     for flag in (
         "--network none",
         "--read-only",
+        "--tmpfs /tmp:size=64m",
         "--cap-drop ALL",
         "no-new-privileges",
         "--log-driver none",
@@ -342,6 +343,7 @@ def _candidates(tmp_path: Path) -> list[f1_ms1.Candidate]:
                 "generation": generation,
                 "recognizer": files["rec"],
                 "detector": files["det"],
+                "license": "Apache-2.0",
             }
         )
     path = tmp_path / "candidates.json"
@@ -378,17 +380,29 @@ def test_a_whole_run_reports_counts_times_and_hashes_only(tmp_path: Path) -> Non
     assert (old["routes"]["V1"]["wrong"], new["routes"]["V1"]["wrong"]) == (1, 0)
     assert old["default_scans"] == {"scan_uncovered": True, "scan_title_block": True}
     assert old["chosen_route"] == "F" and old["mean_page_s"] == pytest.approx(4.0 + 1.0 + 1.0)
-    assert old["seconds_by_threads"]["4"]["recognize"] == {"mean": 3.0, "p95": 3.0}
+    assert old["seconds_by_threads"]["4"]["recognize"] == {"mean": 3.0, "p95": 3.0, "max": 3.0}
     assert old["peak_child_rss_mib"] == 700.0 and old["model_bytes"] == 240
+    assert old["license"] == "Apache-2.0"
     assert old["max_primitives_of_a_page"] == 200 and old["two_at_once_s"] == 2.0
     assert old["t500_minutes"] == pytest.approx(500 * (6.0 + 2.0) / 2 / 60, abs=0.01)
     assert old["t500_over_25_minutes"] is True
     assert report["verdict"]["chosen"] == "new"
     # scan seconds: page 1 has uncovered parts, page 2 a title block
-    assert old["seconds_by_threads"]["2"]["scan_title"] == {"mean": 1.0, "p95": 2.0}
+    assert old["seconds_by_threads"]["2"]["scan_title"] == {"mean": 1.0, "p95": 2.0, "max": 2.0}
     # nothing read from a drawing stays behind, and the pair of the batch ran in one job
     assert list((tmp_path / "work" / "out").iterdir()) == []
     assert any(len(job.commands) == 2 for job in fake.jobs)
+
+
+def test_a_candidate_without_the_licence_of_its_model_is_refused(tmp_path: Path) -> None:
+    _candidates(tmp_path)
+    path = tmp_path / "candidates.json"
+    data = json.loads(path.read_text())
+    for licence in ("", None):
+        data["candidates"][0]["license"] = licence
+        path.write_text(json.dumps(data))
+        with pytest.raises(f1_ms1.F1Error, match="licence"):
+            f1_ms1.load_candidates(path)
 
 
 def test_pages_that_are_copies_of_each_other_stop_the_run(tmp_path: Path) -> None:

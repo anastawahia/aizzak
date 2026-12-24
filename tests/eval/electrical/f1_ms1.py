@@ -24,7 +24,8 @@ Inputs, all JSON::
     candidates  {"schema": 1, "candidates": [{"name": "PP-OCRv4_mobile", "generation": 4,
                   "recognizer": {"file": "<path>", "sha256": "...", "charset_file": null,
                                  "charset_sha256": "..."},
-                  "detector": {"file": "<path>", "sha256": "..."}}]}
+                  "detector": {"file": "<path>", "sha256": "..."},
+                  "license": "Apache-2.0"}]}
 
 Run: ``.venv/bin/python -m tests.eval.electrical.f1_ms1 --truth T --tuning U --samples DIR
 --candidates C --work DIR --out report.json --image aizzak/ele-parse:<tag>``.
@@ -117,6 +118,7 @@ class Candidate:
     generation: int
     recognizer: Mapping[str, Any]
     detector: Mapping[str, Any]
+    license: str  # of the model, as its card states it (NFR-LIC-04)
 
 
 def outside_the_repository(path: Path, what: str) -> Path:
@@ -208,9 +210,15 @@ def load_candidates(path: Path) -> list[Candidate]:
         for i, entry in enumerate(_read_json(path, "the candidates")["candidates"], 1):
             if _NAME.fullmatch(entry["name"]) is None or not isinstance(entry["generation"], int):
                 raise F1Error(f"candidate {i}: a plain name and a whole generation")
+            if not isinstance(entry["license"], str) or not entry["license"].strip():
+                raise F1Error(f"candidate {i}: the licence of its model is required")
             found.append(
                 Candidate(
-                    entry["name"], entry["generation"], entry["recognizer"], entry["detector"]
+                    entry["name"],
+                    entry["generation"],
+                    entry["recognizer"],
+                    entry["detector"],
+                    entry["license"],
                 )
             )
     except (KeyError, TypeError) as exc:
@@ -249,6 +257,7 @@ def prepare_models(candidate: Candidate, work: Path) -> tuple[Path, dict[str, An
     except models.ModelsError as exc:
         raise F1Error(f"candidate {candidate.name}: {exc}") from None
     said = {
+        "license": candidate.license,
         "model_bytes": bytes_,
         "recognizer_sha256": record["recognizer"]["sha256"],
         "detector_sha256": record["detector"]["sha256"],
@@ -301,6 +310,8 @@ def container_command(image: str, job: Job, user: str) -> list[str]:
         "--network",
         "none",
         "--read-only",
+        "--tmpfs",
+        "/tmp:size=64m",
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -519,11 +530,12 @@ class _Bench:
 # ----------------------------------------------------------------------------------- the numbers
 def _times(values: Sequence[float]) -> dict[str, float | None]:
     if not values:
-        return {"mean": None, "p95": None}
+        return {"mean": None, "p95": None, "max": None}
     ordered = sorted(values)
     return {
         "mean": round(sum(ordered) / len(ordered), 4),
         "p95": round(ordered[math.ceil(0.95 * len(ordered)) - 1], 4),
+        "max": round(ordered[-1], 4),
     }
 
 
