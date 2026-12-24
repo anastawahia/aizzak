@@ -26,7 +26,7 @@
 | 4 | التصميم | software-architect | ✅ | `inc-2/pr-c/design.md` | 2026-12-24، نحو 19 دقيقة و346 ألف رمز. حسم المالك قراريه، وطُبّقت التعديلات (LLD 0.7) |
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-c` | أول إيداع فيه إغلاق دورة `PR‑B3` |
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
-| 7 | البناء | backend-developer، وdevops-engineer | 🟡 | | الخطوة 1 من 3 جارية (القفل بالخيوط، ثم `lines.py`)، ولا تعتمد على القرارين |
+| 7 | البناء | backend-developer، وdevops-engineer | 🟡 | `32b9362`، `a5cd450` | الخطوة 1 من 3 ✅ (نحو 28 دقيقة و286 ألف رمز، 11,773 اختباراً)، وما ثبّتته في `design.md` §3.8. الخطوة 2 جارية |
 | 8 | الجودة | qa-engineer | ⏸ | `inc-2/pr-c/test-plan.md` | |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ⏸ | `inc-2/pr-c/review.md`، `security-review.md` | |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
@@ -74,6 +74,7 @@
 | `PR‑D` و`PR‑E` | S‑4 من `PR‑A`: `workspace_id` في مفتاح المعرّفات الحتمية، ولا تُعامَل إذناً | `inc-2/pr-a/acceptance.md` |
 | `PR‑E` | كل `truncated` غير فارغ وكل `failed` إلى `needs_review`، وS‑11 | [سجل INC‑2](inc-2/log.md) |
 | قبل `G2` | **المالك:** مراجعة وسم 14 صفحة أخرى على الأقل ونص 200 سطر (`H3`) | LLD §2.4 |
+| `G2` | **qa-engineer:** دوائر الأطراف الصغيرة (دون 9.6 pt) الملاصقة لنص: هل تُقرأ `Q`؟ | [`design.md`](inc-2/pr-c/design.md) §3.8 |
 | `G2`، قبل `PR‑F` | **المالك:** قبول قياس `F1‑MS‑1`. ويُعاد فيه قياس حدّ العناصر وميزانية النص على العيّنات الحقيقية | LLD §6.2 |
 | قبل `PR‑H` | **المالك:** QA‑B‑6 (ج)، السطر العربي أو العبري الخالص يُعكس | `inc-2/pr-b/test-plan.md` |
 | `PR‑H` | S‑2 وS‑3 وS‑5 من `PR‑A`: المحارف الخفية وأرقام النصوص الأخرى في `read_quantity` قبل تخزين الكميات | `inc-2/pr-a/security-review.md` |
