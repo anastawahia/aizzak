@@ -5,7 +5,7 @@
 - **الفرع:** `feat/electrical-drawings-inc-2-b3`، ورأسه عند بدء الفحص `168e088`، والأساس `master`.
 - **المرجع:** `design.md` (§3.1 و§5) و`../../docs/lld-inc-2.md` (`INC2‑AC‑6`).
 - **البيئة:** WSL2، ونواة 6.6.87، و`x86_64`، وLandlock بالإصدار 3، و10 أنوية. المضيف: بايثون 3.12 وPyMuPDF 1.28.2. والصورة: `aizzak/ele-parse:b3-trial`، وملفاتها `services/ele_parse/*.py` مطابقة للمستودع (SHA‑256).
-- **الحكم:** **PASS**. لا خطأ حاجباً ولا جسيماً. خطآن صغيران في القسم 4.
+- **الحكم (بعد إعادة الفحص، القسم 7):** **PASS**. لا خطأ حاجباً ولا جسيماً. `QA‑B3‑1` أُغلق، و`QA‑B3‑2` متابعة، و`QA‑B3‑3` جديد وصغير.
 
 ## 1. مصفوفة التغطية
 
@@ -103,7 +103,7 @@ $ RUN_ELE_PARSE_TIMING=1 .venv/bin/pytest tests/unit/test_ele_parse_prb_rework2.
 
 | # | الوصف | الشدة | خطوات إعادة الإنتاج | الحالة |
 |---|---|---|---|---|
-| `QA‑B3‑1` | ملف سليم يُستبدل بين القفل وفتحه فيُرفض `422 corrupt` («Permission denied»). القاعدة على inode القديم، فالجديد غير مقروء. **من هذا الـPR** | صغير، **لا يحجب** | أدناه | مفتوح (`backend-developer`) |
+| `QA‑B3‑1` | ملف سليم يُستبدل بين القفل وفتحه فيُرفض `422 corrupt` («Permission denied»). القاعدة على inode القديم، فالجديد غير مقروء. **من هذا الـPR** | صغير، **لا يحجب** | أدناه | ✅ مغلق (`a184a07`، القسم 7) |
 | `QA‑B3‑2` | `pages` يعطي `500 parse_error` لصفحة قاموس خطها مكتوب مباشرة في `/Resources` (`xref` = 0 فيرمي `xref_get_key` «bad xref»). **موجود على `master`**، فالملف `inspect.py` لم يتغيّر | صغير، **لا يحجب** هذا الـPR | أدناه | مفتوح (`backend-developer`)، متابعة |
 
 ### `QA‑B3‑1`
@@ -121,7 +121,15 @@ $ RUN_ELE_PARSE_TIMING=1 .venv/bin/pytest tests/unit/test_ele_parse_prb_rework2.
 - **إعادة الإنتاج:** `.venv/bin/pytest --runxfail tests/unit/test_ele_parse_lockdown_qa.py -k qa_b3_2`
 - **المتوقع:** إشارات الصفحة. **الفعلي:** `ValueError: bad xref` في `services/ele_parse/inspect.py` (`_fonts`، سطر `xref_get_key`)، فيصير `500 parse_error` وتُعدّ الصفحة فاشلة.
 
-للخطأين اختبار `xfail(strict=True)` في `Q`، يصير أحمر عند الإصلاح فيُزال الوسم.
+لـ`QA‑B3‑2` اختبار `xfail(strict=True)` في `Q`، يصير أحمر عند الإصلاح فيُزال الوسم. واختبار `QA‑B3‑1` صار اختباراً عادياً.
+
+### `QA‑B3‑3` (جديد في إعادة الفحص): صغير، لا يحجب (`backend-developer`)
+
+- **الوصف:** `inspect` و`render` من سطر الأوامر يقولان `corrupt` لملف استُبدل بين القفل والفتح. الإصلاح شمل الخادم و`extract` فقط.
+- **إعادة الإنتاج:** ابن ينتظر بعد القفل (`_WAITS_AFTER_THE_LOCK` في `Q`)، ثم `os.replace` للملف بمثله، ثم `main(["inspect", path])` أو `main(["render", path, "--page", "1", "--out", dir])`.
+- **المتوقع:** `source_changed`، كما في `extract`. **الفعلي:** خروج 2 وسطر `corrupt: the PDF is damaged and cannot be read`.
+- **المكان:** `services/ele_parse/__main__.py` (`inspect_file`، و`_run_frame_command` في فرع `render`).
+- **الأثر:** أداة مشغّل على ملف محلي. رسالة مضلّلة تزول بإعادة التشغيل، ولا أثر على العامل.
 
 ## 5. ما لم يُختبر
 
@@ -134,5 +142,41 @@ $ RUN_ELE_PARSE_TIMING=1 .venv/bin/pytest tests/unit/test_ele_parse_prb_rework2.
 ## 6. الحكم
 
 **PASS**: البوابات خضراء، وكل معيار من `AC‑B3‑1..13` له اختبار ناجح، ولم أجد طريق هروب من القفل ولا ناتجاً يغيّره. `QA‑B3‑1` و`QA‑B3‑2` صغيران ولا يحجبان.
+
+## 7. إعادة الفحص بعد الإعادة 1
+
+النطاق: `git diff 6b53716..5642f77` (`a184a07` و`f353747` و`f2bc6b3`).
+
+| المطلوب | كيف تُحقّق | النتيجة |
+|---|---|---|
+| ملف سليم استُبدل أو حُذف أثناء الطلب | خادم حقيقي، `summary` و`pages` و`extract` و`render`. أضفت حالة الحذف | ✅ `503 source_changed`. والطلب التالي: 200 للمستبدَل و404 للمحذوف |
+| ملف تالف لم يتغيّر | `not_pdf` و`corrupt` للعمليات الأربع، و`bad_range` لـ`pages` و`extract` و`render` (أضفته) | ✅ 422 كما كان |
+| سطر الأوامر | `extract` و`render` على ملف تالف، ومسبار استبدال وحذف للأوامر الثلاثة | ✅ التالف خروج 2. 🔴 `inspect` و`render` مع الاستبدال: `QA‑B3‑3` |
+| عامل `src/` | ينادي `summary` و`pages` وحدهما (`ele_parse_client.py`). أضفت اختبار `source_changed` لهما | ✅ `InspectionUnavailable` (عابر) |
+| سطر البدء | الخطوة الفاشلة مسمّاة، والمهلة والذاكرة بصيغة `could not check`، والرمز 78. أضفت: لا يُفتح منفذ في المهلة والذاكرة وفشل خطوة | ✅ |
+| ابن الطلب عند فشل القفل | كل عملية × خمس طرق فشل (مسبار) | ✅ خروج 4، ولا جواب |
+| تخطّي `int 0x80` | أحدثت العطل بشيفرة `ud2`: مع قفل سليم يتخطّى، ومع قفل يرمي أو مرشّح فارغ يسقط | ✅ لا يخفي فشل القفل |
+| نصوص `INC1‑R‑17` الثلاثة | الجملة نفسها حرفياً في `08-local-runbook.md` و`deploy-server.md` و`alerts.md`. وتوافق `docs/lld-inc-1.md:2597`: الشرط باقٍ، وإغلاقه للمالك | ✅ |
+| هل تسقط الاختبارات إذا أُزيل الإصلاح | نسخة خارج المستودع: بلا فحص الخادم، وبلا فحص ابن `open`، و503 دائماً، ومنفذ قبل الفحص | ✅ كلها أسقطت اختباراً |
+
+**ملاحظة بلا رقم:** في `extract`، ملف استُبدل بعد جواب ابن `open` بملف أطول، وطُلبت صفحة بعد نهاية القديم: `422 bad_range` بلا فحص الهوية. النافذة أجزاء من الثانية، والعامل لا ينادي `extract` بعد. تُراجَع في `PR‑E`.
+
+### 7.1 البوابات
+
+الصورة `aizzak/ele-parse:b3-trial2`: ملفات `services/ele_parse/*.py` السبعة عشر مطابقة للفرع (SHA‑256).
+
+```
+ruff format --check .   1053 files already formatted
+ruff check .            All checks passed!
+mypy src                Success: no issues found in 558 source files
+lint-imports            Contracts: 9 kept, 0 broken.
+pytest -rs unit/arch/eval   11694 passed, 45 skipped, 1 xfailed, 7 warnings in 487.49s
+test-rules.sh           SUCCESS: 31 rules found / test-rules: OK
+test_ele_parse_containers.py (b3-trial2)   25 passed, 1 warning in 35.48s
+```
+
+المتخطّى كما في القسم 2. و`xfail` الباقي هو `QA‑B3‑2`. و`tests/integration` لم يُشغَّل.
+
+**الحكم: PASS.**
 
 </div>
