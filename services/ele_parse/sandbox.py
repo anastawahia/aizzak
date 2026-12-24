@@ -149,8 +149,8 @@ class OpLimits:
 # environment); extract and render are the schema-2 operations. ``extract`` costs one child per
 # PAGE (``page_runner.py``), after one ``open`` child per request; its wall is the page's, to which
 # the parent adds the time the file took to open. ``extract_ocr`` is ``extract`` with recognition:
-# the only child with threads (``app.Config.op_limits`` can change its numbers from the
-# environment). ``scan`` arrives with its operation.
+# one of the two children with threads; ``scan`` (one child per request, a JSON answer) is the
+# other (``app.Config.op_limits`` can change their numbers from the environment).
 OP_LIMITS: Final[Mapping[str, OpLimits]] = MappingProxyType(
     {
         "summary": OpLimits(memory_mb=1024, page_wall_s=10.0),
@@ -161,6 +161,13 @@ OP_LIMITS: Final[Mapping[str, OpLimits]] = MappingProxyType(
             memory_mb=2560,
             page_wall_s=45.0,
             answer_bytes=PAGE_ANSWER_BYTES,
+            threads=True,
+            cpus=2,
+        ),
+        "scan": OpLimits(
+            memory_mb=2560,
+            page_wall_s=90.0,
+            answer_bytes=frames.MAX_SCAN_ANSWER,
             threads=True,
             cpus=2,
         ),
@@ -380,9 +387,18 @@ def run_child(
     limits: Limits,
     argv: Sequence[str] | None = None,
     answer_bytes: int = contract.MAX_ANSWER_BYTES,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """The child's ``result`` for ``request``; ``contract.ContractError`` otherwise."""
-    done = run(request, timeout_s=timeout_s, limits=limits, answer_bytes=answer_bytes, argv=argv)
+    """The child's ``result`` for ``request``; ``contract.ContractError`` otherwise
+    (``Cancelled`` as for ``run``)."""
+    done = run(
+        request,
+        timeout_s=timeout_s,
+        limits=limits,
+        answer_bytes=answer_bytes,
+        argv=argv,
+        cancelled=cancelled,
+    )
     raise_for(done)
     try:
         answer = json.loads(done.stdout)

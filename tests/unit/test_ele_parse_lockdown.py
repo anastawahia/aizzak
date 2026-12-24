@@ -596,7 +596,8 @@ def test_ac7_the_filter_alone_refuses_a_thread(stage: dict[str, str]) -> None:
 
 
 def test_ac7_only_recognition_has_threads_and_only_threads_leave_the_process_limit() -> None:
-    assert {name for name, limit in sandbox.OP_LIMITS.items() if limit.threads} == {"extract_ocr"}
+    threaded = {name for name, limit in sandbox.OP_LIMITS.items() if limit.threads}
+    assert threaded == {"extract_ocr", "scan"}
     assert "--threads" not in sandbox.child_argv(sandbox.OP_LIMITS["extract"].limits_for(1.0))
     inherited = str(resource.getrlimit(resource.RLIMIT_NPROC))
     for threads, expected in ((False, "(0, 0)"), (True, inherited)):

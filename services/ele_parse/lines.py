@@ -225,7 +225,7 @@ def stroke_count(columns: Mapping[str, Sequence[int]], rows: Sequence[int]) -> i
 
 
 # ------------------------------------------------------------------------------------ neighbours
-def _ranges(starts: Array, counts: Array) -> Array:
+def ranges(starts: Array, counts: Array) -> Array:
     """``starts[0] .. starts[0]+counts[0]-1, starts[1] ..``, concatenated."""
     total = int(counts.sum())
     shift = np.repeat(starts - np.concatenate(([0], np.cumsum(counts)[:-1])), counts)
@@ -256,13 +256,13 @@ def _cells(low: Array, high: Array, size: float) -> tuple[Array, Array, Array, A
     if int(counts.sum()) > MAX_CELL_ENTRIES:
         raise _Overload
     item = np.repeat(np.arange(len(low)), counts)
-    offset = _ranges(np.zeros(len(low), dtype=np.int64), counts)
+    offset = ranges(np.zeros(len(low), dtype=np.int64), counts)
     x = first[item, 0] + offset % span[item, 0]
     y = first[item, 1] + offset // span[item, 0]
     return item, _key(x, y), first[:, 0], first[:, 1]
 
 
-def _components(count: int, a: Array, b: Array, labels: Array | None = None) -> Array:
+def components(count: int, a: Array, b: Array, labels: Array | None = None) -> Array:
     """The smallest member of each item's connected component under the pairs ``a[i] - b[i]``."""
     parent = np.arange(count) if labels is None else labels
     while len(a):
@@ -320,7 +320,7 @@ def _groups(strokes: _Strokes, join: float) -> Array:
     for start, stop in _chunks(counts):
         here = np.arange(start, stop)
         i = np.repeat(here, counts[start:stop])
-        j = _ranges(here + 1, counts[start:stop])
+        j = ranges(here + 1, counts[start:stop])
         a, b = item[i], item[j]
         # a pair is looked at in one cell only: the first that both boxes cover
         shared = _key(np.maximum(first_x[a], first_x[b]), np.maximum(first_y[a], first_y[b]))
@@ -329,7 +329,7 @@ def _groups(strokes: _Strokes, join: float) -> Array:
         apart = labels[a] != labels[b]
         a, b = a[apart], b[apart]
         close = _near(strokes, a, b, join)
-        labels = _components(strokes.count, a[close], b[close], labels)
+        labels = components(strokes.count, a[close], b[close], labels)
     return labels
 
 
@@ -453,7 +453,7 @@ def _wire_ends(strokes: _Strokes, long: _Strokes) -> Array:
                 counts = np.searchsorted(key, wanted, side="right") - start
                 for first, stop in _chunks(counts):
                     i = np.repeat(straight[first:stop], counts[first:stop])
-                    end = order[_ranges(start[first:stop], counts[first:stop])]
+                    end = order[ranges(start[first:stop], counts[first:stop])]
                     wire = end % long.count
                     origin = long.a[wire]
                     along = long.b[wire] - origin
@@ -484,7 +484,7 @@ def _loops(strokes: _Strokes) -> list[Array]:
     _, joint = np.unique(_key(ends[:, 0], ends[:, 1]), return_inverse=True)
     first, second = joint[: strokes.count], joint[strokes.count :]
     degree = np.bincount(joint)
-    label = _components(len(degree), first, second)[first]
+    label = components(len(degree), first, second)[first]
     ragged = np.zeros(len(degree), dtype=bool)
     np.logical_or.at(
         ragged, label, (degree[first] != _LOOP_DEGREE) | (degree[second] != _LOOP_DEGREE)
@@ -572,7 +572,7 @@ def _successors(
         counts = np.maximum(np.searchsorted(sorted_key, high, side="right") - start, 0)
         for first, stop in _chunks(counts):
             a = np.repeat(rows[first:stop], counts[first:stop])
-            b = order[_ranges(start[first:stop], counts[first:stop])]
+            b = order[ranges(start[first:stop], counts[first:stop])]
             found.append(_fits(ends, bands, a, b, options))
     if not found:
         return []
@@ -759,7 +759,7 @@ def _rejoin(lines: list[_Line], glyphs: _Glyphs, options: LineOptions) -> list[_
         links = _successors(ends, bands, np.arange(len(mine)), options, back=0.0)
         bridged = [(a, b) for a, b, _o in links if mine[a].marks or mine[b].marks]
         pairs = np.asarray(bridged, dtype=np.int64).reshape(-1, 2)
-        labels = _components(len(mine), pairs[:, 0], pairs[:, 1])
+        labels = components(len(mine), pairs[:, 0], pairs[:, 1])
         for group in _split(np.arange(len(mine)), labels):
             parts = [mine[i] for i in group.tolist()]
             members = [g for part in parts for g in part.glyphs]
@@ -815,7 +815,7 @@ def _clear(glyphs: _Glyphs, rows: Array, margin: Array, drawing: _Strokes, owner
     if int(steps.sum()) > MAX_SAMPLES:
         raise _Overload
     stroke = np.repeat(np.arange(drawing.count), steps)
-    at = _ranges(np.zeros(drawing.count, dtype=np.int64), steps) / np.maximum(steps - 1, 1)[stroke]
+    at = ranges(np.zeros(drawing.count, dtype=np.int64), steps) / np.maximum(steps - 1, 1)[stroke]
     points = drawing.a[stroke] + at[:, None] * (drawing.b - drawing.a)[stroke]
     cells = np.floor(points / size).astype(np.int64)
     visited = np.unique(np.column_stack([stroke, cells]), axis=0)
@@ -834,7 +834,7 @@ def _clear(glyphs: _Glyphs, rows: Array, margin: Array, drawing: _Strokes, owner
                 raise _Overload
             for first, stop in _chunks(counts):
                 index = np.repeat(visited[first:stop, 0], counts[first:stop])
-                glyph = order[_ranges(start[first:stop], counts[first:stop])]
+                glyph = order[ranges(start[first:stop], counts[first:stop])]
                 other = owner[index] != rows[glyph]
                 glyph, index = glyph[other], index[other]
                 row = rows[glyph]
@@ -1000,7 +1000,7 @@ def _uncovered(strokes: _Strokes, options: LineOptions) -> list[Region]:
         if (x + dx, y + dy) in place
     ]
     joined = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
-    label = _components(len(unique), joined[:, 0], joined[:, 1])
+    label = components(len(unique), joined[:, 0], joined[:, 1])
     of_stroke = inverse.reshape(-1)
     rows = np.flatnonzero(dense[of_stroke])
     regions: list[Region] = []

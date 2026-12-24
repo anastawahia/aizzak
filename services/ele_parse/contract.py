@@ -3,7 +3,7 @@ no I/O.
 
 Schema 1 is ``summary`` and ``pages`` (INC-1, unchanged); schema 2 is ``extract`` and ``render``
 (INC-2, LLD 3.1): their requests are JSON up to 16 KiB and their answers are binary frames
-(``frames.py``). ``scan`` (schema 2 too) belongs to a later change.
+(``frames.py``). ``scan`` is schema 2 too: the same request bound, and a JSON answer.
 
 The client (``drawings/adapters/ele_parse_client.py``) reads these shapes and the test double
 (``tests/unit/support_electrical.py``) replays them; this module is the service's side of the
@@ -14,6 +14,7 @@ gives the same bytes on every run (FR-ING-05).
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -54,6 +55,13 @@ _ORDERED_LINE_OPTIONS: Final = (
     ("line_height_min", "line_height_max"),
     ("glyph_min_pt", "glyph_max_pt"),
 )
+# ``scan`` (LLD 3.1.1): its regions, their ids and their smallest side
+MAX_SCAN_REGIONS: Final = 8
+MIN_REGION_PT: Final = 4.0
+_MAX_COORDINATE: Final = 1e7  # points; far past any page, and safe to multiply
+_REGION_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,64}", re.ASCII)
+# ``options.scan_confidence_factor`` of ``scan``: (default, lowest, highest)
+SCAN_CONFIDENCE_FACTOR: Final = (0.8, 0.1, 1.0)
 # the level sets ``render`` accepts: 0 and 1 come from one drawing, 2 (the deep one) alone
 RENDER_LEVEL_SETS: Final = ((0, 1), (2,))
 MAX_RANGE_PAGES: Final = 1_000
@@ -136,6 +144,20 @@ class ExtractRequest:
     recognize: bool
     lines: dict[str, float]
     angles: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ScanRegion:
+    id: str
+    box: tuple[float, float, float, float]  # x0, y0, x1, y1 in the displayed page's points
+
+
+@dataclass(frozen=True, slots=True)
+class ScanRequest:
+    file: str
+    page: int
+    regions: tuple[ScanRegion, ...]
+    confidence_factor: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +284,62 @@ def parse_extract(body: object) -> ExtractRequest:
         lines=lines,
         angles=tuple(sorted(angles)),
     )
+
+
+def _parse_region(region: object) -> ScanRegion:
+    if not isinstance(region, dict) or set(region) != {"id", "box"}:
+        raise ContractError(400, "bad_request", "a region is {id, box}")
+    name, box = region["id"], region["box"]
+    if not isinstance(name, str) or _REGION_ID.fullmatch(name) is None:
+        raise ContractError(400, "bad_request", "a region id is 1 to 64 of A-Z a-z 0-9 _ -")
+    if (
+        not isinstance(box, list)
+        or len(box) != len(("x0", "y0", "x1", "y1"))
+        or not all(
+            isinstance(v, int | float)
+            and not isinstance(v, bool)
+            and -_MAX_COORDINATE <= v <= _MAX_COORDINATE  # false for NaN and the infinities
+            for v in box
+        )
+    ):
+        raise ContractError(400, "bad_request", "a region box is four finite numbers")
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < MIN_REGION_PT or y1 - y0 < MIN_REGION_PT:
+        raise ContractError(
+            400, "bad_request", f"a region box has sides of at least {MIN_REGION_PT:g} points"
+        )
+    return ScanRegion(name, (x0, y0, x1, y1))
+
+
+def parse_scan(body: object) -> ScanRequest:
+    """``{file, page, regions: [1..8 of {id, box}], options: {scan_confidence_factor}}``. That a
+    region lies on the page is known only to the child, which cuts it to the page."""
+    name = parse_file(body)
+    assert isinstance(body, dict)
+    if set(body) - {"file", "page", "regions", "options"}:
+        raise ContractError(400, "bad_request", "unknown field in the request")
+    page = page_number(body.get("page"))
+    regions = body.get("regions")
+    if not isinstance(regions, list) or not 1 <= len(regions) <= MAX_SCAN_REGIONS:
+        raise ContractError(422, BAD_RANGE, f"regions is a list of 1 to {MAX_SCAN_REGIONS}")
+    parsed = tuple(_parse_region(region) for region in regions)
+    if len({region.id for region in parsed}) != len(parsed):
+        raise ContractError(400, "bad_request", "region ids must not repeat")
+    options = body.get("options", {})
+    if not isinstance(options, dict) or set(options) - {"scan_confidence_factor"}:
+        raise ContractError(400, "bad_request", "options holds scan_confidence_factor only")
+    default, low, high = SCAN_CONFIDENCE_FACTOR
+    factor = options.get("scan_confidence_factor", default)
+    if (
+        isinstance(factor, bool)
+        or not isinstance(factor, int | float)
+        or not low <= factor <= high
+        or math.isnan(factor)
+    ):
+        raise ContractError(
+            400, "bad_request", f"scan_confidence_factor is a number from {low:g} to {high:g}"
+        )
+    return ScanRequest(file=name, page=page, regions=parsed, confidence_factor=float(factor))
 
 
 def parse_render(body: object) -> RenderRequest:

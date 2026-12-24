@@ -1,4 +1,5 @@
-"""``python -m services.ele_parse``: serve (default), ``inspect``, ``extract`` or ``render``.
+"""``python -m services.ele_parse``: serve (default), ``inspect``, ``extract``, ``scan`` or
+``render``.
 
 ``inspect`` is the mode that works OFF the stack: it runs the same limited child over any local
 PDF and prints ``{"schema": 1, "summary": ..., "pages": [...]}`` on stdout. The characterization
@@ -10,6 +11,10 @@ on a throwaway container with no network (INC1 section 1.4).
 the service (limited children -- ``extract`` one per page -- and the frame checked) and write what
 they return into DIR: one file per part (``p3.json``, ``p3.epp1``, ``L0/r000c000.png``) and
 ``frame.json``, the frame header. They too work off the stack.
+
+``scan <file.pdf> --page N --regions FILE [--options FILE] --out DIR`` reads the regions of
+``FILE`` (the ``regions`` list of the request) and writes the answer to ``DIR/scan.json``: text
+read from a drawing goes to a file, never to stdout, which a container keeps as its log.
 
 Every mode first checks that a child can lock itself (``sandbox.require_lock``). Exit code 78
 when it cannot, or when the check itself could not be carried out (the line says which): nothing
@@ -32,7 +37,7 @@ from pathlib import Path
 from typing import Final, cast
 
 from services.ele_parse import SERVICE_VERSION, contract, frames, models, sandbox
-from services.ele_parse.app import Config, ConfigError, extract_pages, make_server
+from services.ele_parse.app import Config, ConfigError, extract_pages, make_server, scan_page
 from services.ele_parse.contract import ContractError
 
 EXIT_NOT_LOCKED: Final = 78  # EX_CONFIG
@@ -177,21 +182,25 @@ def _write_part(out: Path, name: str, data: bytes) -> None:
         os.close(directory)
 
 
+def _json_file(path: Path, what: str) -> object:
+    """The JSON of an ``--options`` or ``--regions`` file, at most the size of a request."""
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_OPTIONS_BYTES + 1)
+        if len(raw) > _MAX_OPTIONS_BYTES:
+            raise ContractError(400, "bad_request", f"the {what} file is too big")
+        found: object = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        raise ContractError(400, "bad_request", f"the {what} file is not JSON") from None
+    return found
+
+
 def _extract_request(
     pages: list[int], recognize: bool, options: Path | None
 ) -> contract.ExtractRequest:
     """The request of the command, validated as the service validates its own: ``options`` is a
     file holding the ``options`` object of ``extract``."""
-    chosen: object = {}
-    if options is not None:
-        try:
-            with options.open("rb") as handle:
-                raw = handle.read(_MAX_OPTIONS_BYTES + 1)
-            if len(raw) > _MAX_OPTIONS_BYTES:
-                raise ContractError(400, "bad_request", "the options file is too big")
-            chosen = json.loads(raw)
-        except (OSError, ValueError, RecursionError):
-            raise ContractError(400, "bad_request", "the options file is not JSON") from None
+    chosen: object = {} if options is None else _json_file(options, "options")
     body = {"file": _ANY_FILE, "pages": pages, "recognize": recognize, "options": chosen}
     return contract.parse_extract(body)
 
@@ -246,6 +255,36 @@ def _run_frame_command(
     return 0
 
 
+def _scan_command(args: argparse.Namespace, config: Config) -> int:
+    try:
+        body = {
+            "file": _ANY_FILE,
+            "page": args.page,
+            "regions": _json_file(args.regions, "regions"),
+            "options": {} if args.options is None else _json_file(args.options, "options"),
+        }
+        asked = contract.parse_scan(body)
+        found = models.verify(config.models_dir)
+        if found is None or found.detector is None:
+            raise ContractError(
+                503, contract.RECOGNIZER_UNAVAILABLE, "no text detector is installed"
+            )
+        result = scan_page(args.pdf.resolve(), asked, config)
+        args.out.mkdir(parents=True, exist_ok=True)
+        data = json.dumps(result, sort_keys=True, separators=(",", ":")).encode()
+        _write_part(args.out, "scan.json", data)
+    except contract.ContractError as exc:
+        sys.stderr.write(f"{exc.code}: {exc.detail}\n")
+        return 2
+    except models.ModelsError as exc:
+        sys.stderr.write(f"bad_models: {exc}\n")
+        return EXIT_BAD_MODELS
+    except OSError as exc:
+        sys.stderr.write(f"cannot_write: {type(exc).__name__}\n")
+        return 2
+    return 0
+
+
 def _children_can_lock() -> bool:
     """``sandbox.require_lock``, with its one line on stderr."""
     try:
@@ -275,6 +314,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     extract_parser.add_argument("--out", type=Path, required=True)
     extract_parser.add_argument("--recognize", action="store_true", help="read drawn text")
     extract_parser.add_argument("--options", type=Path, help="JSON: the request's options")
+    scan_parser = commands.add_parser("scan", help="scan regions of one page of one local PDF")
+    scan_parser.add_argument("pdf", type=Path)
+    scan_parser.add_argument("--page", type=_page_argument, required=True)
+    scan_parser.add_argument("--regions", type=Path, required=True, help="JSON: [{id, box}]")
+    scan_parser.add_argument("--options", type=Path, help="JSON: the request's options")
+    scan_parser.add_argument("--out", type=Path, required=True)
     render_parser = commands.add_parser("render", help="render one page of one local PDF")
     render_parser.add_argument("pdf", type=Path)
     render_parser.add_argument("--page", type=_page_argument, required=True)
@@ -290,6 +335,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_NOT_LOCKED
     if args.command in ("extract", "render"):
         return _frame_command(args, config)
+    if args.command == "scan":
+        return _scan_command(args, config)
     if args.command == "inspect":
         return _inspect_command(args.pdf, config)
     return _serve(config)

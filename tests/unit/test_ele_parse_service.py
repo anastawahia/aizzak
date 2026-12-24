@@ -709,7 +709,7 @@ def test_render_request_is_validated_by_the_contract() -> None:
 
 def test_the_limits_per_operation_are_the_ones_of_the_design() -> None:
     limits = sandbox.OP_LIMITS
-    assert set(limits) == {"summary", "pages", "open", "extract", "extract_ocr", "render"}
+    assert set(limits) == {"summary", "pages", "open", "extract", "extract_ocr", "scan", "render"}
     assert (limits["summary"].memory_mb, limits["summary"].page_wall_s) == (1024, 10.0)
     assert (limits["pages"].memory_mb, limits["pages"].range_cap_s) == (1024, 300.0)
     extract = limits["extract"]

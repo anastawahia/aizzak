@@ -1164,4 +1164,5 @@ def test_ac29_the_import_contracts_and_the_service_version_moved_together() -> N
         "extract",
         "extract_ocr",
         "render",
+        "scan",
     }

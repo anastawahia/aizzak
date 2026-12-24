@@ -1,13 +1,14 @@
 """The ele-parse HTTP server (standard library only, ``INC1-D-8``).
 
-``GET /health`` and the ``POST /v1/documents/{summary,pages,extract,render}`` operations of the
-contract (``contract.py``): ``summary`` and ``pages`` answer JSON (schema 1), ``extract`` and
-``render`` a binary frame (schema 2, ``frames.py``). The server itself never opens a PDF: it
-validates the request, resolves the named file inside ``ELE_PARSE_STAGE_ROOT``, and hands the
-work to a fresh limited child (``sandbox.py``), or for ``extract`` to one child per page
-(``page_runner.py``). A body over 4 KiB (16 KiB for ``extract`` and
-``render``) is refused unread; a path that is not ``<uuid>/<uuid>.pdf``, resolves outside the
-root, is a symlink or is not a regular file is ``400``/``404``. At most
+``GET /health`` and the ``POST /v1/documents/{summary,pages,extract,scan,render}`` operations of
+the contract (``contract.py``): ``summary`` and ``pages`` answer JSON (schema 1), ``extract`` and
+``render`` a binary frame (schema 2, ``frames.py``), ``scan`` JSON (schema 2). The server
+itself never opens a PDF: it validates the request, resolves the named file inside
+``ELE_PARSE_STAGE_ROOT``, and hands the work to a fresh limited child (``sandbox.py``), or for
+``extract`` to one child per page (``page_runner.py``). A body over 4 KiB (16 KiB for
+``extract``, ``scan`` and ``render``) is refused unread; a path that is not
+``<uuid>/<uuid>.pdf``, resolves outside the root, is a symlink or is not a regular file is
+``400``/``404``. At most
 ``ELE_PARSE_MAX_CHILDREN`` children run at once; the next request is ``503 busy`` with
 ``Retry-After``.
 
@@ -92,7 +93,7 @@ class Config:
     extract_memory_mb: int = 1280
     ocr_memory_mb: int = 2560
     page_timeout_ocr_s: float = 45.0
-    page_timeout_scan_s: float = 90.0  # ``scan``
+    page_timeout_scan_s: float = 90.0
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -122,6 +123,12 @@ class Config:
             limits["extract_ocr"],
             memory_mb=self.ocr_memory_mb,
             page_wall_s=self.page_timeout_ocr_s,
+            cpus=self.ocr_threads,
+        )
+        limits["scan"] = replace(
+            limits["scan"],
+            memory_mb=self.ocr_memory_mb,
+            page_wall_s=self.page_timeout_scan_s,
             cpus=self.ocr_threads,
         )
         return limits
@@ -159,6 +166,39 @@ def extract_pages(
     )
 
 
+def scan_request(path: Path, request: contract.ScanRequest, config: Config) -> dict[str, Any]:
+    """What the child of ``scan`` is given for a validated request."""
+    return {
+        "op": "scan",
+        "path": str(path),
+        "page": request.page,
+        "regions": [{"id": region.id, "box": list(region.box)} for region in request.regions],
+        "scan_confidence_factor": request.confidence_factor,
+        "models_dir": str(config.models_dir),
+        "ocr_threads": config.ocr_threads,
+    }
+
+
+def scan_page(
+    path: Path,
+    request: contract.ScanRequest,
+    config: Config,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """The answer of ``scan``: one child under the limits of the operation."""
+    op = config.op_limits()["scan"]
+    wall = op.timeout_for(1)
+    with _refusal_of_an_unchanged_file(path):
+        return sandbox.run_child(
+            scan_request(path, request, config),
+            timeout_s=wall,
+            limits=op.limits_for(wall),
+            answer_bytes=op.answer_bytes,
+            cancelled=cancelled,
+        )
+
+
 def resolve(stage_root: Path, name: str) -> Path:
     """The staged file ``name`` names, or ``ContractError`` 400/404. The name was already shaped
     by ``contract.parse_file``; this proves the PATH: inside the root, not a link, a regular
@@ -188,7 +228,9 @@ def _refusal_of_an_unchanged_file(path: Path) -> Iterator[None]:
         raise
 
 
-_FRAME_PATHS: Final = frozenset({"/v1/documents/extract", "/v1/documents/render"})
+_SCHEMA_2_PATHS: Final = frozenset(
+    {"/v1/documents/extract", "/v1/documents/scan", "/v1/documents/render"}
+)
 
 
 class EleParseServer(ThreadingHTTPServer):
@@ -237,7 +279,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             limit = (
-                contract.MAX_BODY_BYTES_V2 if self.path in _FRAME_PATHS else contract.MAX_BODY_BYTES
+                contract.MAX_BODY_BYTES_V2
+                if self.path in _SCHEMA_2_PATHS
+                else contract.MAX_BODY_BYTES
             )
             body = self._read_json(limit)
             if self.path == "/v1/documents/summary":
@@ -246,6 +290,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._pages(body)
             elif self.path == "/v1/documents/extract":
                 self._extract(body)
+            elif self.path == "/v1/documents/scan":
+                self._scan(body)
             elif self.path == "/v1/documents/render":
                 self._render(body)
             else:
@@ -297,6 +343,24 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             self.server.children.release()
         self._send_frame(frame)
+
+    def _scan(self, body: object) -> None:
+        request = contract.parse_scan(body)
+        if self.server.models is None or self.server.models.detector is None:
+            raise contract.ContractError(
+                503, contract.RECOGNIZER_UNAVAILABLE, "no text detector is installed"
+            )
+        path = resolve(self.server.config.stage_root, request.file)
+        if not self.server.children.acquire(blocking=False):
+            raise contract.ContractError(503, "busy", "all inspection slots are in use")
+        try:
+            result = scan_page(path, request, self.server.config, cancelled=self._client_gone)
+        except sandbox.Cancelled:
+            self.close_connection = True  # nobody is left to answer
+            return
+        finally:
+            self.server.children.release()
+        self._send(200, result)
 
     def _render(self, body: object) -> None:
         request = contract.parse_render(body)

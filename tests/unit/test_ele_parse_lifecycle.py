@@ -162,7 +162,7 @@ def test_s21_a_child_can_neither_fork_nor_start_a_thread(attempt: str) -> None:
 
 def test_s21_the_process_limit_is_the_operations() -> None:
     threaded = {name for name, limit in sandbox.OP_LIMITS.items() if limit.threads}
-    assert threaded == {"extract_ocr"}
+    assert threaded == {"extract_ocr", "scan"}
     other = sandbox.OpLimits(memory_mb=256, page_wall_s=1.0, threads=True).limits_for(1.0)
     assert sandbox.child_argv(other)[-1] == "--threads"
 
@@ -342,7 +342,7 @@ def test_ac_c9_the_cpu_limit_is_the_deadline_times_the_threads(
 
 def test_ac_c9_the_operations_of_today_keep_their_cpu_limit() -> None:
     for name, op in sandbox.OP_LIMITS.items():
-        if name == "extract_ocr":  # two threads are busy: twice the CPU time
+        if name in ("extract_ocr", "scan"):  # two threads are busy: twice the CPU time
             assert (op.cpus, op.limits_for(45.0).cpu_seconds) == (2, 90)
             continue
         assert op.cpus == 1, name

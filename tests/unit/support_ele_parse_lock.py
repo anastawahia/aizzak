@@ -78,9 +78,18 @@ _UNLOCKED: Final = "lockdown.lock = lambda *args, **kwargs: None\nlockdown.seal 
 # a made-up engine for the recognising child: ``.venv`` has no ONNX Runtime
 _ENGINE_STUB: Final = """
 def engine(request):
-    if not request.get("recognize"):
+    if not (request.get("recognize") or request["op"] == "scan"):
         return None
     from services.ele_parse import recognize
+
+    class Detector:
+        def get_inputs(self):
+            return [type("Input", (), {"name": "x"})()]
+
+        def run(self, outputs, feed):
+            import numpy as np
+
+            return [np.zeros_like(feed["x"][:, :1])]
 
     class Session:
         def get_inputs(self):
@@ -92,7 +101,7 @@ def engine(request):
             batch = feed["x"]
             return [np.zeros((len(batch), batch.shape[3] // 8, 4), dtype=np.float32)]
 
-    return recognize.Engine(Session(), "AB")
+    return recognize.Engine(Session(), "AB", Detector())
 
 
 child._load_engine = engine
@@ -160,12 +169,22 @@ def _requests(path: str) -> dict[str, dict[str, Any]]:
             "ocr_threads": 2,
         },
         "render": {"op": "render", "path": path, "page": 1, "levels": [0, 1]},
+        "scan": {
+            "op": "scan",
+            "path": path,
+            "page": 1,
+            "regions": [{"id": "whole", "box": [0, 0, 842, 595]}],
+            "scan_confidence_factor": 0.8,
+            "models_dir": "/nonexistent-models",
+            "ocr_threads": 2,
+        },
     }
 
 
 def _child_argv(request: dict[str, Any]) -> list[str]:
-    """The limits of ``child.main`` for ``request``: a recognising child has threads."""
-    threads = ["--threads"] if request.get("recognize") else []
+    """The limits of ``child.main`` for ``request``: a child that runs models has threads."""
+    reads = request.get("recognize") or request["op"] == "scan"
+    threads = ["--threads"] if reads else []
     return ["--memory-mb", "1280", "--cpu-seconds", "60", *threads]
 
 

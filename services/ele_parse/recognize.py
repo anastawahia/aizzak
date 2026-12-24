@@ -69,6 +69,13 @@ class Engine:
         self._recognizer = recognizer
         self.detector = detector  # ``scan`` alone uses it
 
+    def detect(self, batch: Array) -> Array:
+        """``(1, 3, height, width)`` to the detector's text map ``(1, 1, height, width)``."""
+        if self.detector is None:
+            raise models.ModelsError("no detector was loaded")
+        name = self.detector.get_inputs()[0].name
+        return np.asarray(self.detector.run(None, {name: batch})[0])
+
     def infer(self, batch: Array) -> Array:
         """``(n, 3, 48, width)`` in -1..1 to ``(n, steps, classes)`` probabilities."""
         name = self._recognizer.get_inputs()[0].name
@@ -110,6 +117,8 @@ def load(models_dir: Path, threads: int, *, detector: bool = False) -> Engine:
     probe = engine.infer(np.zeros((1, 3, HEIGHT_PX, WIDTH_STEP), dtype=np.float32))
     if probe.ndim != _OUTPUT_AXES or probe.shape[2] != len(engine.classes):
         raise models.ModelsError("the character list does not fit the model")
+    if det is not None:
+        engine.detect(np.zeros((1, 3, WIDTH_STEP, WIDTH_STEP), dtype=np.float32))
     return engine
 
 
@@ -184,7 +193,7 @@ def transcribe(engine: Engine, pictures: Sequence[Array]) -> list[list[Char]]:
 
 # ----------------------------------------------------------------------------------- the pictures
 @dataclass(frozen=True, slots=True)
-class _Piece:
+class Piece:
     """One picture of a line, or of a part of a long one."""
 
     rows: tuple[int, ...]
@@ -307,7 +316,7 @@ def _draw(document: Any, table: Any, rows: Sequence[int], angle: int, to_px: Any
 
 def _pictures(
     document: Any, table: Any, line: lines.TextLine, angle: int, word_gap_ratio: float
-) -> list[_Piece]:
+) -> list[Piece]:
     u0, v0, u1, v1 = _framed(line.box, angle)
     across = max(v1 - v0, line.height, 0.5)
     scale = TEXT_PX / across
@@ -317,7 +326,7 @@ def _pictures(
         along = [u for u, _v in _points(table.columns, row, angle)]
         spans.append((min(along), max(along), row))
     room = (MAX_WIDTH_PX - 2 * MARGIN_PX) / scale
-    pieces: list[_Piece] = []
+    pieces: list[Piece] = []
     for rows, spaced, first, last in _cut(spans, room, word_gap_ratio * line.height):
         # a primitive kept whole past the page may reach beyond the line's box
         low, high = max(first, u0), min(last, u1)
@@ -329,7 +338,7 @@ def _pictures(
 
         width = math.ceil(text_px) + 2 * MARGIN_PX
         picture = _draw(document, table, rows, angle, to_px, scale, width)
-        pieces.append(_Piece(tuple(rows), spaced, low - u0, along_scale, picture))
+        pieces.append(Piece(tuple(rows), spaced, low - u0, along_scale, picture))
     return pieces
 
 
@@ -363,7 +372,7 @@ class Drawn:
 
 
 @dataclass(frozen=True, slots=True)
-class _Read:
+class Read:
     """One reading of one line: its characters (places in points along it) and their mean."""
 
     angle: int
@@ -371,7 +380,7 @@ class _Read:
     conf: float
 
 
-def _assemble(pieces: list[_Piece], read: list[list[Char]], angle: int, length: float) -> _Read:
+def assemble(pieces: list[Piece], read: list[list[Char]], angle: int, length: float) -> Read:
     chars: list[dict[str, Any]] = []
     scores: list[float] = []
     for piece, found in zip(pieces, read, strict=True):
@@ -410,7 +419,7 @@ def _assemble(pieces: list[_Piece], read: list[list[Char]], angle: int, length: 
         del chars[-1]
     del chars[MAX_TEXT_CHARS:]
     confidence = round(sum(scores) / len(scores), 4) if chars else 0.0
-    return _Read(angle, chars, confidence)
+    return Read(angle, chars, confidence)
 
 
 def _read_at(
@@ -419,20 +428,20 @@ def _read_at(
     engine: Engine,
     wanted: Sequence[tuple[lines.TextLine, int]],
     word_gap_ratio: float,
-) -> list[_Read]:
+) -> list[Read]:
     """Each line read at the angle beside it."""
     pieces = [_pictures(document, table, line, angle, word_gap_ratio) for line, angle in wanted]
     found = iter(transcribe(engine, [piece.picture for mine in pieces for piece in mine]))
     results = []
     for (line, angle), mine in zip(wanted, pieces, strict=True):
         u0, _v0, u1, _v1 = _framed(line.box, angle)
-        results.append(_assemble(mine, [next(found) for _ in mine], angle, u1 - u0))
+        results.append(assemble(mine, [next(found) for _ in mine], angle, u1 - u0))
     return results
 
 
 def _transcribe_lines(
     table: Any, engine: Engine, found: Sequence[lines.TextLine], options: Options
-) -> list[_Read]:
+) -> list[Read]:
     pymupdf = importlib.import_module("pymupdf")
     ratio = options.lines.word_gap_ratio
     with pymupdf.open() as document:
@@ -474,7 +483,7 @@ def runs(rows: Sequence[int]) -> list[list[int]]:
 
 
 def _line_json(
-    index: int, line: lines.TextLine, read: _Read, chars: list[dict[str, Any]], text: str
+    index: int, line: lines.TextLine, read: Read, chars: list[dict[str, Any]], text: str
 ) -> dict[str, Any]:
     return {
         "i": index,

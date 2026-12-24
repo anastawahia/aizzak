@@ -393,6 +393,7 @@ def seen(step):
 class Session:
     def __init__(self, data, sess_options, providers):
         assert providers == ['CPUExecutionProvider'] and isinstance(data, bytes)
+        self.data = data
         seen('session ' + data.decode())
     def get_inputs(self):
         return [types.SimpleNamespace(name='x')]
@@ -401,6 +402,8 @@ class Session:
     def run(self, outputs, feed):
         import numpy as np
         batch = feed['x']
+        if self.data == b'detector':  # its map: wherever there is ink
+            return [(batch[:, :1] < 0).astype(np.float32)]
         found = np.zeros((len(batch), batch.shape[3] // 8, 4), dtype=np.float32)
         found[:, :, 0] = 1
         found[:, 0] = (0, 0.95, 0.05, 0)

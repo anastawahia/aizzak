@@ -21,7 +21,9 @@ sessions are built under the lock), ``{"op": "open", "path": ...}``,
 "token_sample": k}``, ``{"op": "extract", "path": ..., "page": n, "outline": bool}`` (ONE page,
 ``page_runner.py``) or ``{"op": "render", "path": ..., "page": n, "levels": [...]}``. ``extract``
 with recognition also carries ``recognize: true``, ``lines``, ``angles``, ``models_dir`` and
-``ocr_threads``, and needs ``--threads``. Answer:
+``ocr_threads``, and needs ``--threads``. ``{"op": "scan", "path": ..., "page": n, "regions":
+[{"id", "box"}], "scan_confidence_factor": f, "models_dir": ..., "ocr_threads": n}`` needs
+``--threads`` too and answers JSON (``scan.py``). Answer:
 ``{"ok": true, "result": ...}`` or ``{"ok": false, "code": not_pdf|corrupt|encrypted|bad_range,
 "detail": ...}``. Exit code 3 is
 "out of memory"; anything else unexpected is exit 4 with only the exception type on stderr (a
@@ -110,6 +112,23 @@ def _render(document: Any, request: dict[str, Any]) -> bytes:
     return frames.encode("render", parts, SERVICE_VERSION, extra)
 
 
+def _scan(document: Any, request: dict[str, Any], engine: Any) -> dict[str, Any]:
+    if engine is None:
+        raise RuntimeError("a scan without an engine")
+    number = int(request["page"])
+    count = int(document.page_count)
+    if number < 1:
+        raise contract.ContractError(422, contract.BAD_RANGE, "a page is an integer from 1")
+    if number > count:
+        raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
+    scan = importlib.import_module("services.ele_parse.scan")
+    regions = [(str(r["id"]), tuple(float(v) for v in r["box"])) for r in request["regions"]]
+    result = scan.scan_page(
+        document, number, regions, engine, float(request["scan_confidence_factor"])
+    )
+    return {"ok": True, "result": result}
+
+
 def _open(document: Any, _request: dict[str, Any]) -> dict[str, Any]:
     """That the file opens, and how many pages it has; no page is touched."""
     return {"ok": True, "result": {"page_count": int(document.page_count)}}
@@ -145,6 +164,8 @@ def handle(request: dict[str, Any], engine: Any = None) -> dict[str, Any] | byte
         with inspect.open_document(Path(str(request["path"]))) as document:
             if request["op"] == "extract":
                 return _extract(document, request, engine)
+            if request["op"] == "scan":
+                return _scan(document, request, engine)
             operation = _OPERATIONS.get(str(request["op"]))
             if operation is None:
                 return {"ok": False, "code": "bad_request", "detail": "unknown op"}
@@ -182,19 +203,29 @@ def _request_file(request: dict[str, Any]) -> Path | None:
     return Path(str(request["path"])) if "path" in request else None
 
 
+def _reads(request: dict[str, Any]) -> bool:
+    """Whether the request runs the models: ``extract`` with ``recognize``, and ``scan``."""
+    return bool(request.get("recognize")) or request.get("op") == "scan"
+
+
 def _load_engine(request: dict[str, Any]) -> Any:
     """Where a child with ``--threads`` starts all its threads: after ``lock``, before ``seal``,
     and before any byte of the request's file is read. NumPy and ONNX Runtime are imported here
-    and nowhere earlier. ``None`` when the request does not recognise."""
-    if not request.get("recognize"):
+    and nowhere earlier. ``None`` when the request needs no engine; a ``scan`` needs the
+    detector too."""
+    if not _reads(request):
         return None
     recognize = importlib.import_module("services.ele_parse.recognize")
-    return recognize.load(Path(str(request["models_dir"])), int(request["ocr_threads"]))
+    return recognize.load(
+        Path(str(request["models_dir"])),
+        int(request["ocr_threads"]),
+        detector=request.get("op") == "scan",
+    )
 
 
 def _models_dir(request: dict[str, Any]) -> dict[str, Path]:
     """The extra argument of ``lock`` for a child that recognises: its models are readable."""
-    return {"models_dir": Path(str(request["models_dir"]))} if request.get("recognize") else {}
+    return {"models_dir": Path(str(request["models_dir"]))} if _reads(request) else {}
 
 
 def _check_lock(request: dict[str, Any], *, threads: bool) -> dict[str, Any]:
