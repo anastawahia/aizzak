@@ -26,9 +26,9 @@
 | 4 | التصميم | software-architect | ✅ | `inc-2/pr-c/design.md` | 2026-12-24، نحو 19 دقيقة و346 ألف رمز. حسم المالك قراريه، وطُبّقت التعديلات (LLD 0.7) |
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-c` | أول إيداع فيه إغلاق دورة `PR‑B3` |
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
-| 7 | البناء | backend-developer، وdevops-engineer | ✅ | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
-| 8 | الجودة | qa-engineer | 🟡 | `inc-2/pr-c/test-plan.md` | |
-| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ⏸ | `inc-2/pr-c/review.md`، `security-review.md` | |
+| 7 | البناء | backend-developer، وdevops-engineer | 🟡 | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
+| 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL، خمسة أخطاء في عزل السطور واتجاهها. وما عداها أخضر |
+| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | على نسخة ثابتة من `a9e122a`، بالتوازي مع الإصلاح. ويُراجع فرق الإصلاح بعده |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
 | 11 | بوابة `G1`: التراخيص | بشري | ⏸ | `inc-2/notices.md` | شرط قبل الدمج |
 | 12 | بوابة ② الدمج | بشري | ⏸ | | |
@@ -40,7 +40,11 @@
 
 ## دورات الإعادة
 
-للدورة الجارية وحدها. لا شيء الآن.
+للدورة الجارية وحدها.
+
+| الجولة | المرحلة | السبب | إلى | الحالة |
+|---|---|---|---|---|
+| 1 | الجودة | QA‑C‑1 إلى QA‑C‑5: نص ناقص أو مقلوب بثقة عالية. قواعد الإصلاح في [`design.md`](inc-2/pr-c/design.md) §3.11 | backend-developer | 🟡 |
 
 ## قرارات وتصعيدات
 
