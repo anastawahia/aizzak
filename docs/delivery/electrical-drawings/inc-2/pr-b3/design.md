@@ -9,7 +9,7 @@
 
 ## 1. الملخص
 
-التغيير داخل `services/ele_parse/` وحدها. وحدة جديدة `lockdown.py` يناديها كل ابن مرة واحدة، بعد قراءة الطلب وقبل استيراد PyMuPDF وفتح الملف. ولا تغيير في `src/` ولا في عقد HTTP ولا في Compose ولا في `Dockerfile`.
+التغيير داخل `services/ele_parse/` وحدها. وحدة جديدة `lockdown.py` يناديها كل ابن مرة واحدة، بعد قراءة الطلب وقبل استيراد PyMuPDF وفتح الملف. ولا تغيير في `src/` ولا في Compose ولا في `Dockerfile`. وعقد HTTP كما هو، عدا أن `summary` و`pages` و`render` قد تجيب `503 source_changed` كما يفعل `extract` (الإعادة 1، §3.2).
 
 1. **Landlock** يقصر القراءة على ملف الطلب وشيفرة بايثون والمكتبات.
 2. **seccomp** قائمة سماح: كل نداء خارجها يعود بالخطأ `ENOSYS`.
@@ -31,7 +31,7 @@
 | 8 | `tests/unit/test_ele_parse_containers.py` | ت | القفل داخل الصورة الحقيقية (اختياري التشغيل) | `devops-engineer` |
 | 9 | `docs/design/08-local-runbook.md` (§4.29)، `docs/deploy-server.md` (البند 8)، `docs/stack-commands.md` (18‑ب و18‑ج) | ت (3) | §3.8 | `devops-engineer` |
 
-لا ملف مشترك بين المنفّذين. و`page_runner.py` و`app.py` و`inspect.py` و`docker-compose.yml` و`deploy/sizes/` بلا تغيير.
+لا ملف مشترك بين المنفّذين. و`inspect.py` و`docker-compose.yml` و`deploy/sizes/` بلا تغيير. **(الإعادة 1)** و`page_runner.py` و`app.py` عُدّلا لمقارنة هوية الملف (QA‑B3‑1، `backend-developer`).
 
 ## 3. العقود
 
@@ -112,7 +112,7 @@
 
 والصف الأخير لا يصير 503 عمداً: رمز خروج خاص «لم يُقفل» يستطيع ابن مخترَق أن يخرج به، فيعيد العميل طلب ملفه بلا نهاية.
 
-**ملف استُبدل بين القفل والفتح (الإعادة 1، QA‑B3‑1):** القاعدة على الملف القديم، فيقول الابن `corrupt`. والأب وحده يقارن هوية الملف قبل الابن وبعده عند 422: إن تغيّرت فالجواب `503 source_changed` في `summary` و`pages` و`extract` و`render`. وملف تالف لم يتغيّر يبقى 422.
+**ملف استُبدل بين القفل والفتح (الإعادة 1، QA‑B3‑1):** القاعدة على الملف القديم، فيقول الابن `corrupt`. والأب وحده يقارن هوية الملف قبل الابن وبعده عند 422: إن تغيّرت فالجواب `503 source_changed` في `summary` و`pages` و`extract` و`render`. وملف تالف لم يتغيّر يبقى 422. ويُستثنى فرع `bad_range` في `extract`: لا يقارن بعد (CR‑7، في `PR‑E`).
 
 ### 3.3 Landlock
 

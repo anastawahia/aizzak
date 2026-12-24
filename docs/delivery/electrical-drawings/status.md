@@ -29,8 +29,8 @@
 | 7 | البناء | backend-developer، ثم devops-engineer | ✅ | `9f6a5be`، `076ac87`، `bba09e2`، `e559563` | 2026-12-24: نحو 23 و37 دقيقة، و338 ألف رمز. البوابات خضراء (11,615). و25 اختبار حاوية نجحت على `aizzak/ele-parse:b3-trial` |
 | 8 | الجودة | qa-engineer | ✅ PASS | `inc-2/pr-b3/test-plan.md`، `b0d50f6` | 2026-12-24: كل معيار له اختبار ناجح. والناتج مطابق مع القفل وبدونه على 34 ملفاً. خللان صغيران غير حاجبين: QA‑B3‑1 (من هذا الـPR)، وQA‑B3‑2 (قديم في `master`) |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ✅ PASS ‖ ✅ PASS | `inc-2/pr-b3/review.md`، `security-review.md` | 2026-12-24: لا حاجب. CR‑1..4 وCR‑6 تُصلح في الإعادة 1. وS‑21 قابلة للإغلاق عند الدمج |
-| 10 | القبول | product-owner | 🟡 | `inc-2/pr-b3/acceptance.md` | |
-| 11 | بوابة ② الدمج | بشري | ⏸ | | |
+| 10 | القبول | product-owner | ✅ مقبول | `inc-2/pr-b3/acceptance.md` | 2026-12-24: المعايير الـ13 متحققة. وأُصلحت ملاحظات الوثائق PO‑1..4. ويلزم CI خضراء قبل الدمج |
+| 11 | بوابة ② الدمج | بشري | 🟡 | | |
 | 12 | النشر إلى staging | devops-engineer | ⏭ | | لا هدف staging (CLAUDE.md) |
 | 13 | بوابة ③ الإنتاج | بشري | ⏭ | | الموجة 8 مؤجّلة |
 | 14 | المراجعة بعد التسليم | المنسّق | ⏸ | `retro.md` | |
@@ -67,6 +67,8 @@
 | `PR‑E` | **backend-developer:** S‑29 (منخفضة): سقف جواب لكل عملية. جواب `summary` كاذب بـ16 MiB يرفع ذاكرة الأب إلى 459 MiB، واثنان معاً 845 MiB والهامش 512 | [`security-review.md`](inc-2/pr-b3/security-review.md) |
 | `PR‑E` | **backend-developer:** بقايا هوية الملف، كلها اختيارية: CR‑7 (`bad_range` في `extract` بلا مقارنة)، وCR‑8 (ملف حُذف قبل القراءة)، وQA‑B3‑3 (`inspect` و`render` من سطر الأوامر). ومعها CR‑9 (نقص ذاكرة مؤقت يُوصف بأن المضيف لا يقفل) | [`review.md`](inc-2/pr-b3/review.md)، و[`test-plan.md`](inc-2/pr-b3/test-plan.md) |
 | `PR‑E` | **backend-developer:** QA‑B3‑2 (قديم): `pages` تعطي 500 لصفحة قاموس خطها مكتوب مباشرة في `/Resources` | [`test-plan.md`](inc-2/pr-b3/test-plan.md) |
+| قبل أي نشر على `aarch64` | **devops-engineer:** تشغيل AC‑B3‑13 على جهاز حقيقي، فالقفل لم يُشغَّل على هذه المعمارية | [`acceptance.md`](inc-2/pr-b3/acceptance.md) |
+| بعد قرار المالك في C‑13 | **المنسّق:** تحديث `INC1‑R‑17` في `docs/lld-inc-1.md`، ومعه `08-local-runbook.md` §4.29 و`deploy-server.md` البند 8 و`alerts.md` | [`acceptance.md`](inc-2/pr-b3/acceptance.md) |
 | كل رفع لصورة الأساس أو PyMuPDF | **devops-engineer:** إعادة AC‑B3‑13 (اختبار الحاوية)، لأنه لا يعمل في CI | [`security-review.md`](inc-2/pr-b3/security-review.md) |
 | `PR‑E` | **backend-developer:** S‑28 (منخفضة): قيمة `/Rotate` ضخمة تكلّف نحو 3 ث لكل صفحة. تُفحص القيمة الخام وتُرفض قبل أي قراءة | [`security-review.md`](inc-2/fix-qa-b2-5/security-review.md) |
 | `PR‑E`، O6 | **المالك:** `medium` و`small` لا يسعان ابنين للاستخراج. التوصية: رفع `medium` إلى 2.0 و3072m، وإعلان `small` غير مدعوم للرسومات | `inc-2/pr-b2/design.md` §7 |
