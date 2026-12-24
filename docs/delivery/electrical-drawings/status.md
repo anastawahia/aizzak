@@ -26,7 +26,7 @@
 | 4 | التصميم | software-architect | ✅ | `inc-2/pr-b3/design.md`، و`docs/lld-inc-2.md` 0.6 | 2026-12-24، نحو 13 دقيقة و230 ألف رمز. لا ⚠️. جُرّب القفل في حاوية ومع خيوط ONNX. و`aarch64` لم يُشغَّل |
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-b3` | الشجرة نظيفة، و`master` = `origin/master` |
 | 6 | البيانات | data-engineer | ⏭ | | لا تغيير في قاعدة البيانات |
-| 7 | البناء | backend-developer، ثم devops-engineer | 🟡 | | |
+| 7 | البناء | backend-developer، ثم devops-engineer | 🟡 | `9f6a5be`، `076ac87`، `bba09e2` | 2026-12-24: الشيفرة واختبارات AC‑B3‑1..12 تمّت (نحو 23 دقيقة و197 ألف رمز)، والبوابات خضراء. تبقى AC‑B3‑13 (الحاوية) ووثائق التشغيل |
 | 8 | الجودة | qa-engineer | ⏸ | `inc-2/pr-b3/test-plan.md` | |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ⏸ | `inc-2/pr-b3/review.md`، `security-review.md` | |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-b3/acceptance.md` | |
