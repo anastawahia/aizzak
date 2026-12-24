@@ -1,0 +1,1117 @@
+"""Text drawn as strokes: find the lines, the bubbles and what is left (LLD 3.1.4, steps 1 to 7
+and 11). Runs ONLY inside a child, and only when recognition is asked for (it imports NumPy).
+
+``isolate`` reads the primitive columns of one page (``primitives.Table.columns``) and nothing
+else. A *stroke* is a straight segment: a line, a side of a rectangle or quad, or one of the eight
+chords of a curve, of a primitive no larger than ``max_stroke_pt``. Strokes that touch make a
+*group* (a glyph, a mark, or a drawing); groups that follow each other in a direction make a line.
+
+A line's *frame* for the angle of its text: ``along`` grows in reading direction and ``across``
+grows downwards from the text's own point of view, so height is always the ``across`` extent.
+
+Deterministic: every order is total and every tie goes to the smallest index. Bounded: past
+``MAX_STROKES`` or ``MAX_DRAWN``, or when the strokes are piled so that looking for neighbours
+would not end (``MAX_CELL_ENTRIES``, ``MAX_PAIRS``), no line is isolated and ``truncated`` says
+so.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from itertools import pairwise
+from typing import Any, Final
+
+import numpy as np
+
+from services.ele_parse.contract import KIND_CLOSED, KIND_CURVE, KIND_LINE, KIND_QUAD, KIND_RECT
+
+MAX_STROKES: Final = 200_000  # candidate strokes of one page
+MAX_DRAWN: Final = 2_000_000  # strokes of any primitive that are looked at around them
+MAX_CELL_ENTRIES: Final = 6_000_000  # (stroke, grid cell) entries of the glyph grid
+MAX_PAIRS: Final = 30_000_000  # neighbours examined in one search
+MAX_SAMPLES: Final = 4_000_000  # points walked along drawings to judge lone glyphs
+_CHUNK: Final = 1_000_000
+_HUNDREDTHS: Final = 100.0
+_CHORDS: Final = 8
+_CELL_PT: Final = 2.0
+_UNCOVERED_CELL_PT: Final = 24.0
+MAX_BUBBLES: Final = 2_000
+MAX_UNCOVERED: Final = 64
+
+_DEVIATION_PT: Final = 0.15  # off the straight line, for a dashed line
+_TOUCH_PT: Final = 0.2  # a stroke's end on a wire's end
+_EQUAL: Final = 0.15  # dashes and gaps are equal within this
+_MIN_DASHES: Final = 4
+_DASH_SPAN: Final = 3.0  # times line_height_max
+_LONG: Final = 4.0  # times line_height_max: a wire
+_BUBBLE_STROKES: Final = 8
+_LOOP_DEGREE: Final = 2
+_NOT_A_POINT_PT: Final = 0.1
+_ROUNDNESS: Final = 0.08  # deviation of the radius over its mean
+_BUBBLE_MIN: Final = 0.6  # diameter, times line_height_max
+_BUBBLE_MAX: Final = 6.0
+_HEIGHT_RATIO: Final = (0.6, 1.6)
+# glyphs of a line are on average not longer along it than they are high; past this factor the
+# chain is a column of upright glyphs read sideways
+_LYING: Final = 1.25
+_MARK_REACH: Final = 0.6  # times the line's height
+_CLEARANCE: Final = 0.5  # times the glyph's height, for a lone glyph
+_SMALL_RECT: Final = 3.0  # times line_height_max: the sides of a box around a lone glyph
+
+Box = tuple[float, float, float, float]
+Array = np.ndarray[Any, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class LineOptions:
+    """The thresholds of ``options.lines`` and ``options.angles`` (LLD 3.2.5); points."""
+
+    max_stroke_pt: float = 12.0
+    line_height_min: float = 5.0
+    line_height_max: float = 16.0
+    glyph_join_pt: float = 0.6
+    glyph_min_pt: float = 0.8
+    glyph_max_pt: float = 14.0
+    gap_ratio: float = 0.9
+    overlap_ratio: float = 0.6
+    word_gap_ratio: float = 0.45
+    column_gap_ratio: float = 2.2
+    uncovered_min_strokes: int = 12
+    angles: tuple[int, ...] = (0, 90)
+
+
+@dataclass(frozen=True, slots=True)
+class TextLine:
+    angle: int  # 0, 90 (reads upwards), 180, 270 (reads downwards)
+    box: Box  # points, displayed page space
+    height: float  # median height of its glyphs, across the line
+    prims: tuple[int, ...]  # rows of the primitive table, ascending; in no other line
+    words: tuple[Box, ...]  # in reading order
+
+
+@dataclass(frozen=True, slots=True)
+class Bubble:
+    cx: float
+    cy: float
+    r: float
+    prims: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Region:
+    box: Box
+    strokes: int
+
+
+@dataclass(frozen=True, slots=True)
+class Isolation:
+    lines: tuple[TextLine, ...]
+    bubbles: tuple[Bubble, ...]
+    uncovered: tuple[Region, ...]
+    strokes: int  # candidate strokes
+    covered: float  # the share of them that is in a line, 0..1
+    truncated: bool  # a bound was met: there are no lines
+
+
+class _Overload(Exception):
+    """A bound of the module was met."""
+
+
+# -------------------------------------------------------------------------------------- strokes
+@dataclass(slots=True)
+class _Strokes:
+    """Segments in points, in the order of their primitive row; ``box`` per primitive row."""
+
+    a: Array  # (n, 2) start
+    b: Array  # (n, 2) end
+    prim: Array  # (n,) row of the primitive
+    curve: Array  # (n,) bool: a chord of a curve
+
+    def take(self, keep: Array) -> _Strokes:
+        return _Strokes(self.a[keep], self.b[keep], self.prim[keep], self.curve[keep])
+
+    @property
+    def count(self) -> int:
+        return len(self.prim)
+
+    @property
+    def length(self) -> Array:
+        return np.asarray(np.hypot(*(self.b - self.a).T))
+
+
+def _column(columns: Mapping[str, Sequence[int]], name: str) -> Array:
+    return np.asarray(columns[name], dtype=np.float64)
+
+
+def _corners(columns: Mapping[str, Sequence[int]]) -> Array:
+    """``(rows, 4, 2)``: x0y0, x1y1, c0, c1 of every primitive in points."""
+    names = (("x0", "y0"), ("x1", "y1"), ("cx0", "cy0"), ("cx1", "cy1"))
+    pairs = [np.stack([_column(columns, x), _column(columns, y)], axis=1) for x, y in names]
+    return np.stack(pairs, axis=1) / _HUNDREDTHS
+
+
+def _extent(kind: Array, corners: Array) -> Array:
+    """The largest side of each primitive's box (a curve's includes its control points)."""
+    wide = (kind == KIND_CURVE) | (kind == KIND_QUAD)
+    used = np.where(wide[:, None, None], corners, corners[:, [0, 1, 0, 1]])
+    return np.asarray((used.max(axis=1) - used.min(axis=1)).max(axis=1))
+
+
+def _segments(kind: Array, corners: Array, rows: Array) -> _Strokes:
+    """The segments of the primitives ``rows``."""
+    starts: list[Array] = []
+    ends: list[Array] = []
+    owners: list[Array] = []
+    curves: list[Array] = []
+
+    def add(owner: Array, a: Array, b: Array, curve: bool = False) -> None:
+        starts.append(a)
+        ends.append(b)
+        owners.append(owner)
+        curves.append(np.full(len(owner), curve))
+
+    line = rows[kind[rows] == KIND_LINE]
+    add(line, corners[line, 0], corners[line, 1])
+    rect = rows[kind[rows] == KIND_RECT]
+    low, high = corners[rect, 0], corners[rect, 1]
+    top_right = np.stack([high[:, 0], low[:, 1]], axis=1)
+    bottom_left = np.stack([low[:, 0], high[:, 1]], axis=1)
+    for a, b in ((low, top_right), (top_right, high), (high, bottom_left), (bottom_left, low)):
+        add(rect, a, b)
+    quad = rows[kind[rows] == KIND_QUAD]
+    for first, second in ((0, 1), (1, 3), (3, 2), (2, 0)):
+        add(quad, corners[quad, first], corners[quad, second])
+    curve = rows[kind[rows] == KIND_CURVE]
+    if len(curve):
+        p0, p3, p1, p2 = (corners[curve, i] for i in range(4))
+        t = np.linspace(0.0, 1.0, _CHORDS + 1)[None, :, None]
+        points = (
+            (1 - t) ** 3 * p0[:, None]
+            + 3 * (1 - t) ** 2 * t * p1[:, None]
+            + 3 * (1 - t) * t**2 * p2[:, None]
+            + t**3 * p3[:, None]
+        )
+        add(
+            np.repeat(curve, _CHORDS),
+            points[:, :-1].reshape(-1, 2),
+            points[:, 1:].reshape(-1, 2),
+            curve=True,
+        )
+    owner = np.concatenate(owners)
+    order = np.argsort(owner, kind="stable")
+    return _Strokes(
+        np.concatenate(starts)[order],
+        np.concatenate(ends)[order],
+        owner[order],
+        np.concatenate(curves)[order],
+    )
+
+
+def _stroke_count(kind: Array, rows: Array) -> int:
+    found = kind[rows]
+    per_kind = ((KIND_LINE, 1), (KIND_RECT, 4), (KIND_QUAD, 4), (KIND_CURVE, _CHORDS))
+    return int(sum(np.count_nonzero(found == k) * n for k, n in per_kind))
+
+
+# ------------------------------------------------------------------------------------ neighbours
+def _ranges(starts: Array, counts: Array) -> Array:
+    """``starts[0] .. starts[0]+counts[0]-1, starts[1] ..``, concatenated."""
+    total = int(counts.sum())
+    shift = np.repeat(starts - np.concatenate(([0], np.cumsum(counts)[:-1])), counts)
+    return np.asarray(shift + np.arange(total))
+
+
+def _chunks(counts: Array) -> list[tuple[int, int]]:
+    """Slices of ``counts`` that add up to about ``_CHUNK`` each."""
+    total = np.cumsum(counts)
+    if not len(total) or total[-1] > MAX_PAIRS:
+        if len(total):
+            raise _Overload
+        return []
+    cuts = np.searchsorted(total, np.arange(_CHUNK, int(total[-1]), _CHUNK), side="right")
+    edges = np.unique(np.concatenate(([0], cuts, [len(counts)])))
+    return [(int(i), int(j)) for i, j in pairwise(edges)]
+
+
+def _key(x: Array, y: Array) -> Array:
+    return np.asarray(x.astype(np.int64) * (1 << 32) + y.astype(np.int64))
+
+
+def _cells(low: Array, high: Array, size: float) -> tuple[Array, Array, Array, Array]:
+    """``(item, cell key, first cell x, first cell y)`` for every cell each box covers."""
+    first = np.floor(low / size).astype(np.int64)
+    span = np.floor(high / size).astype(np.int64) - first + 1
+    counts = span[:, 0] * span[:, 1]
+    if int(counts.sum()) > MAX_CELL_ENTRIES:
+        raise _Overload
+    item = np.repeat(np.arange(len(low)), counts)
+    offset = _ranges(np.zeros(len(low), dtype=np.int64), counts)
+    x = first[item, 0] + offset % span[item, 0]
+    y = first[item, 1] + offset // span[item, 0]
+    return item, _key(x, y), first[:, 0], first[:, 1]
+
+
+def _components(count: int, a: Array, b: Array, labels: Array | None = None) -> Array:
+    """The smallest member of each item's connected component under the pairs ``a[i] - b[i]``."""
+    parent = np.arange(count) if labels is None else labels
+    while len(a):
+        first, second = parent[a], parent[b]
+        differ = first != second
+        a, b, first, second = a[differ], b[differ], first[differ], second[differ]
+        if not len(a):
+            break
+        low = np.minimum(first, second)
+        np.minimum.at(parent, first, low)
+        np.minimum.at(parent, second, low)
+        while True:
+            jumped = parent[parent]
+            if np.array_equal(jumped, parent):
+                break
+            parent = jumped
+    return parent
+
+
+def _to_segment(point: Array, a: Array, b: Array) -> Array:
+    """The distance of each point to its segment."""
+    along = b - a
+    squared = (along**2).sum(axis=1)
+    t = np.clip(((point - a) * along).sum(axis=1) / np.where(squared > 0, squared, 1.0), 0, 1)
+    return np.asarray(np.hypot(*(point - a - t[:, None] * along).T))
+
+
+def _cross(a: Array, b: Array) -> Array:
+    return np.asarray(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0])
+
+
+def _near(strokes: _Strokes, i: Array, j: Array, limit: float) -> Array:
+    """Whether segments ``i`` and ``j`` cross or come within ``limit``."""
+    a, b, c, d = strokes.a[i], strokes.b[i], strokes.a[j], strokes.b[j]
+    crossing = (_cross(b - a, c - a) * _cross(b - a, d - a) < 0) & (
+        _cross(d - c, a - c) * _cross(d - c, b - c) < 0
+    )
+    closest = np.minimum(
+        np.minimum(_to_segment(a, c, d), _to_segment(b, c, d)),
+        np.minimum(_to_segment(c, a, b), _to_segment(d, a, b)),
+    )
+    return np.asarray(crossing | (closest <= limit))
+
+
+def _groups(strokes: _Strokes, join: float) -> Array:
+    """Step 2: a group label per stroke, strokes within ``join`` of each other together."""
+    low = np.minimum(strokes.a, strokes.b) - join / 2
+    high = np.maximum(strokes.a, strokes.b) + join / 2
+    item, key, first_x, first_y = _cells(low, high, _CELL_PT)
+    order = np.lexsort((item, key))
+    item, key = item[order], key[order]
+    ends = np.searchsorted(key, key, side="right")
+    counts = ends - np.arange(len(key)) - 1
+    labels = np.arange(strokes.count)
+    for start, stop in _chunks(counts):
+        here = np.arange(start, stop)
+        i = np.repeat(here, counts[start:stop])
+        j = _ranges(here + 1, counts[start:stop])
+        a, b = item[i], item[j]
+        # a pair is looked at in one cell only: the first that both boxes cover
+        shared = _key(np.maximum(first_x[a], first_x[b]), np.maximum(first_y[a], first_y[b]))
+        keep = (shared == key[i]) & np.all((low[a] <= high[b]) & (low[b] <= high[a]), axis=1)
+        a, b = a[keep], b[keep]
+        apart = labels[a] != labels[b]
+        a, b = a[apart], b[apart]
+        close = _near(strokes, a, b, join)
+        labels = _components(strokes.count, a[close], b[close], labels)
+    return labels
+
+
+# ------------------------------------------------------------------ step 1: dashes and wire ends
+def _on_line(strokes: _Strokes, i: Array, j: Array, limit: float) -> Array:
+    """Whether both ends of segment ``j`` lie on the straight line of segment ``i``."""
+    origin = strokes.a[i]
+    along = strokes.b[i] - origin
+    along = along / np.maximum(np.hypot(*along.T), 1e-9)[:, None]
+    return np.asarray(
+        (np.abs(_cross(along, strokes.a[j] - origin)) <= limit)
+        & (np.abs(_cross(along, strokes.b[j] - origin)) <= limit)
+    )
+
+
+def _dash_links(strokes: _Strokes, rows: Array, shift: float, gap_max: float) -> Array:
+    """``(k, 2)`` pairs of strokes that follow each other on one straight line: ``rows`` sorted
+    by the line they lie on (direction and offset in bins, ``shift`` moving their edges) and by
+    their place along it."""
+    delta = strokes.b[rows] - strokes.a[rows]
+    theta = np.mod(np.arctan2(delta[:, 1], delta[:, 0]) + shift * math.radians(1), math.pi)
+    angle_bin = np.floor(theta / math.radians(1)).astype(np.int64) % 180
+    phi = (angle_bin + 0.5 - shift) * math.radians(1)
+    unit = np.stack([np.cos(phi), np.sin(phi)], axis=1)
+    middle = (strokes.a[rows] + strokes.b[rows]) / 2
+    offset = np.floor(_cross(unit, middle) / 0.5 + shift).astype(np.int64)
+    place = (unit * middle).sum(axis=1)
+    order = np.lexsort((rows, place, offset, angle_bin))
+    i, j = rows[order[:-1]], rows[order[1:]]
+    same = (np.diff(angle_bin[order]) == 0) & (np.diff(offset[order]) == 0)
+    length = strokes.length
+    gap = np.diff(place[order]) - (length[i] + length[j]) / 2
+    same &= (gap > _TOUCH_PT) & (gap <= gap_max) & _on_line(strokes, i, j, _DEVIATION_PT)
+    same &= np.abs(length[i] - length[j]) <= _EQUAL * np.maximum(length[i], length[j])
+    return np.stack([i[same], j[same]], axis=1)
+
+
+def _equal(value: float, to: float) -> bool:
+    return abs(value - to) <= _EQUAL * to + 0.02
+
+
+def _chain_dashes(strokes: _Strokes, links: Array, options: LineOptions) -> Array:
+    """The strokes of every chain of at least four equal dashes with equal gaps and a span past
+    three line heights."""
+    following: dict[int, int] = dict(links.tolist())
+    preceded = set(following.values())
+    length = strokes.length
+    middle = (strokes.a + strokes.b) / 2
+    dashed: list[int] = []
+    for head in sorted(set(following) - preceded):
+        chain = [head]
+        while chain[-1] in following:
+            chain.append(following[chain[-1]])
+        dashed += _dashes_of(chain, length, middle, _DASH_SPAN * options.line_height_max)
+    return np.asarray(dashed, dtype=np.int64)
+
+
+def _dashes_of(chain: list[int], length: Array, middle: Array, span_min: float) -> list[int]:
+    lengths = length[chain]
+    centres = middle[chain]
+    apart = np.hypot(*np.diff(centres, axis=0).T)
+    gaps = (apart - (lengths[:-1] + lengths[1:]) / 2).tolist()
+    dashes = lengths.tolist()
+    found: list[int] = []
+    start = 0
+    while start + _MIN_DASHES <= len(chain):
+        stop = start + 1
+        while (
+            stop < len(chain)
+            and _equal(dashes[stop], dashes[start])
+            and _equal(gaps[stop - 1], gaps[start])
+        ):
+            stop += 1
+        span = float(np.hypot(*(centres[stop - 1] - centres[start]))) + dashes[start]
+        if stop - start >= _MIN_DASHES and span > span_min:
+            found += chain[start:stop]
+        start = max(stop - 1, start + 1)
+    return found
+
+
+def _dashed(strokes: _Strokes, group: Array, options: LineOptions) -> Array:
+    """A mask of the strokes that are the dashes of a dashed line. A dash stands free: a stroke
+    that touches another (``group``) is part of a glyph, however regularly it repeats (the
+    upright of the 1 down a column of numbers)."""
+    mask = np.zeros(strokes.count, dtype=bool)
+    free = np.bincount(group, minlength=strokes.count)[group] == 1
+    rows = np.flatnonzero(free & ~strokes.curve & (strokes.length > _TOUCH_PT))
+    if len(rows) < _MIN_DASHES:
+        return mask
+    # the same segment drawn twice would break its chain: one of them is looked at
+    ends = np.round(np.concatenate([strokes.a[rows], strokes.b[rows]], axis=1), 1)
+    swap = (ends[:, 0] > ends[:, 2]) | ((ends[:, 0] == ends[:, 2]) & (ends[:, 1] > ends[:, 3]))
+    ends[swap] = ends[swap][:, [2, 3, 0, 1]]
+    _, first, inverse = np.unique(ends, axis=0, return_index=True, return_inverse=True)
+    single = rows[np.sort(first)]
+    for shift in (0.0, 0.5):
+        links = _dash_links(strokes, single, shift, options.max_stroke_pt)
+        if len(links):
+            mask[_chain_dashes(strokes, links, options)] = True
+    mask[rows] = mask[rows[first]][inverse.reshape(-1)]
+    return mask
+
+
+def _wire_ends(strokes: _Strokes, long: _Strokes) -> Array:
+    """A mask of the strokes that continue a wire: on its straight line, an end on its end."""
+    mask = np.zeros(strokes.count, dtype=bool)
+    if not strokes.count or not long.count:
+        return mask
+    ends = np.concatenate([long.a, long.b])
+    cell = np.floor(ends / 0.5).astype(np.int64)
+    key = _key(cell[:, 0], cell[:, 1])
+    order = np.argsort(key, kind="stable")
+    key = key[order]
+    straight = np.flatnonzero(~strokes.curve)
+    for points in (strokes.a, strokes.b):
+        at = np.floor(points[straight] / 0.5).astype(np.int64)
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                wanted = _key(at[:, 0] + dx, at[:, 1] + dy)
+                start = np.searchsorted(key, wanted, side="left")
+                counts = np.searchsorted(key, wanted, side="right") - start
+                for first, stop in _chunks(counts):
+                    i = np.repeat(straight[first:stop], counts[first:stop])
+                    end = order[_ranges(start[first:stop], counts[first:stop])]
+                    wire = end % long.count
+                    origin = long.a[wire]
+                    along = long.b[wire] - origin
+                    along = along / np.maximum(np.hypot(*along.T), 1e-9)[:, None]
+                    held = np.hypot(*(points[i] - ends[end]).T) <= _TOUCH_PT
+                    for other in (strokes.a[i], strokes.b[i]):
+                        held &= np.abs(_cross(along, other - origin)) <= _DEVIATION_PT
+                    mask[i[held]] = True
+    return mask
+
+
+# ------------------------------------------------------------------------------- step 3: bubbles
+def _round(a: Array, b: Array, options: LineOptions) -> tuple[float, float, float] | None:
+    """``(cx, cy, r)`` when the segments lie on a circle of a bubble's size."""
+    points = np.concatenate([a, b])
+    centre = (points.min(axis=0) + points.max(axis=0)) / 2
+    radii = np.hypot(*(np.concatenate([points, (a + b) / 2]) - centre).T)
+    mean = float(radii.mean())
+    low, high = (k * options.line_height_max for k in (_BUBBLE_MIN, _BUBBLE_MAX))
+    if not low <= 2 * mean <= high or float(radii.std()) > _ROUNDNESS * mean:
+        return None
+    return float(centre[0]), float(centre[1]), mean
+
+
+def _loops(strokes: _Strokes) -> list[Array]:
+    """Closed loops of strokes drawn apart: joined end to end, two at every joint."""
+    ends = np.round(np.concatenate([strokes.a, strokes.b]) * 10).astype(np.int64)
+    _, joint = np.unique(_key(ends[:, 0], ends[:, 1]), return_inverse=True)
+    first, second = joint[: strokes.count], joint[strokes.count :]
+    degree = np.bincount(joint)
+    label = _components(len(degree), first, second)[first]
+    ragged = np.zeros(len(degree), dtype=bool)
+    np.logical_or.at(
+        ragged, label, (degree[first] != _LOOP_DEGREE) | (degree[second] != _LOOP_DEGREE)
+    )
+    rows = np.flatnonzero(~ragged[label])
+    return _split(rows, label[rows])
+
+
+def _split(rows: Array, label: Array) -> list[Array]:
+    """``rows`` by ``label``, in label order, rows ascending in each."""
+    if not len(rows):
+        return []
+    order = np.argsort(label, kind="stable")
+    cuts = np.flatnonzero(np.diff(label[order])) + 1
+    return np.split(rows[order], cuts)
+
+
+def _bubbles(
+    columns: Mapping[str, Sequence[int]], kind: Array, strokes: _Strokes, options: LineOptions
+) -> list[Bubble]:
+    """Step 3. A bubble is one closed path (so that text touching it does not hide it), or a
+    loop of separate strokes."""
+    strokes = strokes.take(strokes.length >= _NOT_A_POINT_PT)
+    if not strokes.count:
+        return []
+    seq = np.asarray(columns["seq"], dtype=np.int64)
+    closed = np.zeros(strokes.count, dtype=bool)
+    closed[np.isin(seq[strokes.prim], seq[kind == KIND_CLOSED])] = True
+    paths = _split(np.flatnonzero(closed), seq[strokes.prim[closed]])
+    found: list[Bubble] = []
+    used = np.zeros(len(kind), dtype=bool)
+    for group in (paths, _loops(strokes)):
+        for rows in group:
+            if len(rows) < _BUBBLE_STROKES or used[strokes.prim[rows]].any():
+                continue
+            circle = _round(strokes.a[rows], strokes.b[rows], options)
+            if circle is None:
+                continue
+            prims = np.unique(strokes.prim[rows])
+            used[prims] = True
+            found.append(Bubble(*circle, tuple(prims.tolist())))
+    found.sort(key=lambda b: (b.cy, b.cx, b.prims))
+    return found
+
+
+# ----------------------------------------------------------------------- steps 4 to 6: the lines
+def _framed(low: Array, high: Array, angle: int) -> Array:
+    """``(n, 4)`` boxes in the frame of ``angle``: along low, across low, along high, across
+    high."""
+    x0, y0, x1, y1 = low[:, 0], low[:, 1], high[:, 0], high[:, 1]
+    sides = {
+        0: (x0, y0, x1, y1),
+        90: (-y1, x0, -y0, x1),
+        180: (-x1, -y1, -x0, -y0),
+        270: (y0, -x1, y1, -x0),
+    }[angle]
+    return np.stack(sides, axis=1)
+
+
+def _successors(
+    ends: Array, bands: Array, rows: Array, options: LineOptions, *, back: float
+) -> list[tuple[int, int, float]]:
+    """``(a, b, overlap)``: for each of ``rows`` its nearest neighbour further along, and each
+    ``b`` taken by its nearest ``a`` only. ``ends`` holds the along-extent of every item,
+    ``bands`` its across-extent (the height); ``back`` is how far before the centre of ``a`` a
+    successor may begin."""
+    if len(rows) <= 1:
+        return []
+    size = options.line_height_max * _HEIGHT_RATIO[1]
+    height = bands[:, 1] - bands[:, 0]
+    bucket = np.floor((bands[:, 0] + bands[:, 1]) / 2 / size).astype(np.int64)
+    scale = 2**20
+    value = np.round(ends[:, 0] * 100).astype(np.int64)
+    key = bucket * (scale * 2**16) + value
+    order = rows[np.lexsort((rows, key[rows]))]
+    sorted_key = key[order]
+    reach = ends[:, 1] + options.gap_ratio * height
+    centre = (ends[:, 0] + ends[:, 1]) / 2
+    found: list[Array] = []
+    for step in (-1, 0, 1):
+        base = (bucket[rows] + step) * (scale * 2**16)
+        low = base + np.round((centre[rows] - back) * 100).astype(np.int64)
+        high = base + np.round(reach[rows] * 100).astype(np.int64) + 1
+        start = np.searchsorted(sorted_key, low, side="left")
+        counts = np.maximum(np.searchsorted(sorted_key, high, side="right") - start, 0)
+        for first, stop in _chunks(counts):
+            a = np.repeat(rows[first:stop], counts[first:stop])
+            b = order[_ranges(start[first:stop], counts[first:stop])]
+            found.append(_fits(ends, bands, a, b, options))
+    if not found:
+        return []
+    pairs = np.concatenate(found)  # a, b, gap, overlap
+    for of, by in ((0, 1), (1, 0)):
+        pairs = pairs[np.lexsort((pairs[:, by], pairs[:, 2], pairs[:, of]))]
+        pairs = pairs[np.unique(pairs[:, of], return_index=True)[1]]
+    return [(int(a), int(b), overlap) for a, b, _gap, overlap in pairs.tolist()]
+
+
+def _fits(ends: Array, bands: Array, a: Array, b: Array, options: LineOptions) -> Array:
+    """The pairs that may follow each other, as rows ``(a, b, gap, overlap)``."""
+    ha, hb = bands[a, 1] - bands[a, 0], bands[b, 1] - bands[b, 0]
+    smaller = np.maximum(np.minimum(ha, hb), 1e-9)
+    overlap = (
+        np.minimum(bands[a, 1], bands[b, 1]) - np.maximum(bands[a, 0], bands[b, 0])
+    ) / smaller
+    gap = ends[b, 0] - ends[a, 1]
+    ratio = ha / np.maximum(hb, 1e-9)
+    keep = (
+        (ends[b].sum(axis=1) > ends[a].sum(axis=1))  # further along: no cycle
+        & (gap <= options.gap_ratio * smaller)
+        & (overlap >= options.overlap_ratio)
+        & (ratio >= _HEIGHT_RATIO[0])
+        & (ratio <= _HEIGHT_RATIO[1])
+    )
+    return np.stack([a[keep], b[keep], gap[keep], np.minimum(overlap[keep], 1.0)], axis=1)
+
+
+@dataclass(slots=True)
+class _Glyphs:
+    """The groups of strokes: their boxes."""
+
+    low: Array
+    high: Array
+    _frames: dict[int, Array] = field(default_factory=dict)
+
+    def framed(self, angle: int) -> Array:
+        """``_framed`` of every glyph, computed once for each angle."""
+        if angle not in self._frames:
+            self._frames[angle] = _framed(self.low, self.high, angle)
+        return self._frames[angle]
+
+    @property
+    def count(self) -> int:
+        return len(self.low)
+
+    @property
+    def side(self) -> Array:
+        return np.asarray((self.high - self.low).max(axis=1))
+
+
+@dataclass(slots=True)
+class _Chain:
+    angle: int
+    members: list[int]  # glyphs, in reading order
+    rank: tuple[bool, float, int] = (False, 0.0, 0)
+
+
+def _eligible(framed: Array, glyphs: _Glyphs, options: LineOptions) -> Array:
+    height = framed[:, 3] - framed[:, 1]
+    return np.asarray(
+        (glyphs.side >= options.glyph_min_pt)
+        & (glyphs.side <= options.glyph_max_pt)
+        & (height >= options.line_height_min)
+        & (height <= options.line_height_max)
+    )
+
+
+def _chains(glyphs: _Glyphs, options: LineOptions) -> list[_Chain]:
+    """Step 4: for each angle, the chains of at least two glyphs."""
+    found: list[_Chain] = []
+    for priority, angle in enumerate(options.angles):
+        framed = glyphs.framed(angle)
+        ends, bands = framed[:, [0, 2]], framed[:, [1, 3]]
+        rows = np.flatnonzero(_eligible(framed, glyphs, options))
+        links = _successors(ends, bands, rows, options, back=options.glyph_max_pt / 2)
+        following = {a: (b, overlap) for a, b, overlap in links}
+        preceded = {b for _a, b, _overlap in links}
+        for head in sorted(set(following) - preceded):
+            members, overlaps = [head], []
+            while members[-1] in following:
+                member, overlap = following[members[-1]]
+                members.append(member)
+                overlaps.append(overlap)
+            along = float((ends[members, 1] - ends[members, 0]).mean())
+            across = float((bands[members, 1] - bands[members, 0]).mean())
+            if along > _LYING * across:
+                continue
+            score = len(members) * sum(overlaps) / len(overlaps)
+            rank = (along <= across, round(score, 6), -priority)
+            found.append(_Chain(angle, members, rank))
+    return found
+
+
+def _resolve(chains: list[_Chain]) -> list[_Chain]:
+    """Step 5: each glyph goes to its best chain (upright glyphs before glyphs on their side,
+    then the score, then the first angle); what is left of a chain in pieces of two or more
+    stays."""
+    best: dict[int, int] = {}
+    order = sorted(range(len(chains)), key=lambda i: (chains[i].rank, -i), reverse=True)
+    for index in order:
+        for member in chains[index].members:
+            best.setdefault(member, index)
+    kept: list[_Chain] = []
+    for index, chain in enumerate(chains):
+        run: list[int] = []
+        for member in (*chain.members, -1):
+            if member >= 0 and best[member] == index:
+                run.append(member)
+                continue
+            if len(run) > 1:
+                kept.append(_Chain(chain.angle, run))
+            run = []
+    return kept
+
+
+@dataclass(slots=True)
+class _Line:
+    angle: int
+    glyphs: list[int]
+    marks: list[int]
+    height: float
+
+
+def _grid_of(points: Array, rows: Array, size: float) -> dict[tuple[int, int], list[int]]:
+    grid: dict[tuple[int, int], list[int]] = {}
+    cells = np.floor(points[rows] / size).astype(np.int64).tolist()
+    for row, (x, y) in zip(rows.tolist(), cells, strict=True):
+        grid.setdefault((x, y), []).append(row)
+    return grid
+
+
+def _attach_marks(lines: list[_Line], glyphs: _Glyphs, free: Array, options: LineOptions) -> None:
+    """Step 6: a free group that is flat in the line's frame (a dot, a dash, a bar) goes to the
+    nearest line within ``_MARK_REACH`` of its height."""
+    size = options.line_height_max
+    rows = np.flatnonzero(free & (glyphs.side <= options.glyph_max_pt))
+    grid = _grid_of((glyphs.low + glyphs.high) / 2, rows, size)
+    framed = {angle: glyphs.framed(angle) for angle in options.angles}
+    boxes = {angle: framed[angle].tolist() for angle in options.angles}
+    small = (glyphs.side < options.glyph_min_pt).tolist()
+    nearest: dict[int, tuple[float, int]] = {}
+    looked = 0
+    for index, line in enumerate(lines):
+        reach = _MARK_REACH * line.height
+        low = glyphs.low[line.glyphs].min(axis=0) - reach - options.glyph_max_pt / 2
+        high = glyphs.high[line.glyphs].max(axis=0) + reach + options.glyph_max_pt / 2
+        u0, v0, u1, v1 = _union(framed[line.angle][line.glyphs])
+        for x in range(math.floor(low[0] / size), math.floor(high[0] / size) + 1):
+            for y in range(math.floor(low[1] / size), math.floor(high[1] / size) + 1):
+                found = grid.get((x, y), ())
+                looked += len(found) + 1
+                if looked > MAX_PAIRS // 10:
+                    raise _Overload
+                for mark in found:
+                    a0, c0, a1, c1 = boxes[line.angle][mark]
+                    if not (small[mark] or c1 - c0 < options.line_height_min):
+                        continue
+                    away = math.hypot(max(a0 - u1, u0 - a1, 0.0), max(c0 - v1, v0 - c1, 0.0))
+                    if away <= reach and (away, index) < nearest.get(mark, (math.inf, 0)):
+                        nearest[mark] = (away, index)
+    for mark in sorted(nearest):
+        lines[nearest[mark][1]].marks.append(mark)
+
+
+def _union(boxes: Array) -> Box:
+    low, high = boxes[:, :2].min(axis=0), boxes[:, 2:].max(axis=0)
+    return float(low[0]), float(low[1]), float(high[0]), float(high[1])
+
+
+def _rejoin(lines: list[_Line], glyphs: _Glyphs, options: LineOptions) -> list[_Line]:
+    """Two lines that an attached mark brought within the gap of each other are one (the dash of
+    ``A1-K5`` is wider than a letter gap)."""
+    merged: list[_Line] = []
+    for angle in options.angles:
+        mine = [line for line in lines if line.angle == angle]
+        if not mine:
+            continue
+        framed = glyphs.framed(angle)
+        whole = np.asarray([_union(framed[line.glyphs + line.marks]) for line in mine])
+        body = np.asarray([_union(framed[line.glyphs]) for line in mine])
+        ends, bands = whole[:, [0, 2]], body[:, [1, 3]]
+        links = _successors(ends, bands, np.arange(len(mine)), options, back=0.0)
+        bridged = [(a, b) for a, b, _o in links if mine[a].marks or mine[b].marks]
+        pairs = np.asarray(bridged, dtype=np.int64).reshape(-1, 2)
+        labels = _components(len(mine), pairs[:, 0], pairs[:, 1])
+        for group in _split(np.arange(len(mine)), labels):
+            parts = [mine[i] for i in group.tolist()]
+            members = [g for part in parts for g in part.glyphs]
+            members.sort(key=lambda g: (framed[g, 0] + framed[g, 2], g))
+            marks = sorted(m for part in parts for m in part.marks)
+            merged.append(_Line(angle, members, marks, _height(framed, members)))
+    return merged
+
+
+def _height(framed: Array, members: list[int]) -> float:
+    return float(np.median(framed[members, 3] - framed[members, 1]))
+
+
+# ----------------------------------------------------------------------- step 7: the lone glyphs
+def _inside_bubble(glyphs: _Glyphs, rows: Array, bubbles: list[Bubble]) -> Array:
+    centre = (glyphs.low[rows] + glyphs.high[rows]) / 2
+    held = np.zeros(len(rows), dtype=bool)
+    for bubble in bubbles[:MAX_BUBBLES]:
+        held |= np.hypot(centre[:, 0] - bubble.cx, centre[:, 1] - bubble.cy) < bubble.r
+    return held
+
+
+def _inside_box(glyphs: _Glyphs, rows: Array, boxes: Array, options: LineOptions) -> Array:
+    """Whether a small rectangle holds each glyph strictly."""
+    limit = _SMALL_RECT * options.line_height_max
+    boxes = boxes[np.all(boxes[:, 2:] - boxes[:, :2] <= limit, axis=1)]
+    boxes = boxes[np.lexsort((boxes[:, 1], boxes[:, 0]))]
+    held = np.zeros(len(rows), dtype=bool)
+    looked = 0
+    for place, row in enumerate(rows.tolist()):
+        low, high = glyphs.low[row], glyphs.high[row]
+        first = np.searchsorted(boxes[:, 0], high[0] - limit, side="left")
+        last = np.searchsorted(boxes[:, 0], low[0], side="left")
+        near = boxes[first:last]
+        looked += len(near)
+        if looked > MAX_PAIRS:
+            raise _Overload
+        held[place] = bool(
+            np.any((near[:, 1] < low[1]) & (near[:, 2] > high[0]) & (near[:, 3] > high[1]))
+        )
+    return held
+
+
+def _clear(glyphs: _Glyphs, rows: Array, margin: Array, drawing: _Strokes, owner: Array) -> Array:
+    """Whether no stroke of ``drawing`` comes within ``margin`` of each glyph's box; ``owner`` is
+    the glyph of each stroke (its own strokes do not count)."""
+    # cells wide enough that a stroke within a margin of a box is sampled in a cell next to the
+    # box's own: the reach is the margin and half the box, the samples are a quarter cell apart
+    half = (glyphs.high[rows] - glyphs.low[rows]).max() / 2
+    size = max(16.0, 1.25 * float(margin.max() + half))
+    clear = np.ones(len(rows), dtype=bool)
+    steps = np.ceil(drawing.length / (size / 4)).astype(np.int64) + 1
+    if int(steps.sum()) > MAX_SAMPLES:
+        raise _Overload
+    stroke = np.repeat(np.arange(drawing.count), steps)
+    at = _ranges(np.zeros(drawing.count, dtype=np.int64), steps) / np.maximum(steps - 1, 1)[stroke]
+    points = drawing.a[stroke] + at[:, None] * (drawing.b - drawing.a)[stroke]
+    cells = np.floor(points / size).astype(np.int64)
+    visited = np.unique(np.column_stack([stroke, cells]), axis=0)
+    centre = np.floor((glyphs.low[rows] + glyphs.high[rows]) / 2 / size).astype(np.int64)
+    key = _key(centre[:, 0], centre[:, 1])
+    order = np.argsort(key, kind="stable")
+    key = key[order]
+    examined = 0
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            wanted = _key(visited[:, 1] + dx, visited[:, 2] + dy)
+            start = np.searchsorted(key, wanted, side="left")
+            counts = np.searchsorted(key, wanted, side="right") - start
+            examined += int(counts.sum())
+            if examined > MAX_PAIRS:
+                raise _Overload
+            for first, stop in _chunks(counts):
+                index = np.repeat(visited[first:stop, 0], counts[first:stop])
+                glyph = order[_ranges(start[first:stop], counts[first:stop])]
+                other = owner[index] != rows[glyph]
+                glyph, index = glyph[other], index[other]
+                row = rows[glyph]
+                near = _to_box(
+                    drawing.a[index], drawing.b[index], glyphs.low[row], glyphs.high[row]
+                )
+                clear[glyph[near < margin[glyph]]] = False
+    return clear
+
+
+def _to_box(a: Array, b: Array, low: Array, high: Array) -> Array:
+    """The distance between each segment and its box (0 when they meet)."""
+    delta = b - a
+    with np.errstate(divide="ignore", invalid="ignore"):
+        first, second = (low - a) / delta, (high - a) / delta
+    flat = delta == 0
+    inside = (a >= low) & (a <= high)
+    enter = np.where(flat, np.where(inside, -np.inf, np.inf), np.minimum(first, second))
+    leave = np.where(flat, np.where(inside, np.inf, -np.inf), np.maximum(first, second))
+    meets = np.maximum(enter.max(axis=1), 0) <= np.minimum(leave.min(axis=1), 1)
+    closest = np.minimum(
+        np.hypot(*np.maximum(np.maximum(low - a, a - high), 0).T),
+        np.hypot(*np.maximum(np.maximum(low - b, b - high), 0).T),
+    )
+    for x, y in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        corner = np.stack([(high if x else low)[:, 0], (high if y else low)[:, 1]], axis=1)
+        closest = np.minimum(closest, _to_segment(corner, a, b))
+    return np.asarray(np.where(meets, 0.0, closest))
+
+
+def _lone_angles(glyphs: _Glyphs, free: Array, options: LineOptions) -> dict[int, int]:
+    """``{glyph: angle}`` of the free glyphs that could be a line of their own: the first angle
+    in which the glyph has a line's height and does not lie on its side."""
+    angles: dict[int, int] = {}
+    for angle in options.angles:
+        framed = glyphs.framed(angle)
+        upright = framed[:, 2] - framed[:, 0] <= _LYING * (framed[:, 3] - framed[:, 1])
+        for row in np.flatnonzero(free & upright & _eligible(framed, glyphs, options)).tolist():
+            angles.setdefault(row, angle)
+    return angles
+
+
+# ----------------------------------------------------------------------------------------- all
+def _words(boxes: Array, height: float, options: LineOptions) -> list[list[int]]:
+    """Positions of ``boxes`` (framed, ordered along) cut at word gaps."""
+    words: list[list[int]] = [[0]]
+    reach = boxes[0, 2]
+    for i in range(1, len(boxes)):
+        if boxes[i, 0] - reach > options.word_gap_ratio * height:
+            words.append([])
+        words[-1].append(i)
+        reach = max(reach, boxes[i, 2])
+    return words
+
+
+def _text_lines(
+    line: _Line,
+    glyphs: _Glyphs,
+    options: LineOptions,
+    prims_of: list[Array],
+) -> list[TextLine]:
+    """The line in the shape of the result, cut where a gap is a column's."""
+    framed = glyphs.framed(line.angle)
+    members = sorted(line.glyphs + line.marks, key=lambda g: (framed[g, 0], framed[g, 2], g))
+    boxes = framed[members]
+    columns: list[list[int]] = [[0]]
+    reach = boxes[0, 2]
+    for i in range(1, len(members)):
+        if boxes[i, 0] - reach > options.column_gap_ratio * line.height:
+            columns.append([])
+        columns[-1].append(i)
+        reach = max(reach, boxes[i, 2])
+
+    def page_box(rows: list[int]) -> Box:
+        low, high = glyphs.low[rows].min(axis=0), glyphs.high[rows].max(axis=0)
+        return float(low[0]), float(low[1]), float(high[0]), float(high[1])
+
+    found: list[TextLine] = []
+    for column in columns:
+        rows = [members[i] for i in column]
+        words = _words(boxes[column], line.height, options)
+        prims = np.unique(np.concatenate([prims_of[g] for g in rows]))
+        found.append(
+            TextLine(
+                angle=line.angle,
+                box=page_box(rows),
+                height=line.height,
+                prims=tuple(prims.tolist()),
+                words=tuple(page_box([rows[i] for i in word]) for word in words),
+            )
+        )
+    return found
+
+
+def _disjoint(lines: list[TextLine]) -> list[TextLine]:
+    """In reading order of the page; a primitive two lines share (a rectangle's sides) stays in
+    the first."""
+    lines.sort(key=lambda t: (t.box[1], t.box[0], t.angle, t.prims))
+    taken: set[int] = set()
+    found: list[TextLine] = []
+    for line in lines:
+        prims = tuple(p for p in line.prims if p not in taken)
+        if prims:
+            taken.update(prims)
+            found.append(TextLine(line.angle, line.box, line.height, prims, line.words))
+    return found
+
+
+def _uncovered(strokes: _Strokes, options: LineOptions) -> list[Region]:
+    """Step 11: cells of 24 pt with many strokes outside every line, neighbours merged."""
+    if not strokes.count:
+        return []
+    middle = (strokes.a + strokes.b) / 2
+    cells = np.floor(middle / _UNCOVERED_CELL_PT).astype(np.int64)
+    unique, inverse, counts = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+    dense = counts >= options.uncovered_min_strokes
+    place = {(x, y): i for i, (x, y) in enumerate(unique.tolist()) if dense[i]}
+    pairs = [
+        (i, place[x + dx, y + dy])
+        for (x, y), i in place.items()
+        for dx, dy in ((1, -1), (1, 0), (1, 1), (0, 1))
+        if (x + dx, y + dy) in place
+    ]
+    joined = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    label = _components(len(unique), joined[:, 0], joined[:, 1])
+    of_stroke = inverse.reshape(-1)
+    rows = np.flatnonzero(dense[of_stroke])
+    regions: list[Region] = []
+    for group in _split(rows, label[of_stroke[rows]]):
+        points = np.concatenate([strokes.a[group], strokes.b[group]])
+        low, high = points.min(axis=0), points.max(axis=0)
+        box = (float(low[0]), float(low[1]), float(high[0]), float(high[1]))
+        regions.append(Region(box, len(group)))
+    regions.sort(key=lambda r: (-r.strokes, r.box[1], r.box[0]))
+    return sorted(regions[:MAX_UNCOVERED], key=lambda r: (r.box[1], r.box[0]))
+
+
+@dataclass(slots=True)
+class _Page:
+    """What steps 1 to 3 leave: the candidates and the glyph each belongs to, and what is
+    around them."""
+
+    candidates: _Strokes
+    group: Array  # per candidate stroke, the label of its group (step 2)
+    kind: Array  # per primitive row
+    corners: Array  # per primitive row
+    rects: Array  # boxes of the rectangles and quads
+    bubbles: list[Bubble]
+
+
+@dataclass(slots=True)
+class _Rows:
+    """The primitives of the page, and those small enough to be strokes of text."""
+
+    kind: Array
+    corners: Array
+    extent: Array
+    drawn: Array  # rows that draw something (not a closed marker)
+    short: Array  # of ``drawn``, the candidates
+    strokes: int  # the strokes of ``short``
+
+
+def _rows(columns: Mapping[str, Sequence[int]], options: LineOptions) -> _Rows:
+    kind = np.asarray(columns["kind"], dtype=np.int64)
+    corners = _corners(columns)
+    extent = _extent(kind, corners)
+    drawn = np.flatnonzero(kind != KIND_CLOSED)
+    short = drawn[extent[drawn] <= options.max_stroke_pt]
+    return _Rows(kind, corners, extent, drawn, short, _stroke_count(kind, short))
+
+
+def _page(columns: Mapping[str, Sequence[int]], rows: _Rows, options: LineOptions) -> _Page:
+    """Steps 1 to 3."""
+    if rows.strokes > MAX_STROKES:
+        raise _Overload
+    kind, corners, extent = rows.kind, rows.corners, rows.extent
+    drawn, short = rows.drawn, rows.short
+    around = drawn[extent[drawn] <= _BUBBLE_MAX * options.line_height_max]
+    if _stroke_count(kind, drawn) > MAX_DRAWN:
+        raise _Overload
+    bubbles = _bubbles(columns, kind, _segments(kind, corners, around), options)
+    in_bubble = np.zeros(len(kind), dtype=bool)
+    for bubble in bubbles:
+        in_bubble[list(bubble.prims)] = True
+    candidates = _segments(kind, corners, short[~in_bubble[short]])
+    long = drawn[(extent[drawn] > _LONG * options.line_height_max) & (kind[drawn] != KIND_CURVE)]
+    wires = _segments(kind, corners, long)
+    wires = wires.take(wires.length > _LONG * options.line_height_max)
+    candidates = candidates.take(~_wire_ends(candidates, wires))
+    group = _groups(candidates, options.glyph_join_pt) if candidates.count else candidates.prim
+    dashed = _dashed(candidates, group, options)
+    candidates, group = candidates.take(~dashed), group[~dashed]
+    boxed = corners[(kind == KIND_RECT) | (kind == KIND_QUAD)]
+    rects = np.concatenate([boxed[:, :2].min(axis=1), boxed[:, :2].max(axis=1)], axis=1)
+    return _Page(candidates, group, kind, corners, rects, bubbles)
+
+
+def _isolate(page: _Page, options: LineOptions) -> tuple[list[TextLine], Array]:
+    """The lines, and a mask of the candidate strokes in them."""
+    strokes = page.candidates
+    if not strokes.count:
+        return [], np.zeros(0, dtype=bool)
+    _, group = np.unique(page.group, return_inverse=True)
+    count = int(group.max()) + 1
+    low, high = np.full((count, 2), np.inf), np.full((count, 2), -np.inf)
+    np.minimum.at(low, group, np.minimum(strokes.a, strokes.b))
+    np.maximum.at(high, group, np.maximum(strokes.a, strokes.b))
+    glyphs = _Glyphs(low, high)
+    lines = [
+        _Line(c.angle, c.members, [], _height(glyphs.framed(c.angle), c.members))
+        for c in _resolve(_chains(glyphs, options))
+    ]
+    free = np.ones(count, dtype=bool)
+    free[[g for line in lines for g in line.glyphs]] = False
+    _attach_marks(lines, glyphs, free, options)
+    free[[m for line in lines for m in line.marks]] = False
+    lines = _rejoin(lines, glyphs, options)
+    lines += _lone(page, glyphs, group, free, options)
+    prims_of = _prims_of(strokes, group, count)
+    text = _disjoint([t for line in lines for t in _text_lines(line, glyphs, options, prims_of)])
+    used = np.zeros(int(strokes.prim.max()) + 1, dtype=bool)
+    used[[p for line in text for p in line.prims]] = True
+    return text, used[strokes.prim]
+
+
+def _prims_of(strokes: _Strokes, group: Array, count: int) -> list[Array]:
+    order = np.argsort(group, kind="stable")
+    cuts = np.searchsorted(group[order], np.arange(1, count))
+    return np.split(strokes.prim[order], cuts)
+
+
+def _lone(
+    page: _Page, glyphs: _Glyphs, group: Array, free: Array, options: LineOptions
+) -> list[_Line]:
+    """Step 7: a lone glyph is a line inside a bubble or a small box, or away from any drawing
+    that is not text."""
+    angles = _lone_angles(glyphs, free, options)
+    if not angles:
+        return []
+    rows = np.asarray(sorted(angles), dtype=np.int64)
+    accepted = _inside_bubble(glyphs, rows, page.bubbles)
+    try:
+        accepted |= _inside_box(glyphs, rows, page.rects, options)
+        rest = rows[~accepted]
+        if len(rest):
+            # the drawing that is not text: every stroke but those of the glyphs that are in a line
+            # or could be one (a column of single digits is text, each beside the next)
+            drawn = np.flatnonzero(page.kind != KIND_CLOSED)
+            drawing = _segments(page.kind, page.corners, drawn)
+            owner_of_prim = np.full(len(page.kind), -1)
+            owner_of_prim[page.candidates.prim] = group
+            owner = owner_of_prim[drawing.prim]
+            lined = np.zeros(glyphs.count + 1, dtype=bool)
+            lined[:-1] = ~free
+            lined[rows] = True
+            other = ~lined[owner]
+            height = np.asarray([_height(glyphs.framed(angles[r]), [r]) for r in rest.tolist()])
+            clear = _clear(glyphs, rest, _CLEARANCE * height, drawing.take(other), owner[other])
+            accepted[~accepted] = clear
+    except _Overload:  # they cannot be judged: none of the rest is taken
+        pass
+    return [
+        _Line(angles[r], [r], [], _height(glyphs.framed(angles[r]), [r]))
+        for r in rows[accepted].tolist()
+    ]
+
+
+def isolate(columns: Mapping[str, Sequence[int]], options: LineOptions) -> Isolation:
+    """The lines of text drawn as strokes on a page, its bubbles, and the regions where strokes
+    remain that are in no line (steps 1 to 7 and 11). A line with a low confidence is added to
+    the regions by the caller, once it has been read."""
+    if not len(columns["kind"]):
+        return Isolation((), (), (), 0, 0.0, False)
+    rows = _rows(columns, options)
+    try:
+        page = _page(columns, rows, options)
+        text, covered = _isolate(page, options)
+    except _Overload:
+        return Isolation((), (), (), rows.strokes, 0.0, True)
+    left = page.candidates.take(~covered)
+    share = float(covered.mean()) if len(covered) else 0.0
+    return Isolation(
+        lines=tuple(text),
+        bubbles=tuple(page.bubbles[:MAX_BUBBLES]),
+        uncovered=tuple(_uncovered(left, options)),
+        strokes=page.candidates.count,
+        covered=round(share, 4),
+        truncated=False,
+    )
