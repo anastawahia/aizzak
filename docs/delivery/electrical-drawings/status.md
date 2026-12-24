@@ -23,10 +23,10 @@
 | 1 | التحليل | business-analyst | ⏭ | `docs/lld-inc-2.md` 0.6 §5.1 | المتطلبات ومعايير القبول قائمة |
 | 2 | بوابة ① النطاق | بشري | ✅ | | 2026-12-24، والـLLD مُقَرّ للبناء |
 | 3 | UX | ux-designer | ⏭ | | خلفية فقط |
-| 4 | التصميم | software-architect | 🟡 | `inc-2/pr-c/design.md` | تصميم قصير: ما تركه الـLLD مفتوحاً، والخيوط تحت القفل (S‑30) |
+| 4 | التصميم | software-architect | ✅ | `inc-2/pr-c/design.md` | 2026-12-24، نحو 19 دقيقة و346 ألف رمز. قراران ⚠️ للمالك. وتعديلات الـLLD (0.7، §9) تُطبَّق بعد حسمهما |
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-c` | أول إيداع فيه إغلاق دورة `PR‑B3` |
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
-| 7 | البناء | backend-developer، وdevops-engineer | ⏸ | | |
+| 7 | البناء | backend-developer، وdevops-engineer | 🟡 | | الخطوة 1 من 3 جارية (القفل بالخيوط، ثم `lines.py`)، ولا تعتمد على القرارين |
 | 8 | الجودة | qa-engineer | ⏸ | `inc-2/pr-c/test-plan.md` | |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | ⏸ | `inc-2/pr-c/review.md`، `security-review.md` | |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
@@ -46,7 +46,8 @@
 
 للدورة الجارية وحدها. القرارات السابقة في سجل كل زيادة.
 
-- لا شيء بعد.
+- **⏳ C‑Q‑1 (المالك): هل يدخل RapidOCR صورة `ele-parse`؟** التوصية (ب): ONNX Runtime وNumPy وحدهما. يوقف الخطوة 3 (المسح) وقائمة الحزم في 2′. [`design.md`](inc-2/pr-c/design.md) §7.1
+- **⏳ C‑Q‑2 (المالك، جزء من `G1`):** تراخيص مضمَّنة خارج NFR-LIC-01 في `onnxruntime` و`numpy`. التوصية (أ): إقرارها لهما وحدهما. يوقف الدمج لا البناء
 
 ## المتابعات المفتوحة
 
