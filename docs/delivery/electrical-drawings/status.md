@@ -27,7 +27,7 @@
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-c` | أول إيداع فيه إغلاق دورة `PR‑B3` |
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
 | 7 | البناء | backend-developer، وdevops-engineer | ✅ | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
-| 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الجولة 2: FAIL (QA‑C‑6 مانعة، وQA‑C‑7 تراجع). وما عداهما أخضر |
+| 8 | الجودة | qa-engineer | 🟡 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الجولة 2: FAIL (QA‑C‑6 مانعة، وQA‑C‑7 تراجع). الجولة 3 جارية |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS** مرتين (حتى `947cefd`)، وأُغلقت S‑30 وS‑32 وS‑33، وفرق الجولة 3 يُراجع بعدها ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL** مرتين، والمفتوحة CR‑C‑13 مانعة ([`review.md`](inc-2/pr-c/review.md)) |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
 | 11 | بوابة `G1`: التراخيص | بشري | ✅ | [`notices.md`](inc-2/notices.md) | 2026-12-25، بالتوصيات (SRS D-39). استثناء Intel IPP وOpenSSL 1.1.1w مؤقت |
@@ -46,7 +46,7 @@
 |---|---|---|---|---|
 | 1 | الجودة | QA‑C‑1 إلى QA‑C‑5: نص ناقص أو مقلوب بثقة عالية. قواعد الإصلاح في [`design.md`](inc-2/pr-c/design.md) §3.11 | backend-developer | ✅ `35f9ac3`، `6a10968` (70 دقيقة) |
 | 2 | المراجعة | CR‑C‑1 إلى 12، وS‑32 وS‑33. القواعد في §3.12 | backend-developer | ✅ `8364b66`، `82eda00`، `9d1bda3`، `e2d2da9` |
-| 3 (الأخيرة) | الجودة والمراجعة | QA‑C‑6 و7، وCR‑C‑13 إلى 19، وS‑37. قواعد عامة في §3.13. وإن لم تنجح تُصعَّد للمالك | backend-developer | 🟡 |
+| 3 (الأخيرة) | الجودة والمراجعة | QA‑C‑6 و7، وCR‑C‑13 إلى 19، وS‑37. قواعد عامة في §3.13. وإن لم تنجح تُصعَّد للمالك | backend-developer | ✅ `c5004aa`، `eeeeba1`، `ad3e72b`، `3196cc5` |
 
 ## قرارات وتصعيدات
 
@@ -85,6 +85,7 @@
 | `PR‑F` وما بعده | **backend-developer:** معرّف من سطر `doubtful` يصير `needs_review` ولا يُعتمد حقيقة | [`design.md`](inc-2/pr-c/design.md) §3.12 |
 | `G2`، وشرط لـ`PR‑F` | **qa-engineer ثم المالك:** S‑35: حدّ ذاكرة ابن التعرّف. 1,280 MiB لا يكفي أسوأ صفحة عدائية (قيس 1,296)، واثنان عند 2,560 فوق سقف الحاوية | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | قبل `PR‑F` | **backend-developer:** S‑34: S‑26 تشمل التعرّف والمسح (صفحة عدائية تحجز خانة 45 ث، والطلب حتى 300). وعند تثبيت النموذج يُفحص أنه بلا `external_data` (S‑32) | [`security-review.md`](inc-2/pr-c/security-review.md) |
+| `G2` | **qa-engineer:** بقايا العزل في §3.13: ضربات بمسارات مستقلة في خلية ضيقة، وسلك في النص، ودوائر وأسهم ملاصقة، ونسبة المشكوك فيه بجوار الرموز | [`design.md`](inc-2/pr-c/design.md) §3.13 |
 | `G2` | **qa-engineer:** QA‑C‑8: كلمة عمودية من محرفين تُقرأ في المسح أفقياً وتفقد حرفاً | [`test-plan.md`](inc-2/pr-c/test-plan.md) |
 | `G2` | **qa-engineer:** النص العمودي: نصف السطور الصحيحة لا يُعتمد لأن قراءته المقلوبة عالية الثقة. يُضبط `STROKED_MARGIN`، ويُجرَّب حسم الاتجاه من سطور الصفحة. ومعه 180° والمائل ونص يلامس سلكاً | [`design.md`](inc-2/pr-c/design.md) §3.11 |
 | `G2`، قبل `PR‑F` | **المالك:** قبول قياس `F1‑MS‑1`. ويُعاد فيه قياس حدّ العناصر وميزانية النص على العيّنات الحقيقية | LLD §6.2 |
