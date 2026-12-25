@@ -28,7 +28,7 @@
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
 | 7 | البناء | backend-developer، وdevops-engineer | ✅ | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
 | 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الجولة 2: FAIL (QA‑C‑6 مانعة، وQA‑C‑7 تراجع). الجولة 3: FAIL (QA‑C‑9 مانعة، و10 و12 كبيرتان) |
-| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS** مرتين (حتى `947cefd`)، وأُغلقت S‑30 وS‑32 وS‑33، وفرق الجولة 3 يُراجع بعدها ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL** ثلاث مرات، والمفتوحة CR‑C‑20 مانعة ([`review.md`](inc-2/pr-c/review.md)) |
+| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS** ثلاث مرات (حتى `03e05dd`)، وأُغلقت S‑30 وS‑32 وS‑33 وS‑37، وS‑38 منخفضة ومفتوحة ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL** ثلاث مرات، والمفتوحة CR‑C‑20 مانعة ([`review.md`](inc-2/pr-c/review.md)) |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
 | 11 | بوابة `G1`: التراخيص | بشري | ✅ | [`notices.md`](inc-2/notices.md) | 2026-12-25، بالتوصيات (SRS D-39). استثناء Intel IPP وOpenSSL 1.1.1w مؤقت |
 | 12 | بوابة ② الدمج | بشري | ⏸ | | |
@@ -86,6 +86,7 @@
 | `G2` | **backend-developer:** أعلى رموز وبايتات نص للصفحة في `f1_ms1.py`، وتجربة صفحة واحدة عبر `docker run` أولاً | [`design.md`](inc-2/pr-c/design.md) §3.10 |
 | `PR‑F` وما بعده | **backend-developer:** معرّف من سطر `doubtful` يصير `needs_review` ولا يُعتمد حقيقة | [`design.md`](inc-2/pr-c/design.md) §3.12 |
 | `G2`، وشرط لـ`PR‑F` | **qa-engineer ثم المالك:** S‑35: حدّ ذاكرة ابن التعرّف. 1,280 MiB لا يكفي أسوأ صفحة عدائية (قيس 1,296)، واثنان عند 2,560 فوق سقف الحاوية | [`security-review.md`](inc-2/pr-c/security-review.md) |
+| قبل `PR‑F` | **backend-developer:** S‑38: `_doubt_ringed` في `lines.py` تربيعية (60,000 مسار متلامس تبلغ المهلة)، و`unique` في `scan.py` أبطأ مع الصناديق المتداخلة | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | قبل `PR‑F` | **backend-developer:** S‑34: S‑26 تشمل التعرّف والمسح (صفحة عدائية تحجز خانة 45 ث، والطلب حتى 300). وعند تثبيت النموذج يُفحص أنه بلا `external_data` (S‑32) | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | `G2` | **qa-engineer:** بقايا العزل في §3.13: ضربات بمسارات مستقلة في خلية ضيقة، وسلك في النص، ودوائر وأسهم ملاصقة، ونسبة المشكوك فيه بجوار الرموز | [`design.md`](inc-2/pr-c/design.md) §3.13 |
 | `G2` | **qa-engineer:** QA‑C‑8: كلمة عمودية من محرفين تُقرأ في المسح أفقياً وتفقد حرفاً | [`test-plan.md`](inc-2/pr-c/test-plan.md) |
@@ -112,7 +113,7 @@
 | ⏰ قبل 2027-01-31 | حذف استثناء `CVE-2026-137940` في `pillow` حين يصدر الإصلاح، وإلا فشل `supply-chain` بعد هذا التاريخ | LLD §7.1 (`INC2‑Q‑7`) |
 | عيّنات أوسع | أربع مجموعات على الأقل من موردين مختلفين (SRS §8.3). ينتظرها قياس M‑32، والعتبات والقبول الآلي (`INC1‑R‑15`، `INC1‑R‑16`)، وإرخاء قاعدة الخطية (#8 من `PR‑A`) | [سجل INC‑1](inc-1/log.md) |
 | قبل تفعيل ملف `electrical` في Compose | قرار دفتر الموارد عند `large` | [سجل INC‑1](inc-1/log.md) |
-| قبل أول نشر على خادم | **devops-engineer:** بناء OpenCV لصورة `app` بلا Intel IPP وبلا FFmpeg، وبه ينتهي الاستثناء المؤقت (SRS D-39، ث‑21) | [`notices.md`](inc-2/notices.md) |
+| قبل أول نشر على خادم | **devops-engineer:** بناء OpenCV لصورة `app` بلا Intel IPP وبلا FFmpeg، وبه ينتهي الاستثناء المؤقت (SRS D-39، ث‑21). ويسبق وسم الإصدار `v*` الذي سيُنشر، لأن الخادم يسحب صورته | [`notices.md`](inc-2/notices.md) |
 | قبل أول نشر على خادم | `INC1‑R‑19` (صورة `app`)، و`INC1‑R‑20` (PyMuPDF بلا عزل في `worker-knowledge`)، وث‑1 (`embedding`)، وبقية C‑12، وPD‑5 إلى PD‑7 | `docs/lld-inc-1.md` §7.3، و`inc-1/pr-d/security-review.md` |
 | قبل الإنتاج | `INC1‑R‑17` (عزل أقوى بين المستأجرين في `ele-parse`)، وC‑6 (التقاسم العادل للطابور) | `docs/lld-inc-1.md` §7.3 |
 | ⏰ قبل الإنتاج أو الإتاحة عبر الشبكة | **المالك:** ترخيص المنصة، AGPL-3.0 أو استبدال المكتبات المرخصة بها (DEC‑10، SRS D-24) | [سجل INC‑0](inc-0/log.md) |
