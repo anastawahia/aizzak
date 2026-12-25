@@ -27,8 +27,8 @@
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-c` | أول إيداع فيه إغلاق دورة `PR‑B3` |
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
 | 7 | البناء | backend-developer، وdevops-engineer | ✅ | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
-| 8 | الجودة | qa-engineer | 🟡 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الجولة 2: FAIL (QA‑C‑6 مانعة، وQA‑C‑7 تراجع). الجولة 3 جارية |
-| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS** مرتين (حتى `947cefd`)، وأُغلقت S‑30 وS‑32 وS‑33، وفرق الجولة 3 يُراجع بعدها ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL** مرتين، والمفتوحة CR‑C‑13 مانعة ([`review.md`](inc-2/pr-c/review.md)) |
+| 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الجولة 2: FAIL (QA‑C‑6 مانعة، وQA‑C‑7 تراجع). الجولة 3: FAIL (QA‑C‑9 مانعة، و10 و12 كبيرتان) |
+| 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS** مرتين (حتى `947cefd`)، وأُغلقت S‑30 وS‑32 وS‑33، وفرق الجولة 3 يُراجع بعدها ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL** ثلاث مرات، والمفتوحة CR‑C‑20 مانعة ([`review.md`](inc-2/pr-c/review.md)) |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
 | 11 | بوابة `G1`: التراخيص | بشري | ✅ | [`notices.md`](inc-2/notices.md) | 2026-12-25، بالتوصيات (SRS D-39). استثناء Intel IPP وOpenSSL 1.1.1w مؤقت |
 | 12 | بوابة ② الدمج | بشري | ⏸ | | |
@@ -54,6 +54,8 @@
 
 - **C‑Q‑1 (المالك، 2026-12-24): (ب)،** لا RapidOCR ولا OpenCV في `ele-parse`؛ ONNX Runtime وNumPy وحدهما. طُبّق في LLD 0.7 وHLD 0.22.
 - **C‑Q‑2 (المالك، 2026-12-24): (أ)،** تُقَرّ التراخيص المضمَّنة الأربعة في `onnxruntime` و`numpy` وحدهما (SRS D-38). وقُبلت `G1` في 2026-12-25 (SRS D-39).
+
+- **⏳ تصعيد (المالك، 2026-12-25): حدّ الجولات الثلاث استُنفد.** المفتوح: CR‑C‑20، وQA‑C‑9 و10 و12، كلها نص ناقص أو زائد مقبول. القراءة معطلة أصلاً (لا نموذج في الصورة)، فلا أثر على ما يعمل. الخيارات: جولة رابعة محدودة بالأربعة، أو الدمج كما هو وجعلها شرطاً قبل `PR‑F`.
 
 ## المتابعات المفتوحة
 
