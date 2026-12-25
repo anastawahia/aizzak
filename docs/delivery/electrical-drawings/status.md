@@ -26,8 +26,8 @@
 | 4 | التصميم | software-architect | ✅ | `inc-2/pr-c/design.md` | 2026-12-24، نحو 19 دقيقة و346 ألف رمز. حسم المالك قراريه، وطُبّقت التعديلات (LLD 0.7) |
 | 5 | الفروع | المنسّق | ✅ | `feat/electrical-drawings-inc-2-c` | أول إيداع فيه إغلاق دورة `PR‑B3` |
 | 6 | البيانات | data-engineer | ⏭ | | لا ترحيل في `PR‑C` |
-| 7 | البناء | backend-developer، وdevops-engineer | 🟡 | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
-| 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL، خمسة أخطاء في عزل السطور واتجاهها. وما عداها أخضر |
+| 7 | البناء | backend-developer، وdevops-engineer | ✅ | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
+| 8 | الجودة | qa-engineer | 🟡 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الإعادة بعد جولتي الإصلاح جارية |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS**، وأُغلقت S‑30 ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL**، مانعتان CR‑C‑1 و2 ([`review.md`](inc-2/pr-c/review.md)). ويُراجع فرق الإصلاح بعده |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
 | 11 | بوابة `G1`: التراخيص | بشري | ⏸ | `inc-2/notices.md` | شرط قبل الدمج |
@@ -45,7 +45,7 @@
 | الجولة | المرحلة | السبب | إلى | الحالة |
 |---|---|---|---|---|
 | 1 | الجودة | QA‑C‑1 إلى QA‑C‑5: نص ناقص أو مقلوب بثقة عالية. قواعد الإصلاح في [`design.md`](inc-2/pr-c/design.md) §3.11 | backend-developer | ✅ `35f9ac3`، `6a10968` (70 دقيقة) |
-| 2 | المراجعة | CR‑C‑1 إلى 12، وS‑32 وS‑33. القواعد في §3.12 | backend-developer | 🟡 |
+| 2 | المراجعة | CR‑C‑1 إلى 12، وS‑32 وS‑33. القواعد في §3.12 | backend-developer | ✅ `8364b66`، `82eda00`، `9d1bda3`، `e2d2da9` |
 
 ## قرارات وتصعيدات
 
