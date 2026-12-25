@@ -53,6 +53,9 @@ DEFAULT_ARGV: Final = (sys.executable, "-m", "services.ele_parse.child")
 _NOFILE: Final = 64
 _REJECTIONS: Final = frozenset({contract.NOT_PDF, contract.CORRUPT, contract.ENCRYPTED})
 _EXIT_MEMORY: Final = 3
+# OpenBLAS (NumPy) does not raise when it gets no memory: it writes this and calls ``exit(1)``
+_EXIT_LIBRARY: Final = 1
+_BLAS_SAYS: Final = (b"OpenBLAS", b"memory")
 _REJECTION_TEXT: Final = {
     contract.NOT_PDF: "the file is not a PDF",
     contract.CORRUPT: "the PDF is damaged and cannot be read",
@@ -297,7 +300,7 @@ def run(
         return ChildResult(Outcome.TIMEOUT, elapsed_s=elapsed)
     if out.overflowed or err.overflowed:
         return ChildResult(Outcome.FAILED, elapsed_s=elapsed)
-    return _classify(process.returncode, out.data(), elapsed)
+    return _classify(process.returncode, out.data(), elapsed, err.data())
 
 
 def _wait(
@@ -328,7 +331,15 @@ def _wait(
                 raise Cancelled from None
 
 
-def _classify(returncode: int, stdout: bytes, elapsed: float) -> ChildResult:
+def _blas_gave_up(returncode: int, stderr: bytes) -> bool:
+    """The diagnostics are read for these words alone, and are not kept."""
+    if returncode != _EXIT_LIBRARY:
+        return False
+    said = stderr.lower()
+    return all(word.lower() in said for word in _BLAS_SAYS)
+
+
+def _classify(returncode: int, stdout: bytes, elapsed: float, stderr: bytes = b"") -> ChildResult:
     if returncode < 0:
         if -returncode == signal.SIGXCPU:
             outcome = Outcome.TIMEOUT
@@ -337,7 +348,7 @@ def _classify(returncode: int, stdout: bytes, elapsed: float) -> ChildResult:
         else:
             outcome = Outcome.CRASHED
         return ChildResult(outcome, elapsed_s=elapsed)
-    if returncode == _EXIT_MEMORY:
+    if returncode == _EXIT_MEMORY or _blas_gave_up(returncode, stderr):
         return ChildResult(Outcome.MEMORY, elapsed_s=elapsed)
     if returncode != 0:
         return ChildResult(Outcome.FAILED, elapsed_s=elapsed)

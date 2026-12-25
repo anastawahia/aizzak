@@ -390,6 +390,9 @@ _ALLOCATION_FAILURE = re.compile(
 )
 
 
+# ONNX Runtime's words, in an error of its own types (``Fail``, ``RuntimeException``)
+_ENGINE_ALLOCATION_FAILURE = re.compile(r"failed to allocate|bad_alloc|bad allocation", re.I)
+
 _MAX_CAUSES: Final = 16
 
 
@@ -402,11 +405,18 @@ def _carries_message(exc: BaseException) -> bool:
     )
 
 
+def _engine_refused_memory(exc: BaseException) -> bool:
+    module = type(exc).__module__.partition(".")[0]
+    return module == "onnxruntime" and _ENGINE_ALLOCATION_FAILURE.search(str(exc)) is not None
+
+
 def is_allocation_failure(exc: BaseException) -> bool:
     """Whether ``exc`` is "out of memory": a ``MemoryError`` anywhere along its ``__cause__`` /
     ``__context__`` chain (a ``SystemError`` raised from one carries it there), or an error of
     MuPDF or of a C extension whose text says an allocation failed (the address-space limit
-    refuses ``realloc``; MuPDF writes ``code=2: realloc (N bytes) failed``)."""
+    refuses ``realloc``; MuPDF writes ``code=2: realloc (N bytes) failed``), or an error of
+    ONNX Runtime that says so (``Failed to allocate memory for requested buffer``,
+    ``std::bad_alloc``)."""
     pending: list[BaseException] = [exc]
     seen: set[int] = set()
     while pending and len(seen) < _MAX_CAUSES:
@@ -417,6 +427,8 @@ def is_allocation_failure(exc: BaseException) -> bool:
         if isinstance(current, MemoryError):
             return True
         if _carries_message(current) and _ALLOCATION_FAILURE.search(str(current)):
+            return True
+        if _engine_refused_memory(current):
             return True
         pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
     return False

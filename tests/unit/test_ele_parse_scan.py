@@ -221,14 +221,30 @@ def _quad(cx: float, cy: float, length: float = 100, height: float = 20, deg: fl
     return _rect(cx, cy, length, height, deg).corners()
 
 
-def test_the_same_text_found_twice_is_kept_once_the_surer() -> None:
+def test_the_same_text_found_twice_is_kept_once() -> None:
     a, b = _quad(100, 100), _quad(120, 100)  # IoU 2/3, neither inside the other
     assert scan.unique([(a, "K1 X2", 0.7), (b, "k1x2", 0.9)]) == [1]  # alike after normalising
     assert scan.unique([(a, "K1", 0.9), (b, "K2", 0.7)]) == [0, 1]  # they do not read alike
     assert scan.unique([(a, "K1", 0.9), (_quad(180, 100), "K1", 0.7)]) == [0, 1]  # IoU < 0.5
     inner = _quad(100, 100, 30, 16)
-    assert scan.unique([(a, "LONG", 0.9), (inner, "O", 0.6)]) == [0]
-    assert scan.unique([(a, "LONG", 0.6), (inner, "O", 0.9)]) == [1]  # the surer stays
+    assert scan.unique([(a, "LONG", 0.9), (inner, "B7", 0.6)]) == [0]
+    assert scan.unique([(a, "LONG", 0.6), (inner, "B7", 0.9)]) == [1]  # another text: the surer
+
+
+@pytest.mark.parametrize("outer_first", [True, False])
+def test_cr_c_3_a_part_of_a_line_never_replaces_the_line(outer_first: bool) -> None:
+    outer, inner = _quad(100, 100), _quad(130, 100, 30, 16)
+    whole = (outer, "-X12:3", 0.95)
+    part = (inner, ":3", 0.99)
+    found = [whole, part] if outer_first else [part, whole]
+    assert [found[i][1] for i in scan.unique(found)] == ["-X12:3"]
+    # said the same by both, the outer box stays, with its own confidence
+    assert scan.unique([(inner, "K1", 0.99), (outer, "k1", 0.5)]) == [1]
+    # two boxes of one place: the longer text stays, however sure the shorter is
+    assert scan.unique([(outer, "K1", 0.99), (_quad(100, 100), "-K12", 0.6)]) == [1]
+    # a part that goes takes nothing with it: another box of another text is still judged
+    other = (_quad(400, 100), "Q9", 0.4)
+    assert scan.unique([*found, other]) == [0 if outer_first else 1, 2]
 
 
 def test_slanted_lines_that_share_only_their_upright_boxes_stay() -> None:
@@ -322,12 +338,53 @@ def test_a_scan_reads_each_box_with_method_scan_and_a_lower_confidence() -> None
     assert {shape[3] % 32 for shape in detector.shapes} == {0}
 
 
-def test_a_weak_upright_box_is_read_downwards_too() -> None:
-    engine, session, _detector = _engine(lambda n: [("A", 0.7 if n == 0 else 0.95)])
+def _upright_line(up: tuple[str, float], down: tuple[str, float]) -> tuple[Any, int]:
+    """The one line of an upright box that reads ``up`` and then ``down``; the pictures read."""
+    engine, session, _detector = _engine(lambda n: [up if n == 0 else down])
     result = _scanned(_ink((400, 100, 410, 180)), engine)
     ((line,),) = [region["lines"] for region in result["regions"]]
-    assert (line["reading"], line["angle"], session.pictures) == ("down", 270.0, 2)
+    return line, session.pictures
+
+
+def test_a_weak_upright_box_is_read_downwards_too() -> None:
+    line, pictures = _upright_line(("A", 0.7), ("A", 0.95))
+    assert (line["reading"], line["angle"], pictures) == ("down", 270.0, 2)
     assert line["conf"] == pytest.approx(0.76)
+
+
+@pytest.mark.parametrize(
+    ("up", "down", "text", "reading", "confidence"),
+    [
+        # CR-C-1: a sure reading upwards is read downwards all the same
+        (("2", 0.92), ("K", 1.0), "K", "down", 0.79),  # two claims: not to be accepted
+        (("K", 0.92), ("K", 1.0), "K", "down", 1.0),  # they agree
+        (("K", 0.98), ("2", 0.5), "K", "up", 0.98),  # the other is no claim
+        (("2", 0.92), ("K", 0.92), "2", "up", 0.79),  # a tie stays upwards
+        # no margin for a scan: it cannot know whether the text was stroked
+        (("2", 0.79), ("K", 0.9), "K", "down", 0.9),
+    ],
+)
+def test_cr_c_1_an_upright_box_is_judged_as_a_vertical_line_is(
+    up: tuple[str, float], down: tuple[str, float], text: str, reading: str, confidence: float
+) -> None:
+    line, pictures = _upright_line(up, down)
+    assert (line["text"], line["reading"], pictures) == (text, reading, 2)
+    assert line["conf"] == pytest.approx(confidence * 0.8)
+
+
+def test_cr_c_1_the_scan_and_the_drawn_lines_share_one_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[float] = []
+    real = recognize.either_way
+
+    def spy(up: Any, down: Any, accept: float, margin: float) -> Any:
+        asked.append(margin)
+        return real(up, down, accept, margin)
+
+    monkeypatch.setattr(recognize, "either_way", spy)
+    _upright_line(("A", 0.9), ("A", 0.9))
+    assert asked == [0.0]
 
 
 def test_a_line_over_a_tile_border_is_read_once_and_whole() -> None:

@@ -13,7 +13,9 @@ in the model's metadata (``character``), which only the child can read. ``charse
 hash of the list's lines joined with ``\\n``.
 
 No directory or no ``models.json`` means no recogniser. A ``models.json`` with anything wrong in
-it is a ``ModelsError``: the service does not start. Nothing is ever fetched: there is no address
+it, or anything beside it that it does not name (a file, a directory, a link, hidden or not), is
+a ``ModelsError``: the service does not start. A model may keep weights in a file of its own,
+which no hash here would cover. Nothing is ever fetched: there is no address
 here and no client.
 """
 
@@ -93,6 +95,18 @@ def _file(directory: Path, value: object, where: str) -> Path:
     return path
 
 
+def _no_other(models_dir: Path, named: Sequence[Path]) -> None:
+    """Nothing lies in the directory but ``models.json`` and the files it names."""
+    expected = {FILE_NAME, *(path.name for path in named)}
+    try:
+        others = sorted(entry.name for entry in models_dir.iterdir() if entry.name not in expected)
+    except OSError as exc:
+        raise ModelsError(f"the models directory cannot be listed ({type(exc).__name__})") from None
+    if others:
+        # !a: a name may hold anything, and the message is one line
+        raise ModelsError(f"{FILE_NAME} does not name {others[0][:MAX_NAME_CHARS]!a}")
+
+
 def read(models_dir: Path) -> Models | None:
     """What ``models.json`` of ``models_dir`` says; ``None`` when there is none. The files it
     names exist; their hashes are not compared here (``verify``, ``load``)."""
@@ -136,6 +150,12 @@ def read(models_dir: Path) -> Models | None:
             path=_file(models_dir, det["file"], "detector.file"),
             sha256=_digest(det["sha256"], "detector.sha256"),
         )
+    named = [recognizer.path]
+    if recognizer.charset_path is not None:
+        named.append(recognizer.charset_path)
+    if detector is not None:
+        named.append(detector.path)
+    _no_other(models_dir, named)
     return Models(recognizer, detector)
 
 

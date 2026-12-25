@@ -69,6 +69,13 @@ _HEIGHT_RATIO: Final = (0.6, 1.6)
 _ADVANCE: Final = 0.2
 # the safety net looks at drawings up to this many times line_height_max: a letter above the range
 _TALL: Final = 3.0
+# a line this short along itself, times its height, may be a fragment of a text that reads another
+# way or is out of the size range: the safety net then looks over and under it too, and as far as
+# the letter gap of a large drawing at its ends
+_FRAGMENT: Final = 2.5
+# such a drawing is at least this thick, times the line's height (over or under) or its own (at an
+# end): a contact's bars or a ground symbol are flat and are no letters
+_THICK: Final = 0.3
 # glyphs of a line are on average not longer along it than they are high; past this factor the
 # chain is a column of upright glyphs read sideways
 _LYING: Final = 1.25
@@ -1311,55 +1318,121 @@ def _tall_paths(page: _Page, options: LineOptions) -> tuple[Array, Array, Array]
     return low[letter], high[letter], strokes[letter]
 
 
+def _around(
+    centres: Array, rows: Array, low: Array, high: Array, size: float
+) -> tuple[list[tuple[Array, Array]], Array]:
+    """``(line, drawing)`` of every drawing of ``rows`` whose centre lies in a cell that the box
+    ``low``..``high`` of a line covers, in chunks; and a mask of the lines left unjudged, those
+    past ``MAX_PAIRS // 3`` cells and drawings looked at."""
+    budget = MAX_PAIRS // 3
+    cells = np.floor(centres[rows] / size).astype(np.int64)
+    keys = _key(cells[:, 0], cells[:, 1])
+    order = np.argsort(keys, kind="stable")
+    keys, rows = keys[order], rows[order]
+    first = np.floor(low / size).astype(np.int64)
+    span = np.floor(high / size).astype(np.int64) - first + 1
+    count = span[:, 0] * span[:, 1]
+    unjudged = np.cumsum(count) > budget
+    count[unjudged] = 0
+    line = np.repeat(np.arange(len(low)), count)
+    offset = ranges(np.zeros(len(low), dtype=np.int64), count)
+    wanted = _key(first[line, 0] + offset // span[line, 1], first[line, 1] + offset % span[line, 1])
+    start = np.searchsorted(keys, wanted, side="left")
+    held = np.searchsorted(keys, wanted, side="right") - start
+    unjudged |= np.cumsum(np.bincount(line, weights=held + 1, minlength=len(low))) > budget
+    held[unjudged[line]] = 0
+    pairs = [
+        (np.repeat(line[i:j], held[i:j]), rows[ranges(start[i:j], held[i:j])])
+        for i, j in _chunks(held)
+    ]
+    return pairs, unjudged
+
+
 def _left_beside(
     lines: list[TextLine], loose: _Glyphs, strokes: Array, options: LineOptions
 ) -> tuple[list[TextLine], list[Region]]:
     """The safety net: a line with a drawing of a character's size in no line at one of its ends,
     within the letter gap and in its band, is ``doubtful``; the drawings are returned as regions.
-    ``loose`` holds the drawings in no line, ``strokes`` counts those of each."""
+    So is a short line (``_FRAGMENT``) with one over or under it, or with one above the size range
+    at the letter gap of that size. ``loose`` holds the drawings in no line, ``strokes`` counts
+    those of each."""
     rows = np.flatnonzero(loose.side <= _TALL * options.line_height_max) if loose.count else []
     if not lines or not len(rows):
         return lines, []
     size = _TALL * options.line_height_max
-    grid = _grid_of((loose.low + loose.high) / 2, rows, size)
-    boxes = {angle: loose.framed(angle).tolist() for angle in {line.angle for line in lines}}
+    low = np.asarray([line.box[:2] for line in lines])
+    high = np.asarray([line.box[2:] for line in lines])
+    angles = np.asarray([line.angle for line in lines])
+    height = np.asarray([line.height for line in lines])
+    own = np.zeros((len(lines), 4))
+    for angle in np.unique(angles).tolist():
+        own[angles == angle] = _framed(low[angles == angle], high[angles == angle], angle)
+    gap = options.gap_ratio * height
+    short = own[:, 2] - own[:, 0] <= _FRAGMENT * height
     # with a filled outline in it, a wide blob is a letter that a wire has grown into
-    stroked = [True] * loose.count if loose.inked is None else (~loose.inked).tolist()
-    found: list[TextLine] = []
-    left: set[int] = set()
-    looked = 0
-    for line in lines:
-        x0, y0, x1, y1 = line.box
-        low, high = np.asarray([[x0, y0]]), np.asarray([[x1, y1]])
-        u0, v0, u1, v1 = _framed(low, high, line.angle)[0].tolist()
-        gap = options.gap_ratio * line.height
-        reach = gap + size / 2  # the centre of a drawing is at most half of its side further
-        beside: list[int] = []
-        for x in range(math.floor((x0 - reach) / size), math.floor((x1 + reach) / size) + 1):
-            for y in range(math.floor((y0 - reach) / size), math.floor((y1 + reach) / size) + 1):
-                held = grid.get((x, y), ())
-                looked += len(held) + 1
-                if looked > MAX_PAIRS // 3:
-                    break
-                for glyph in held:
-                    a0, c0, a1, c1 = boxes[line.angle][glyph]
-                    height = c1 - c0
-                    if (
-                        height >= _HEIGHT_RATIO[0] * line.height
-                        # a stroked shape of the range's height and much wider is a symbol
-                        and not (
-                            stroked[glyph]
-                            and height <= options.line_height_max
-                            and a1 - a0 > _LETTER_WIDE * height
-                        )
-                        and max(a0 - u1, u0 - a1) <= gap
-                        and min(c1, v1) - max(c0, v0)
-                        >= options.overlap_ratio * min(height, v1 - v0)
-                    ):
-                        beside.append(glyph)
-        left.update(beside)
-        unjudged = looked > MAX_PAIRS // 3
-        found.append(replace(line, doubtful=True) if beside or unjudged else line)
+    stroked = np.ones(loose.count, dtype=bool) if loose.inked is None else ~loose.inked
+    doubtful = np.zeros(len(lines), dtype=bool)
+    left = np.zeros(loose.count, dtype=bool)
+
+    def judge(line: Array, glyph: Array, box: Array) -> None:
+        u0, v0, u1, v1 = own[line].T
+        a0, c0, a1, c1 = box.T
+        wide, tall = a1 - a0, c1 - c0
+        apart = np.maximum(a0 - u1, u0 - a1)
+        in_band = np.minimum(c1, v1) - np.maximum(c0, v0) >= options.overlap_ratio * np.minimum(
+            tall, v1 - v0
+        )
+        at_end = (
+            in_band
+            & (apart <= gap[line])
+            & (tall >= _HEIGHT_RATIO[0] * height[line])
+            # a stroked shape of the range's height and much wider is a symbol
+            & ~(stroked[glyph] & (tall <= options.line_height_max) & (wide > _LETTER_WIDE * tall))
+        )
+        large = (
+            in_band
+            & (tall > options.line_height_max)
+            & (wide >= _THICK * tall)
+            & (apart <= options.gap_ratio * np.minimum(tall, size))
+        )
+        stacked = (
+            (np.maximum(c0 - v1, v0 - c1) <= gap[line])
+            & (
+                np.minimum(a1, u1) - np.maximum(a0, u0)
+                >= options.overlap_ratio * np.minimum(wide, u1 - u0)
+            )
+            & (np.maximum(wide, tall) >= _HEIGHT_RATIO[0] * height[line])
+            & (np.minimum(wide, tall) >= _THICK * height[line])
+        )
+        beside = at_end | (short[line] & (large | stacked))
+        doubtful[line[beside]] = True
+        left[glyph[beside]] = True
+
+    # the centre of a drawing is at most half of its side further than the drawing; the second
+    # search is for large drawings alone, which a short line meets from further away
+    tall_rows = rows[loose.side[rows] > options.line_height_max]
+    searches = [(np.arange(len(lines)), rows, gap + size / 2)]
+    searches.append(
+        (np.flatnonzero(short), tall_rows, np.full(len(lines), options.gap_ratio * size + size / 2))
+    )
+    centres = (loose.low + loose.high) / 2
+    boxes = {angle: loose.framed(angle) for angle in np.unique(angles).tolist()}
+    for mine, drawings, reach in searches:
+        if not len(mine) or not len(drawings):
+            continue
+        around = reach[mine][:, None]
+        pairs, unjudged = _around(centres, drawings, low[mine] - around, high[mine] + around, size)
+        doubtful[mine[unjudged]] = True
+        for place, glyph in pairs:
+            line = mine[place]
+            for angle, framed in boxes.items():
+                chosen = angles[line] == angle
+                if chosen.any():
+                    judge(line[chosen], glyph[chosen], framed[glyph[chosen]])
+    found = [
+        replace(line, doubtful=True) if doubt else line
+        for line, doubt in zip(lines, doubtful.tolist(), strict=True)
+    ]
     regions = [
         Region(
             (
@@ -1370,7 +1443,7 @@ def _left_beside(
             ),
             int(strokes[g]),
         )
-        for g in sorted(left)
+        for g in np.flatnonzero(left).tolist()
     ]
     return found, regions
 

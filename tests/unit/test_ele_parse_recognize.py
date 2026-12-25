@@ -452,6 +452,8 @@ def _models_dir(tmp_path: Path, **change: Any) -> Path:
         },
     }
     record.update(change)
+    if record["detector"] is None:  # nothing may lie there that ``models.json`` does not name
+        (directory / "det.onnx").unlink()
     (directory / "models.json").write_text(json.dumps(record))
     return directory
 

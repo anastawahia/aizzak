@@ -455,9 +455,10 @@ def _doubted(read: Read, min_accept: float) -> Read:
     return replace(read, conf=min(read.conf, max(round(min_accept - 0.01, 4), 0.0)))
 
 
-def _either_way(up: Read, down: Read, min_accept: float, margin: float) -> Read:
-    """Of the two readings of a vertical line: the better one, not to be accepted when the other
-    says something else and would be accepted too, or is less than ``margin`` behind."""
+def either_way(up: Read, down: Read, min_accept: float, margin: float) -> Read:
+    """Of the two readings of a vertical line or box (``scan.py`` asks it too): the better one,
+    ``down`` only when it is strictly surer; not to be accepted when the other says something else
+    and would be accepted too, or is less than ``margin`` behind."""
     best, other = (down, up) if down.conf > up.conf else (up, down)
     close = other.conf >= min_accept or best.conf - other.conf < margin
     if close and _text_of(up) != _text_of(down):
@@ -479,7 +480,7 @@ def _transcribe_lines(
     for place, result in zip(upright, down, strict=True):
         flags = table.columns["flags"]
         filled = any(flags[row] & contract.FLAG_FILL for row in found[place].prims)
-        read[place] = _either_way(read[place], result, accept, 0.0 if filled else STROKED_MARGIN)
+        read[place] = either_way(read[place], result, accept, 0.0 if filled else STROKED_MARGIN)
     return [
         _doubted(result, accept) if line.doubtful else result
         for line, result in zip(found, read, strict=True)

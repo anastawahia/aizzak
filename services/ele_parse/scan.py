@@ -10,9 +10,11 @@ imports NumPy, and PyMuPDF where the page is drawn.
   ``THRESHOLD``, the smallest rectangle around each, grown by ``UNCLIP_RATIO``.
 * Two boxes that a tile's edge cut out of one line become one (``merge_cut``). Each box is cut
   out of the picture, turned level, and read by the recogniser as an isolated line is. A box that
-  stands upright is read upwards, and downwards too when that reading is weak.
-* The same text found twice (two boxes that overlap by half and read alike, or one inside the
-  other) is kept once, the surer of the two.
+  stands upright is read upwards and downwards, and judged as a vertical drawn line is
+  (``recognize.either_way``).
+* The same text found twice is kept once (``unique``): of a box inside another that reads a part
+  of its text, the outer one; of other boxes that overlap by half and read alike, or lie one in
+  the other, the surer.
 
 A line's confidence is the recogniser's times ``scan_confidence_factor``: a scan is always below
 an isolated line that was read as surely. Text read from a drawing is returned to the caller and
@@ -402,15 +404,19 @@ def _read(engine: recognize.Engine, gray: Array, rects: Sequence[Rect]) -> list[
 def read_boxes(
     engine: recognize.Engine, gray: Array, rects: Sequence[Rect]
 ) -> list[tuple[Rect, recognize.Read]]:
-    """Each box with what it reads; an upright box that reads weakly upwards is read downwards
-    too, and the surer reading stays."""
-    weak_below = contract.LINE_OPTIONS["min_accept_confidence"][0]
+    """Each box with what it reads; an upright box is always read upwards and downwards, and
+    ``recognize.either_way`` judges the two as it does for a drawn line."""
+    accept = contract.LINE_OPTIONS["min_accept_confidence"][0]
     found = list(zip(rects, _read(engine, gray, rects), strict=True))
-    weak = [i for i, (rect, read) in enumerate(found) if rect.upright and read.conf < weak_below]
-    turned = [found[i][0].turned() for i in weak]
-    for place, rect, read in zip(weak, turned, _read(engine, gray, turned), strict=True):
-        if read.conf > found[place][1].conf:
-            found[place] = (rect, read)
+    upright = [i for i, (rect, _read_up) in enumerate(found) if rect.upright]
+    turned = [found[i][0].turned() for i in upright]
+    for place, rect, down in zip(upright, turned, _read(engine, gray, turned), strict=True):
+        as_drawn, up = found[place]
+        # no margin (``recognize.STROKED_MARGIN``): a scan cannot know whether the text was
+        # filled or stroked, and on made-up pages of both the margin stopped no wrong reading
+        # that the rule without it accepted
+        best = recognize.either_way(up, down, accept, 0.0)
+        found[place] = (rect if down.conf > up.conf else as_drawn, best)
     return found
 
 
@@ -452,26 +458,43 @@ def _alike(text: str) -> str:
 
 
 def unique(found: Sequence[tuple[Array, str, float]]) -> list[int]:
-    """The positions of ``(corners, text, confidence)`` that stay, surest first out: two that
-    overlap by half and read alike are one, and so are two of which one lies in the other."""
+    """The positions of ``(corners, text, confidence)`` that stay. First, a box that lies in
+    another and reads a part of its text goes, however sure it is: a part of an identifier must
+    not replace it. Of the rest, surest first: two that overlap by half and read alike are one,
+    and so are two of which one lies in the other."""
     corners = [item[0] for item in found]
+    texts = [_alike(item[1]) for item in found]
     areas = [_area([(float(x), float(y)) for x, y in c]) for c in corners]
     boxes = np.asarray([[*c.min(axis=0), *c.max(axis=0)] for c in corners]).reshape(-1, 4)
-    kept: list[int] = []
-    for i in sorted(range(len(found)), key=lambda i: (-found[i][2], -areas[i], i)):
-        others = np.asarray(kept, dtype=np.int64)
-        near = others[
+
+    def near(i: int, others: Array) -> list[int]:
+        meets = (
             (boxes[others, 0] < boxes[i, 2])
             & (boxes[others, 2] > boxes[i, 0])
             & (boxes[others, 1] < boxes[i, 3])
             & (boxes[others, 3] > boxes[i, 1])
-        ]
-        for j in near.tolist():
+        )
+        return [int(j) for j in others[meets].tolist()]
+
+    def part_of(i: int, j: int) -> bool:
+        """Whether ``i`` lies in ``j`` and says only what ``j`` says too (of two that say the
+        same, the smaller one, and neither of two of one size)."""
+        if texts[i] not in texts[j] or (texts[i] == texts[j] and areas[i] >= areas[j]):
+            return False
+        return overlap(corners[i], corners[j]) >= _INSIDE * areas[i]
+
+    every = np.arange(len(found))
+    whole = [
+        i for i in range(len(found)) if not any(j != i and part_of(i, j) for j in near(i, every))
+    ]
+    kept: list[int] = []
+    for i in sorted(whole, key=lambda i: (-found[i][2], -areas[i], i)):
+        for j in near(i, np.asarray(kept, dtype=np.int64)):
             shared = overlap(corners[i], corners[j])
             if shared >= _INSIDE * min(areas[i], areas[j]):
                 break
             joined = areas[i] + areas[j] - shared
-            if shared >= _SAME_IOU * joined and _alike(found[i][1]) == _alike(found[j][1]):
+            if shared >= _SAME_IOU * joined and texts[i] == texts[j]:
                 break
         else:
             kept.append(i)
