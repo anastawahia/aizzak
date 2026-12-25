@@ -708,6 +708,12 @@ def test_cr_c_12_the_run_goes_on_past_a_hung_container(tmp_path: Path, operation
     old = report["candidates"][0]
     assert seen == [operation] and report["dataset"]["pages"] == 2
     assert report["render_hung"] == (operation == "render")
+    # CR-C-16: without every render the time is unknown, and no candidate is taken
+    assert (old["t500_minutes"] is None) == (operation == "render")
+    assert (old["t500_over_25_minutes"] is None) == (operation == "render")
+    if operation == "render":
+        assert report["verdict"]["chosen"] is None
+        assert "never ended" in report["verdict"]["refused"]
     assert report["copies_unchecked_pages"] == (operation == "copy")
     assert old["hung_containers"] == (operation in ("page", "scan_title"))
     assert (old["two_at_once_s"] is None) == (operation == "pair")

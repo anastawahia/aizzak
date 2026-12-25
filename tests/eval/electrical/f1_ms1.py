@@ -746,9 +746,11 @@ def judge(
     memory_mib: int = MAX_CHILD_MIB,
     *,
     unchecked: int = 0,
+    render_hung: int = 0,
 ) -> dict[str, Any]:
     """The thresholds of F1-MS-1 over the candidates' chosen routes, and the one to take. With
-    ``unchecked`` pages, not looked at for copies, none is taken, and the verdict says why."""
+    ``unchecked`` pages, not looked at for copies, or ``render_hung`` pages whose render never
+    ended, none is taken, and the verdict says why."""
     baseline = [r for r in results if r["generation"] == BASELINE_GENERATION]
     best_old = max(baseline, key=lambda r: (r["exact"], -r["wrong"]), default=None)
     rows: dict[str, dict[str, bool]] = {}
@@ -765,7 +767,15 @@ def judge(
             "memory_within_limit": r["peak_mib"] <= memory_mib,
             "every_page_read": r["failed"] == 0,
         }
-    fit = [r for r in results if not unchecked and all(rows[r["name"]].values())]
+    refused: list[str] = []
+    if unchecked:
+        refused.append(
+            f"gate condition (1) is unproven: the copy check of {unchecked} page(s) could not "
+            "be carried out"
+        )
+    if render_hung:
+        refused.append(f"the time is unknown: the render of {render_hung} page(s) never ended")
+    fit = [r for r in results if not refused and all(rows[r["name"]].values())]
     chosen = None
     if fit:
         top = max(fit, key=lambda r: (r["exact_rate"], -r["wrong"]))
@@ -776,11 +786,8 @@ def judge(
         ]
         chosen = min(close, key=lambda r: (r["model_bytes"], r["mean_page_s"], r["name"]))["name"]
     verdict: dict[str, Any] = {"thresholds": rows, "chosen": chosen}
-    if unchecked:
-        verdict["refused"] = (
-            f"gate condition (1) is unproven: the copy check of {unchecked} page(s) could not "
-            "be carried out"
-        )
+    if refused:
+        verdict["refused"] = "; ".join(refused)
     return verdict
 
 
@@ -916,8 +923,9 @@ def measure(
                 "max_primitives_of_a_page": main_tally.primitives,
                 "unattributed": dict(sorted(main_tally.unattributed.items())),
                 "two_at_once_s": round(batch.seconds, 4) if batch.ok else None,
-                "t500_minutes": round(minutes, 2),
-                "t500_over_25_minutes": minutes > MAX_PROJECT_MIN,
+                # a mean without the pages that never ended would be no time of this set
+                "t500_minutes": None if render_hung else round(minutes, 2),
+                "t500_over_25_minutes": None if render_hung else minutes > MAX_PROJECT_MIN,
             }
         )
     verdict = judge(
@@ -933,6 +941,7 @@ def measure(
             for r in results
         ],
         unchecked=bench.unchecked,
+        render_hung=render_hung,
     )
     return {
         "tool": "f1_ms1",
