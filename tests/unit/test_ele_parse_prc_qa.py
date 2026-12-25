@@ -61,6 +61,23 @@ _STATS_KEYS_2_2_0 = {
 }
 
 
+_LINE_KEYS_2_2_0 = {
+    "angle",
+    "box",
+    "chars",
+    "conf",
+    "height",
+    "i",
+    "method",
+    "prims",
+    "quad",
+    "reading",
+    "source",
+    "spans",
+    "text",
+}
+
+
 def test_ac_c6_without_recognition_the_page_keeps_the_shape_of_2_2_0(tmp_path: Path) -> None:
     def draw(page: Any) -> None:
         page.insert_text((300, 300), "-K1 native", fontsize=9)
@@ -74,6 +91,8 @@ def test_ac_c6_without_recognition_the_page_keeps_the_shape_of_2_2_0(tmp_path: P
     assert set(page) == _PAGE_KEYS_2_2_0
     assert set(page["stats"]) == _STATS_KEYS_2_2_0
     assert [line["source"] for line in page["lines"]] == ["native"]
+    # ``doubtful`` belongs to the lines that the recogniser reads, and to them alone
+    assert [set(line) for line in page["lines"]] == [_LINE_KEYS_2_2_0]
     assert (page["bubbles"], page["uncovered"]) == ([], [])
     assert (page["stats"]["recognize_ms"], page["stats"]["covered_strokes"]) == (0, 0.0)
     column = _line_column(bundle)
@@ -203,3 +222,73 @@ def _tall_down(page: Any, origin: tuple[float, float], text: str, height: float)
                 shape.draw_line(a, b)
         shape.finish(closePath=False, width=0.4)
         shape.commit()
+
+
+# ------------------------------------------------------------------ QA round 2: QA-C-6, QA-C-7
+def _filled(
+    text: str, size: float, font: str, angle: int, cell_gap: float | None = None
+) -> tuple[primitives.Table, set[int], set[int]]:
+    """``text`` as filled outlines, alone or in a table cell of four separate stroked borders
+    ``cell_gap`` points away: the table, the rows of the text and the rows of the borders."""
+    with pymupdf.open() as source:
+        page = source.new_page(width=300, height=300)
+        x, y = (100.3, 100.1) if angle == 0 else (100.3, 220.1)
+        page.insert_text((x, y), text, fontsize=size, fontname=font, rotate=angle)
+        if cell_gap is not None:
+            right = x + pymupdf.get_text_length(text, fontname=font, fontsize=size) + cell_gap
+            left, top, bottom = x - cell_gap, y - 0.73 * size - cell_gap, y + cell_gap
+            corners = [(left, top), (right, top), (right, bottom), (left, bottom), (left, top)]
+            for a, b in pairwise(corners):
+                page.draw_line(a, b, width=0.5)
+        svg = page.get_svg_image(text_as_path=True)
+    with pymupdf.open(stream=svg.encode(), filetype="svg") as as_svg:
+        data = as_svg.convert_to_pdf()
+    with pymupdf.open(stream=data, filetype="pdf") as document:
+        table, _member = primitives.build(document, document[0], primitives.ExtractBudget())
+    kinds, flags = table.columns["kind"], table.columns["flags"]
+    rows = {row for row in range(table.count) if kinds[row] != contract.KIND_CLOSED}
+    inked = {row for row in rows if flags[row] & contract.FLAG_FILL}
+    return table, inked, rows - inked
+
+
+@pytest.mark.xfail(strict=True, reason="QA-C-6: a turned identifier falls into accepted pieces")
+@pytest.mark.parametrize(
+    ("text", "size", "font"),
+    [
+        ("W3-BN", 8, "cobo"),
+        ("-QF12", 9, "cobo"),
+        ("-W0408", 9, "tibo"),
+        ("=F4+A2", 10, "tiro"),
+        ("-M12:PE", 11, "cobo"),
+    ],
+)
+def test_qa_c6_a_turned_filled_identifier_is_whole_or_not_accepted(
+    text: str, size: float, font: str
+) -> None:
+    table, inked, _borders = _filled(text, size, font, 90)
+    parts = [
+        (line.angle, len(line.prims))
+        for line in _isolated(table)
+        if not line.doubtful and not inked <= set(line.prims)
+    ]
+    assert parts == []
+
+
+@pytest.mark.xfail(strict=True, reason="QA-C-6: the leading dash is left out of an accepted line")
+def test_qa_c6_the_leading_dash_of_a_level_identifier_is_kept() -> None:
+    table, inked, _borders = _filled("-F10", 8, "cobo", 0)
+    assert all(line.doubtful or inked <= set(line.prims) for line in _isolated(table))
+
+
+@pytest.mark.xfail(strict=True, reason="QA-C-7: the borders of a table cell join the text")
+@pytest.mark.parametrize(
+    ("text", "size", "gap"), [("-C47", 13, 1.2), ("-S1.4", 9, 2.0), ("24V", 13, 2.0)]
+)
+def test_qa_c7_the_borders_of_a_cell_stay_out_of_an_accepted_line(
+    text: str, size: float, gap: float
+) -> None:
+    table, inked, borders = _filled(text, size, "helv", 0, cell_gap=gap)
+    assert inked and borders
+    assert [
+        line.box for line in _isolated(table) if not line.doubtful and set(line.prims) & borders
+    ] == []
