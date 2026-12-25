@@ -617,9 +617,9 @@ def region_id(file_id: str, page: int, kind: str, index: int) -> str: ...
 
 | المجموعة | الحقل: الافتراضي (المدى) | مصدر الافتراضي |
 |---|---|---|
-| `text_recovery` | `max_stroke_pt` 12 (2..40) | `characterization.md` §4: ≥ 98.5٪ من المقاطع ≤ 12 pt |
+| `text_recovery` | `max_stroke_pt` 18 (2..40؛ كان 12 قبل 0.7) | `characterization.md` §4: ≥ 98.5٪ من المقاطع ≤ 12 pt |
 | | `line_height_min` 5، `line_height_max` 16 (2..60) | `p1-fix-path.md` §2: نص المورد الأول 8..10 pt؛ والهامش تخمين |
-| | `glyph_join_pt` 0.6 (0.05..3)، `glyph_min_pt` 0.8، `glyph_max_pt` 14 | تخمين يُضبط على مجموعة الضبط في `G2` |
+| | `glyph_join_pt` 0.6 (0.05..3)، `glyph_min_pt` 0.8، `glyph_max_pt` 24 (كان 14 قبل 0.7) | تخمين يُضبط على مجموعة الضبط في `G2` |
 | | `gap_ratio` 0.9، `overlap_ratio` 0.6، `word_gap_ratio` 0.45، `column_gap_ratio` 2.2 (0.05..10) | كذلك |
 | | `angles` `[0, 90]` (0، 90، 180، 270) | `p1-fix-path.md` §2 |
 | | `uncovered_min_strokes` 12 (1..1000) | تخمين |
