@@ -11,6 +11,7 @@ from collections.abc import Callable
 from itertools import pairwise
 from typing import Any, Final
 
+import numpy as np
 import pymupdf
 import pytest
 from services.ele_parse import lines, primitives, sandbox
@@ -536,10 +537,14 @@ def test_only_a_line_of_the_same_angle_takes_a_contained_one() -> None:
     turned = line(90, (50.0, 12.0, 55.0, 18.0), 2)
     across = line(0, (85.0, 12.0, 95.0, 18.0), 4)  # reaches past the holder
     far = line(0, (400.0, 12.0, 405.0, 18.0), 5)
-    merged = lines._merge_contained([holder, inside, turned, across, far], 16.0)
+    one_path = np.zeros(6, dtype=np.int64)
+    merged = lines._merge_contained([holder, inside, turned, across, far], 16.0, one_path)
     assert [(m.angle, m.box, m.prims) for m in merged] == [
         (0, holder.box, (1, 3)),
         (90, turned.box, (2,)),
         (0, across.box, (4,)),
         (0, far.box, (5,)),
     ]
+    # of another path, what stands in the holder is a line of its own (a number in a symbol)
+    other_path = np.arange(6)
+    assert len(lines._merge_contained([holder, inside], 16.0, other_path)) == 2

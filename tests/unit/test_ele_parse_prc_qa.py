@@ -251,7 +251,6 @@ def _filled(
     return table, inked, rows - inked
 
 
-@pytest.mark.xfail(strict=True, reason="QA-C-6: a turned identifier falls into accepted pieces")
 @pytest.mark.parametrize(
     ("text", "size", "font"),
     [
@@ -274,13 +273,11 @@ def test_qa_c6_a_turned_filled_identifier_is_whole_or_not_accepted(
     assert parts == []
 
 
-@pytest.mark.xfail(strict=True, reason="QA-C-6: the leading dash is left out of an accepted line")
 def test_qa_c6_the_leading_dash_of_a_level_identifier_is_kept() -> None:
     table, inked, _borders = _filled("-F10", 8, "cobo", 0)
     assert all(line.doubtful or inked <= set(line.prims) for line in _isolated(table))
 
 
-@pytest.mark.xfail(strict=True, reason="QA-C-7: the borders of a table cell join the text")
 @pytest.mark.parametrize(
     ("text", "size", "gap"), [("-C47", 13, 1.2), ("-S1.4", 9, 2.0), ("24V", 13, 2.0)]
 )

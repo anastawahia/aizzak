@@ -172,7 +172,9 @@ def test_a_drawing_that_is_no_letter_leaves_the_line_accepted(drawing: str) -> N
             for x in (38, 61):
                 page.draw_line((x, 40), (x, 160))
         elif drawing == "stroked symbol":  # a resistor: 21 by 8 points
-            page.draw_polyline([(61 + 3 * i, 100 if i % 2 else 92) for i in range(8)])
+            # 1.8 pt clear of the label: from 61 pt it reached into the "2", which was then
+            # lost to it while the "K1" left over was accepted
+            page.draw_polyline([(63 + 3 * i, 100 if i % 2 else 92) for i in range(8)])
         else:
             page.draw_line((50, 103), (50, 113))
 
