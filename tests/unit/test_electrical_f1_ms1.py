@@ -770,3 +770,47 @@ def test_s_33_only_an_empty_or_own_work_directory_is_deleted_in(tmp_path: Path) 
     (tmp_path / "file").write_text("x")
     with pytest.raises(f1_ms1.F1Error, match="not a directory"):
         f1_ms1.take_work(tmp_path / "file")
+
+
+# ------------------------------------------------------------- round 2: a doubtful line, a proof
+def test_a_doubtful_line_is_not_accepted_and_is_counted_beside() -> None:
+    found = [
+        recovery.Line("-K5", confidence=0.99, doubtful=True),  # right, and held back
+        recovery.Line("-K6", confidence=0.99, doubtful=True),  # wrong, and held back
+        recovery.Line("-K5 -K9", confidence=0.99, doubtful=True),  # one wrong makes it wrong
+        recovery.Line("PUMPHOUSE", confidence=0.99, doubtful=True),  # no identifier: neither
+        recovery.Line("-K7", confidence=0.79),
+    ]
+    page = _score(["-K5", "-K7"], found)
+    assert (page.exact, page.exact_any, page.accepted, page.wrong) == (1, 2, 1, 0)
+    said = recovery.summary([page, page])
+    assert said["doubtful"] == {"lines": 8, "right": 2, "wrong": 4}
+    assert (said["exact"], said["wrong"]) == (2, 0)
+
+
+def test_a_doubtful_line_of_the_service_keeps_its_flag_in_the_tool() -> None:
+    lines = [
+        {"text": "-K5", "box": [0, 0, 9, 9], "conf": 0.632, "method": "scan", "doubtful": True},
+        {"text": "-K7", "box": [0, 0, 9, 9], "conf": 0.79, "method": "isolated_line",
+         "doubtful": False},
+        {"text": "-Q1", "box": [0, 0, 9, 9], "conf": 1.0, "method": "vector_text"},  # no such key
+    ]  # fmt: skip
+    assert [line.doubtful for line in f1_ms1._found(lines, 0.8)] == [True, False, False]
+
+
+def test_an_unchecked_copy_takes_every_candidate_out(tmp_path: Path) -> None:
+    assert f1_ms1.judge([_result("v4", 4)], unchecked=0)["chosen"] == "v4"
+    refused = f1_ms1.judge([_result("v4", 4)], unchecked=2)
+    assert refused["chosen"] is None and "condition (1)" in refused["refused"]
+    seen: list[str] = []
+
+    def change(said: str, _job: f1_ms1.Job, measured: f1_ms1.Measured) -> f1_ms1.Measured:
+        if said != "copy" or seen:
+            return measured
+        seen.append(said)
+        return f1_ms1.Measured((124,), 900.0, 0.0, hung=True)
+
+    report = _measure(tmp_path, _changed(_Fake(), change), threads=(2,))
+    assert all(all(rows.values()) for rows in report["verdict"]["thresholds"].values())
+    assert report["verdict"]["chosen"] is None
+    assert "copy check of 1 page" in report["verdict"]["refused"]

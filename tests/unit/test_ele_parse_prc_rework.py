@@ -188,7 +188,7 @@ def test_a_doubtful_line_is_read_and_not_accepted(tmp_path: Path) -> None:
     engine, _session = _engine(_says("K12"))
     page, _bundle = _page(_request(_pdf(tmp_path, draw)), engine)
     (line,) = page["lines"]
-    assert (line["text"], line["conf"]) == ("K12", 0.79)
+    assert (line["text"], line["conf"], line["doubtful"]) == ("K12", 0.79, True)
     assert any(entry["why"] == "no_line" for entry in page["uncovered"])
 
 
@@ -209,7 +209,7 @@ def test_two_sure_readings_of_a_vertical_line_that_differ_are_not_accepted(
     engine, _session = _engine(lambda n: _says(*(up if n == 0 else down))(n))
     page, _bundle = _page(_request(pdf), engine)
     (line,) = page["lines"]
-    assert (line["text"], line["conf"]) == (kept, conf)
+    assert (line["text"], line["conf"], line["doubtful"]) == (kept, conf, conf == 0.79)
 
 
 def test_a_close_second_reading_does_not_doubt_filled_text(tmp_path: Path) -> None:
@@ -222,3 +222,15 @@ def test_a_close_second_reading_does_not_doubt_filled_text(tmp_path: Path) -> No
     engine, _session = _engine(lambda n: _says(*(("53", 0.99) if n == 0 else ("E5", 0.78)))(n))
     page, _bundle = _page(_request(_pdf(tmp_path, draw)), engine)
     assert [(line["text"], line["conf"]) for line in page["lines"]] == [("53", 0.99)]
+    assert page["lines"][0]["doubtful"] is False
+
+
+def test_a_native_text_line_has_no_doubtful_key(tmp_path: Path) -> None:
+    def draw(page: Any) -> None:
+        page.insert_text((300, 100), "TERMINAL -X1", fontsize=10)
+        _strokes(page, 40, 100, "K12", 12, 0)
+
+    engine, _session = _engine(_says("K12"))
+    page, _bundle = _page(_request(_pdf(tmp_path, draw)), engine)
+    said = {line["method"]: line.get("doubtful", "no key") for line in page["lines"]}
+    assert said == {"isolated_line": False, "vector_text": "no key"}

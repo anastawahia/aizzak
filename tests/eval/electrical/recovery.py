@@ -12,6 +12,10 @@ pins it on made-up text. ``f1_ms1.py`` feeds it.
   said beside it and judges nothing.
 * **Wrong forms**: among the identifiers accepted automatically (a valid shape, from a line the
   recogniser was sure enough of), the share that is not in the page's truth.
+* A line the service says is ``doubtful`` is never accepted, whatever its confidence: it counts
+  in neither of the two. ``doubtful`` says how many such lines there were, and of those that held
+  an identifier how many were **right** (every one in the page's truth) or **wrong**: what the
+  rules that doubt cost, and what they stopped.
 * **Character accuracy**: over the lines of which the truth has the text, one minus the edit
   distance over the truth's length, after NFKC and collapsed blanks. A truth line that no found
   line overlaps is wholly wrong.
@@ -49,6 +53,7 @@ class Line:
     box: Box | None = None
     confidence: float = 1.0
     method: str = "isolated_line"
+    doubtful: bool = False
 
 
 def identifiers(parser: IdentifierParser, text: str) -> list[tuple[Identifier, bool]]:
@@ -101,8 +106,21 @@ class PageScore:
     characters: int = 0
     edits: int = 0
     exact_any: int = 0  # found however weakly it was read
+    doubtful: int = 0  # lines, and of them those whose identifiers were all right, or not
+    doubtful_right: int = 0
+    doubtful_wrong: int = 0
     # by kind and by convention: (truth, exact, accepted, wrong)
     cells: Mapping[tuple[str, str], tuple[int, int, int, int]] | None = None
+
+
+def _doubted(
+    parser: IdentifierParser, wanted: set[Identifier], found: Sequence[Line]
+) -> tuple[int, int, int]:
+    """``(lines, right, wrong)`` of the doubtful lines of ``found``; one that holds no identifier
+    is neither."""
+    lines = [identifiers(parser, line.text) for line in found if line.doubtful]
+    held = [all(i in wanted for i, _valid in line) for line in lines if line]
+    return len(lines), held.count(True), held.count(False)
 
 
 def score_page(
@@ -117,10 +135,11 @@ def score_page(
     read: set[Identifier] = set()
     sure: set[Identifier] = set()  # read with the confidence that counts
     accepted: set[Identifier] = set()
+    doubted = _doubted(parser, wanted, found)
     for line in found:
         for identifier, valid in identifiers(parser, line.text):
             read.add(identifier)
-            if line.confidence >= accepted_confidence:
+            if not line.doubtful and line.confidence >= accepted_confidence:
                 sure.add(identifier)
                 if valid:
                     accepted.add(identifier)
@@ -145,6 +164,9 @@ def score_page(
         truth=len(wanted),
         exact=len(wanted & sure),
         exact_any=len(wanted & read),
+        doubtful=doubted[0],
+        doubtful_right=doubted[1],
+        doubtful_wrong=doubted[2],
         accepted=len(accepted),
         wrong=len(wrong),
         characters=characters,
@@ -161,9 +183,12 @@ def summary(pages: Iterable[PageScore]) -> dict[str, object]:
     """The counts added up, the three rates (``None``: not measured) and the breakdown."""
     totals = [0, 0, 0, 0, 0, 0]
     exact_any = 0
+    doubted = [0, 0, 0]
     cells: dict[tuple[str, str], list[int]] = {}
     for page in pages:
         exact_any += page.exact_any
+        for i, value in enumerate((page.doubtful, page.doubtful_right, page.doubtful_wrong)):
+            doubted[i] += value
         for i, value in enumerate(
             (page.truth, page.exact, page.accepted, page.wrong, page.characters, page.edits)
         ):
@@ -188,6 +213,7 @@ def summary(pages: Iterable[PageScore]) -> dict[str, object]:
         "exact": exact,
         "exact_rate": _share(exact, truth),
         "exact_without_threshold": exact_any,
+        "doubtful": dict(zip(("lines", "right", "wrong"), doubted, strict=True)),
         "accepted": accepted,
         "wrong": wrong,
         "wrong_rate": _share(wrong, accepted),

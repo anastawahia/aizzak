@@ -14,7 +14,8 @@ each alone (the F routes). Route V2 (voting) is not measured: nothing of it is b
 (INC2-D-19). The corrections of FR-ID-18 are not built either.
 
 * **The verdict** reads one thread count (``scored_at_threads``) and, of it, only the operations
-  of the candidate's chosen route. The rest is reported and judges nothing.
+  of the candidate's chosen route. The rest is reported and judges nothing. It takes no candidate
+  when the copy check of any page could not be carried out: gate condition (1) is then unproven.
 * **Seconds** are the same for every operation: the whole command in the container, by the clock
   of its parent. It includes the start of the command and of its children, which the running
   service pays only in part, so it is not an underestimate.
@@ -515,6 +516,7 @@ def _found(lines: Sequence[Mapping[str, Any]], factor: float = 1.0) -> list[reco
             (line["box"][0], line["box"][1], line["box"][2], line["box"][3]),
             float(line["conf"]) / (factor if line["method"] == "scan" else 1.0),
             str(line["method"]),
+            bool(line.get("doubtful", False)),  # a native text line has no such key
         )
         for line in lines
     ]
@@ -739,8 +741,14 @@ def take_work(work: Path) -> None:
     (work / _MARKER).touch()
 
 
-def judge(results: Sequence[Mapping[str, Any]], memory_mib: int = MAX_CHILD_MIB) -> dict[str, Any]:
-    """The thresholds of F1-MS-1 over the candidates' chosen routes, and the one to take."""
+def judge(
+    results: Sequence[Mapping[str, Any]],
+    memory_mib: int = MAX_CHILD_MIB,
+    *,
+    unchecked: int = 0,
+) -> dict[str, Any]:
+    """The thresholds of F1-MS-1 over the candidates' chosen routes, and the one to take. With
+    ``unchecked`` pages, not looked at for copies, none is taken, and the verdict says why."""
     baseline = [r for r in results if r["generation"] == BASELINE_GENERATION]
     best_old = max(baseline, key=lambda r: (r["exact"], -r["wrong"]), default=None)
     rows: dict[str, dict[str, bool]] = {}
@@ -757,7 +765,7 @@ def judge(results: Sequence[Mapping[str, Any]], memory_mib: int = MAX_CHILD_MIB)
             "memory_within_limit": r["peak_mib"] <= memory_mib,
             "every_page_read": r["failed"] == 0,
         }
-    fit = [r for r in results if all(rows[r["name"]].values())]
+    fit = [r for r in results if not unchecked and all(rows[r["name"]].values())]
     chosen = None
     if fit:
         top = max(fit, key=lambda r: (r["exact_rate"], -r["wrong"]))
@@ -767,7 +775,13 @@ def judge(results: Sequence[Mapping[str, Any]], memory_mib: int = MAX_CHILD_MIB)
             if r["exact_rate"] >= top["exact_rate"] - CLOSE and r["wrong"] <= top["wrong"]
         ]
         chosen = min(close, key=lambda r: (r["model_bytes"], r["mean_page_s"], r["name"]))["name"]
-    return {"thresholds": rows, "chosen": chosen}
+    verdict: dict[str, Any] = {"thresholds": rows, "chosen": chosen}
+    if unchecked:
+        verdict["refused"] = (
+            f"gate condition (1) is unproven: the copy check of {unchecked} page(s) could not "
+            "be carried out"
+        )
+    return verdict
 
 
 def check_held_out(
@@ -917,7 +931,8 @@ def measure(
                 "failed": r["failed_judged"],
             }
             for r in results
-        ]
+        ],
+        unchecked=bench.unchecked,
     )
     return {
         "tool": "f1_ms1",

@@ -154,7 +154,8 @@ def test_ac_c5_a_line_read_carries_box_characters_alternative_and_marks(tmp_path
     page, bundle = _page(_request(_pdf(tmp_path, draw)), engine)
     native, drawn = page["lines"]
     assert (native["i"], native["source"], native["prims"]) == (0, "native", [])
-    assert set(drawn) == set(native)  # one shape for both kinds of line
+    assert set(drawn) == set(native) | {"doubtful"}  # one shape, and the doubt of a line read
+    assert drawn["doubtful"] is False
     assert (drawn["i"], drawn["source"], drawn["method"]) == (1, "ocr", "isolated_line")
     assert (drawn["text"], drawn["angle"], drawn["reading"], drawn["spans"]) == (
         "X12EK",

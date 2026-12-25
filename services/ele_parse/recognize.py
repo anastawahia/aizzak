@@ -16,6 +16,10 @@ nothing but the models directory, and PyMuPDF is imported where a picture is dra
   (``inc-2/pr-c/design.md`` 3.11), and so do two close readings of stroked text
   (``STROKED_MARGIN``).
 * A line with a drawing of a character's size left at an end stays below it too.
+* Every line read here says ``doubtful``: true when one of these two rules held it back. Its
+  confidence is only lowered below the acceptance of its primitives, which a reader with a lower
+  threshold of its own would still pass, so the doubt is said in so many words. A native text
+  line has no such key.
 
 Text read from a drawing is returned to the caller and goes nowhere else: nothing here logs.
 """
@@ -385,6 +389,7 @@ class Read:
     angle: int
     chars: list[dict[str, Any]]
     conf: float
+    doubtful: bool = False  # the safety net or the direction rule held it back
 
 
 def assemble(pieces: list[Piece], read: list[list[Char]], angle: int, length: float) -> Read:
@@ -451,8 +456,9 @@ def _text_of(read: Read) -> str:
 
 
 def _doubted(read: Read, min_accept: float) -> Read:
-    """The reading with a confidence that does not accept it."""
-    return replace(read, conf=min(read.conf, max(round(min_accept - 0.01, 4), 0.0)))
+    """The reading marked, with a confidence that does not accept it."""
+    held = min(read.conf, max(round(min_accept - 0.01, 4), 0.0))
+    return replace(read, conf=held, doubtful=True)
 
 
 def either_way(up: Read, down: Read, min_accept: float, margin: float) -> Read:
@@ -523,6 +529,7 @@ def _line_json(
         "angle": float(read.angle),
         "height": round(line.height, 2),
         "conf": read.conf,
+        "doubtful": read.doubtful,
         "chars": chars,
         "spans": [],
         "prims": runs(line.prims),

@@ -370,6 +370,8 @@ def test_cr_c_1_an_upright_box_is_judged_as_a_vertical_line_is(
     line, pictures = _upright_line(up, down)
     assert (line["text"], line["reading"], pictures) == (text, reading, 2)
     assert line["conf"] == pytest.approx(confidence * 0.8)
+    # the two claims are the doubted ones
+    assert line["doubtful"] is (up[0] != down[0] and confidence == 0.79)
 
 
 def test_cr_c_1_the_scan_and_the_drawn_lines_share_one_rule(

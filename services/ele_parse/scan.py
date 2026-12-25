@@ -17,7 +17,8 @@ imports NumPy, and PyMuPDF where the page is drawn.
   the other, the surer.
 
 A line's confidence is the recogniser's times ``scan_confidence_factor``: a scan is always below
-an isolated line that was read as surely. Text read from a drawing is returned to the caller and
+an isolated line that was read as surely. ``doubtful`` is true on a line the direction rule held
+back (``recognize.either_way``). Text read from a drawing is returned to the caller and
 goes nowhere else: nothing here logs.
 """
 
@@ -603,6 +604,7 @@ def _line_json(
         "angle": angle,
         "height": round(rect.height / SCALE, 2),
         "conf": confidence,
+        "doubtful": read.doubtful,
         "chars": read.chars,
         "spans": [],
         "prims": [],
