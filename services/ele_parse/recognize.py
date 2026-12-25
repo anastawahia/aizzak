@@ -11,10 +11,11 @@ nothing but the models directory, and PyMuPDF is imported where a picture is dra
 * Batches of like widths, padded to a multiple of ``WIDTH_STEP``. CTC is decoded greedily: a
   character's confidence is its highest probability over its steps, its alternative the best
   other character at that step.
-* A vertical line is read upwards first, and downwards too when that reading is below
-  ``min_accept_confidence`` (``inc-2/pr-c/design.md`` 3.9); the better one stays.
-* A line with a drawing of a character's size left at an end stays below
-  ``min_accept_confidence`` (``design.md`` 3.11).
+* A vertical line is always read upwards and downwards; the better reading stays. Two different
+  texts that would both be accepted leave it below ``min_accept_confidence``
+  (``inc-2/pr-c/design.md`` 3.11), and so do two close readings of stroked text
+  (``STROKED_MARGIN``).
+* A line with a drawing of a character's size left at an end stays below it too.
 
 Text read from a drawing is returned to the caller and goes nowhere else: nothing here logs.
 """
@@ -47,6 +48,10 @@ BATCH_PIXELS: Final = 10_240  # the padded widths of one batch added up
 MAX_LINE_PRIMS: Final = 4_000
 MAX_TEXT_CHARS: Final = 4_096
 UNCOVERED_MAX: Final = lines.MAX_UNCOVERED
+# Stroked text only (no filled outline): the two readings of a vertical line also count as equal
+# claims when their confidences are closer than this. A single-stroke "E5" read upwards is "53"
+# at 0.99 while the true reading scores 0.78, under the accept threshold
+STROKED_MARGIN: Final = 0.22
 _OUTPUT_AXES: Final = 3  # pictures, steps, classes
 _HUNDREDTHS: Final = 100.0
 _BLANK: Final = 0
@@ -441,9 +446,23 @@ def _read_at(
     return results
 
 
+def _text_of(read: Read) -> str:
+    return "".join(char["c"] for char in read.chars)
+
+
 def _doubted(read: Read, min_accept: float) -> Read:
     """The reading with a confidence that does not accept it."""
     return replace(read, conf=min(read.conf, max(round(min_accept - 0.01, 4), 0.0)))
+
+
+def _either_way(up: Read, down: Read, min_accept: float, margin: float) -> Read:
+    """Of the two readings of a vertical line: the better one, not to be accepted when the other
+    says something else and would be accepted too, or is less than ``margin`` behind."""
+    best, other = (down, up) if down.conf > up.conf else (up, down)
+    close = other.conf >= min_accept or best.conf - other.conf < margin
+    if close and _text_of(up) != _text_of(down):
+        return _doubted(best, min_accept)
+    return best
 
 
 def _transcribe_lines(
@@ -451,20 +470,18 @@ def _transcribe_lines(
 ) -> list[Read]:
     pymupdf = importlib.import_module("pymupdf")
     ratio = options.lines.word_gap_ratio
+    accept = options.min_accept_confidence
     with pymupdf.open() as document:
         first = [(line, 90 if line.angle in _VERTICAL else line.angle) for line in found]
         read = _read_at(document, table, engine, first, ratio)
-        weak = [
-            i
-            for i, (line, result) in enumerate(zip(found, read, strict=True))
-            if line.angle in _VERTICAL and result.conf < options.min_accept_confidence
-        ]
-        down = _read_at(document, table, engine, [(found[i], 270) for i in weak], ratio)
-    for place, result in zip(weak, down, strict=True):
-        if result.conf > read[place].conf:
-            read[place] = result
+        upright = [i for i, line in enumerate(found) if line.angle in _VERTICAL]
+        down = _read_at(document, table, engine, [(found[i], 270) for i in upright], ratio)
+    for place, result in zip(upright, down, strict=True):
+        flags = table.columns["flags"]
+        filled = any(flags[row] & contract.FLAG_FILL for row in found[place].prims)
+        read[place] = _either_way(read[place], result, accept, 0.0 if filled else STROKED_MARGIN)
     return [
-        _doubted(result, options.min_accept_confidence) if line.doubtful else result
+        _doubted(result, accept) if line.doubtful else result
         for line, result in zip(found, read, strict=True)
     ]
 

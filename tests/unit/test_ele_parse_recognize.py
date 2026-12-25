@@ -209,25 +209,23 @@ def test_ac_c5_a_line_that_reads_as_nothing_is_no_line_but_is_not_covered(tmp_pa
 
 
 @pytest.mark.parametrize(
-    ("up", "down", "reading", "angle", "asked"),
+    ("up", "down", "reading", "angle"),
     [
-        (0.95, 0.99, "up", 90.0, 1),  # sure enough upwards: never read downwards
-        (0.55, 0.90, "down", 270.0, 2),
-        # design 3.9: below min_accept_confidence, not min_line_confidence (0.76 was seen for a
-        # downward line read upside down)
-        (0.76, 0.99, "down", 270.0, 2),
-        (0.80, 0.99, "up", 90.0, 1),
-        (0.58, 0.52, "up", 90.0, 2),  # both weak: the surer one
+        (0.99, 0.95, "up", 90.0),
+        (0.95, 0.99, "down", 270.0),  # read both ways however sure upwards is
+        (0.55, 0.90, "down", 270.0),
+        (0.58, 0.52, "up", 90.0),  # both weak: the surer one
     ],
 )
-def test_ac_c5_a_vertical_line_is_read_upwards_first(
-    tmp_path: Path, up: float, down: float, reading: str, angle: float, asked: int
+def test_ac_c5_a_vertical_line_is_read_both_ways_and_the_surer_stays(
+    tmp_path: Path, up: float, down: float, reading: str, angle: float
 ) -> None:
     pdf = _pdf(tmp_path, lambda page: _text(page, (200, 300), "A1K52", 90))
     engine, session = _engine(lambda n: [("A", up if n == 0 else down)])
     page, _bundle = _page(_request(pdf), engine)
     (line,) = page["lines"]
-    assert (line["reading"], line["angle"], session.pictures) == (reading, angle, asked)
+    assert (line["reading"], line["angle"], session.pictures) == (reading, angle, 2)
+    assert line["conf"] == max(up, down)
     x0, y0, x1, y1 = line["box"]
     if angle == 90.0:  # the text's top left is the box's bottom left
         assert line["quad"] == [x0, y1, x0, y0, x1, y0, x1, y1]

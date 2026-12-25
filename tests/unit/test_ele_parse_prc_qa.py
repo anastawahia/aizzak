@@ -4,8 +4,8 @@ Two kinds of test:
 
 * AC-C-6: without ``recognize`` the page is shaped as 2.2.0 shaped it, over every kind of
   primitive (nothing else failed when a key was added or a primitive was marked as text).
-* QA-C-1 to QA-C-4: text that came out wrong, fixed in the first rework round
-  (``inc-2/pr-c/design.md`` 3.11). They need no model. QA-C-5 is still open.
+* QA-C-1 to QA-C-5: text that came out wrong, fixed in the first rework round
+  (``inc-2/pr-c/design.md`` 3.11). The first four need no model.
 """
 
 from __future__ import annotations
@@ -180,7 +180,6 @@ def test_qa_c4_single_strokes_14_points_high_are_whole_or_absent() -> None:
 # ------------------------------------------------------------------ live_ocr: the real engine
 @pytest.mark.live_ocr
 @_NEEDS_OCR
-@pytest.mark.xfail(strict=True, reason="QA-C-5: text that reads downwards is accepted upside down")
 @pytest.mark.parametrize("text", ["X7", "E5"])
 def test_qa_c5_live_downward_text_is_not_accepted_upside_down(tmp_path: Path, text: str) -> None:
     def draw(page: Any) -> None:

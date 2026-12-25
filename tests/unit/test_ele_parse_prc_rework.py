@@ -1,5 +1,5 @@
 """INC-2 ``PR-C`` rework round 1 (``inc-2/pr-c/design.md`` 3.11): the causes behind QA-C-1 to
-QA-C-4, over a small deterministic part of the sweep that found them. Synthetic pages only, and
+QA-C-5, over a small deterministic part of the sweep that found them. Synthetic pages only, and
 no model: isolation alone says which primitives a line holds, so a line that holds a part of an
 identifier and is not ``doubtful`` is text that would be accepted wrong.
 """
@@ -190,3 +190,35 @@ def test_a_doubtful_line_is_read_and_not_accepted(tmp_path: Path) -> None:
     (line,) = page["lines"]
     assert (line["text"], line["conf"]) == ("K12", 0.79)
     assert any(entry["why"] == "no_line" for entry in page["uncovered"])
+
+
+@pytest.mark.parametrize(
+    ("up", "down", "kept", "conf"),
+    [
+        (("LX", 0.99), ("X7", 0.99), "LX", 0.79),  # two texts, both sure: neither is accepted
+        (("LX", 0.95), ("X7", 0.99), "X7", 0.79),
+        (("LX", 0.70), ("X7", 0.99), "X7", 0.99),  # far behind: no claim
+        (("53", 0.99), ("E5", 0.78), "53", 0.79),  # stroked text, close: not accepted
+        (("X7", 0.99), ("X7", 0.90), "X7", 0.99),  # the same text either way
+    ],
+)
+def test_two_sure_readings_of_a_vertical_line_that_differ_are_not_accepted(
+    tmp_path: Path, up: tuple[str, float], down: tuple[str, float], kept: str, conf: float
+) -> None:
+    pdf = _pdf(tmp_path, lambda page: _strokes(page, 200, 300, "K12", 12, 90))
+    engine, _session = _engine(lambda n: _says(*(up if n == 0 else down))(n))
+    page, _bundle = _page(_request(pdf), engine)
+    (line,) = page["lines"]
+    assert (line["text"], line["conf"]) == (kept, conf)
+
+
+def test_a_close_second_reading_does_not_doubt_filled_text(tmp_path: Path) -> None:
+    """Outline fonts read upside down score low enough for the accept threshold alone."""
+
+    def draw(page: Any) -> None:
+        for y in range(0, 60, 8):  # seven filled bars of a turned "text"
+            page.draw_rect((200, 200 + y, 209, 203 + y), color=None, fill=(0, 0, 0))
+
+    engine, _session = _engine(lambda n: _says(*(("53", 0.99) if n == 0 else ("E5", 0.78)))(n))
+    page, _bundle = _page(_request(_pdf(tmp_path, draw)), engine)
+    assert [(line["text"], line["conf"]) for line in page["lines"]] == [("53", 0.99)]
