@@ -289,3 +289,105 @@ def test_qa_c7_the_borders_of_a_cell_stay_out_of_an_accepted_line(
     assert [
         line.box for line in _isolated(table) if not line.doubtful and set(line.prims) & borders
     ] == []
+
+
+# ------------------------------------------------- QA round 3: QA-C-9, QA-C-10 and QA-C-12
+def _converted(draw: Any) -> primitives.Table:
+    """What ``draw(page)`` draws, its text turned into filled outlines."""
+    with pymupdf.open() as source:
+        page = source.new_page(width=300, height=300)
+        draw(page)
+        svg = page.get_svg_image(text_as_path=True)
+    with pymupdf.open(stream=svg.encode(), filetype="svg") as as_svg:
+        data = as_svg.convert_to_pdf()
+    with pymupdf.open(stream=data, filetype="pdf") as document:
+        table, _member = primitives.build(document, document[0], primitives.ExtractBudget())
+    return table
+
+
+@pytest.mark.xfail(strict=True, reason="QA-C-9: two identifiers in adjacent cells are one line")
+@pytest.mark.parametrize(
+    ("first", "second", "size", "pad"),
+    [("577", "+F97", 11, 1.2), ("-K577", "+F97", 16, 3.0)],
+)
+def test_qa_c9_identifiers_of_adjacent_cells_are_not_one_accepted_line(
+    first: str, second: str, size: float, pad: float
+) -> None:
+    x, y = 40.3, 100.2
+    a = pymupdf.get_text_length(first, fontname="helv", fontsize=size)
+    b = pymupdf.get_text_length(second, fontname="helv", fontsize=size)
+    border = x + a + pad
+
+    def draw(page: Any) -> None:
+        page.insert_text((x, y), first, fontsize=size, fontname="helv")
+        page.insert_text((border + pad, y), second, fontsize=size, fontname="helv")
+        top, bottom = y - 0.72 * size - pad, y + pad
+        for level in (top, bottom):
+            page.draw_line((x - pad, level), (border + pad + b + pad, level), width=0.5)
+        for across in (x - pad, border, border + pad + b + pad):
+            page.draw_line((across, top), (across, bottom), width=0.5)
+
+    both = [
+        line.box
+        for line in _isolated(_converted(draw))
+        if not line.doubtful and line.box[0] < border - 1 and line.box[2] > border + 1
+    ]
+    assert both == []
+
+
+@pytest.mark.xfail(strict=True, reason="QA-C-10: a terminal circle or a dot joins the text")
+@pytest.mark.parametrize("filled", [False, True], ids=["terminal circle", "junction dot"])
+def test_qa_c10_a_terminal_or_a_dot_after_a_label_stays_out(filled: bool) -> None:
+    x, y, size, gap, radius = 40.3, 100.2, 10, 3.0, 2.0
+    end = x + pymupdf.get_text_length("R13", fontname="helv", fontsize=size)
+
+    def draw(page: Any) -> None:
+        page.insert_text((x, y), "R13", fontsize=size, fontname="helv")
+        centre = (end + gap + radius, y - 0.36 * size)
+        page.draw_circle(
+            centre, radius, width=0.5, fill=(0, 0, 0) if filled else None, color=(0, 0, 0)
+        )
+        page.draw_line((centre[0] + radius, centre[1]), (centre[0] + 30, centre[1]), width=0.5)
+
+    padded = [
+        line.box
+        for line in _isolated(_converted(draw))
+        if not line.doubtful and line.box[2] > end + gap / 2
+    ]
+    assert padded == []
+
+
+@pytest.mark.xfail(strict=True, reason="QA-C-12: the counter of a filled and stroked Q is lost")
+def test_qa_c12_a_filled_and_stroked_letter_keeps_its_counter() -> None:
+    with pymupdf.open() as source:
+        page = source.new_page(width=300, height=300)
+        page.insert_text((60.3, 100.2), "Q8254", fontsize=16, fontname="helv")
+        svg = page.get_svg_image(text_as_path=True)
+    with pymupdf.open(stream=svg.encode(), filetype="svg") as as_svg:
+        data = as_svg.convert_to_pdf()
+    with pymupdf.open(stream=data, filetype="pdf") as document:
+        glyphs = document[0].get_drawings()
+    with pymupdf.open() as document:
+        page = document.new_page(width=300, height=300)
+        for glyph in glyphs:  # one path per character, each filled and stroked
+            shape = page.new_shape()
+            for item in glyph["items"]:
+                if item[0] == "l":
+                    shape.draw_line(item[1], item[2])
+                elif item[0] == "c":
+                    shape.draw_bezier(*item[1:5])
+                elif item[0] == "re":
+                    shape.draw_rect(item[1])
+                else:
+                    shape.draw_quad(item[1])
+            shape.finish(
+                fill=(0, 0, 0),
+                color=(0, 0, 0),
+                width=0.08,
+                even_odd=glyph.get("even_odd", False),
+                closePath=False,
+            )
+            shape.commit()
+        table, _member = primitives.build(document, document[0], primitives.ExtractBudget())
+    rows = {row for row in range(table.count) if table.columns["kind"][row] != contract.KIND_CLOSED}
+    assert all(line.doubtful or rows <= set(line.prims) for line in _isolated(table))
