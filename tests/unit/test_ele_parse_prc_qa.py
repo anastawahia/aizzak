@@ -388,3 +388,97 @@ def test_qa_c12_a_filled_and_stroked_letter_keeps_its_counter() -> None:
         table, _member = primitives.build(document, document[0], primitives.ExtractBudget())
     rows = {row for row in range(table.count) if table.columns["kind"][row] != contract.KIND_CLOSED}
     assert all(line.doubtful or rows <= set(line.prims) for line in _isolated(table))
+
+
+# --------------------------------------------------------- QA round 4: QA-C-13 and CR-C-20
+def _rounded_bar(shape: Any, x: float, top: float, bottom: float, width: float) -> None:
+    """The outline of an upright bar with rounded corners, as the stem of a font like Calibri."""
+    r = 0.4
+    right = x + width
+    shape.draw_line((x, bottom - r), (x, top + r))
+    shape.draw_bezier((x, top + r), (x, top + 0.18), (x + 0.18, top), (x + r, top))
+    shape.draw_line((x + r, top), (right, top))
+    shape.draw_line((right, top), (right, bottom))
+    shape.draw_line((right, bottom), (x + r, bottom))
+    shape.draw_bezier((x + r, bottom), (x + 0.18, bottom), (x, bottom - 0.18), (x, bottom - r))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="QA-C-13: the outline of a rounded stem in filled and stroked text cuts the line",
+)
+def test_qa_c13_filled_and_stroked_text_is_not_cut_at_a_rounded_stem() -> None:
+    def word(page: Any, *, skip_arm: bool, **style: Any) -> None:
+        shape = page.new_shape()
+        # an "A", then a "K": its rounded stem and one arm
+        for a, b in pairwise([(100, 100), (102.5, 93), (105, 100), (103.5, 100), (101.5, 100)]):
+            shape.draw_line(a, b)
+        shape.draw_line((101.5, 100), (100, 100))
+        _rounded_bar(shape, 106.5, 93, 100, 1.0)
+        arm = [(107.5, 96.5), (111, 93), (112, 93), (108.3, 96.5), (112, 100), (111, 100)]
+        for a, b in list(pairwise([*arm, arm[0]]))[: -1 if skip_arm else None]:
+            shape.draw_line(a, b)
+        shape.finish(width=0.08, closePath=False, **style)
+        shape.commit()
+
+    with pymupdf.open() as document:
+        page = document.new_page(width=300, height=300)
+        word(page, skip_arm=False, color=None, fill=(0, 0, 0))
+        # the stroked copy: one segment fewer, so it stays a row of its own
+        word(page, skip_arm=True, color=(0, 0, 0), fill=None)
+        table, _member = primitives.build(document, document[0], primitives.ExtractBudget())
+
+    filled = [line for line in _isolated(table) if not line.doubtful]
+    assert all(line.box[0] < 101 and line.box[2] > 111 for line in filled)
+
+
+def test_qa_c13_the_same_word_filled_only_is_one_line() -> None:
+    with pymupdf.open() as document:
+        page = document.new_page(width=300, height=300)
+        shape = page.new_shape()
+        for a, b in pairwise([(100, 100), (102.5, 93), (105, 100), (100, 100)]):
+            shape.draw_line(a, b)
+        _rounded_bar(shape, 106.5, 93, 100, 1.0)
+        shape.finish(width=0.08, closePath=False, color=None, fill=(0, 0, 0))
+        shape.commit()
+        table, _member = primitives.build(document, document[0], primitives.ExtractBudget())
+
+    (line,) = _isolated(table)
+    assert not line.doubtful and line.box[0] < 101 and line.box[2] > 107
+
+
+# own single-stroke "I" and "n", in a unit box, y downwards
+_I_AND_N = {
+    "I": [[(0.5, 0.0), (0.5, 1.0)]],
+    "n": [
+        [(0.0, 0.3), (0.0, 1.0)],
+        [(0.0, 0.5), (0.35, 0.3), (0.75, 0.3), (1.0, 0.5), (1.0, 1.0)],
+    ],
+}
+
+
+@pytest.mark.xfail(
+    strict=True, reason="CR-C-20 (remainder): a wide vertical 'In' is accepted without its 'I'"
+)
+def test_cr_c_20_a_wide_vertical_in_keeps_its_first_stroke() -> None:
+    height, wide, space = 6.0, 1.5, 0.18
+    with pymupdf.open() as document:
+        page = document.new_page(width=300, height=300)
+        along = 0.0
+        for letter in "In":
+            strokes = _I_AND_N[letter]
+            left = min(a for stroke in strokes for a, _b in stroke)
+            span = max(a for stroke in strokes for a, _b in stroke) - left
+            width = 0.62 * height * wide
+            for stroke in strokes:
+                points = [
+                    (100.3 + b * height - height, 200.2 - (along + (a - left) * width))
+                    for a, b in stroke
+                ]
+                for first, second in pairwise(points):
+                    page.draw_line(first, second, width=0.35)
+            along += span * width + space * height
+        table, _member = primitives.build(document, document[0], primitives.ExtractBudget())
+
+    rows = {row for row in range(table.count) if table.columns["kind"][row] != contract.KIND_CLOSED}
+    assert all(line.doubtful or rows <= set(line.prims) for line in _isolated(table))
