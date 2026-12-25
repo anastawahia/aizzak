@@ -454,16 +454,23 @@ def test_a_symbol_that_reaches_into_a_letter_leaves_the_rest_in_doubt() -> None:
     assert all(line.doubtful for line in found.lines if len(line.prims) < table.count - 1)
 
 
-@pytest.mark.parametrize("angle", [0, 90])
-def test_rule_3_a_bar_under_a_label_is_taken_off_its_line(angle: int) -> None:
+# two upright bars are a line of their own, so the second bar is tried under level text only
+@pytest.mark.parametrize(("angle", "bars"), [(0, 1), (90, 1), (0, 2)])
+def test_rule_3_a_bar_under_a_label_is_taken_off_its_line(angle: int, bars: int) -> None:
+    """One bar alone may have been a character's, so the line is in doubt (3.14 rule 1); with a
+    second bar under it, it is a contact or a ground symbol."""
+
     def draw(page: Any) -> None:
         _strokes(page, 100, 100, "-K1", 11, angle)
-        if angle:
-            page.draw_line((102, 85), (102, 95), width=0.4)
-        else:
-            page.draw_line((105, 102), (115, 102), width=0.4)
+        for number in range(bars):
+            level = 102 + 3 * number
+            if angle:
+                page.draw_line((level, 85), (level, 95), width=0.4)
+            else:
+                page.draw_line((105, level), (115, level), width=0.4)
 
     found, table = _found(draw)
     (line,) = found.lines
-    assert len(line.prims) == table.count - 1 and not line.doubtful
+    assert len(line.prims) == table.count - bars
+    assert line.doubtful is (bars == 1)
     assert line.box[2 if angle else 3] <= 100.0 + 1e-6

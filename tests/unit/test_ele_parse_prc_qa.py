@@ -305,7 +305,6 @@ def _converted(draw: Any) -> primitives.Table:
     return table
 
 
-@pytest.mark.xfail(strict=True, reason="QA-C-9: two identifiers in adjacent cells are one line")
 @pytest.mark.parametrize(
     ("first", "second", "size", "pad"),
     [("577", "+F97", 11, 1.2), ("-K577", "+F97", 16, 3.0)],
@@ -335,7 +334,6 @@ def test_qa_c9_identifiers_of_adjacent_cells_are_not_one_accepted_line(
     assert both == []
 
 
-@pytest.mark.xfail(strict=True, reason="QA-C-10: a terminal circle or a dot joins the text")
 @pytest.mark.parametrize("filled", [False, True], ids=["terminal circle", "junction dot"])
 def test_qa_c10_a_terminal_or_a_dot_after_a_label_stays_out(filled: bool) -> None:
     x, y, size, gap, radius = 40.3, 100.2, 10, 3.0, 2.0
@@ -357,7 +355,6 @@ def test_qa_c10_a_terminal_or_a_dot_after_a_label_stays_out(filled: bool) -> Non
     assert padded == []
 
 
-@pytest.mark.xfail(strict=True, reason="QA-C-12: the counter of a filled and stroked Q is lost")
 def test_qa_c12_a_filled_and_stroked_letter_keeps_its_counter() -> None:
     with pymupdf.open() as source:
         page = source.new_page(width=300, height=300)
