@@ -631,7 +631,7 @@ def test_ac_c7_the_pairs_whole_numbers_unknown_keys_and_angles() -> None:
         {"line_height_min": 16},  # not below the default maximum
         {"line_height_max": 5},
         {"line_height_min": 9, "line_height_max": 9},
-        {"glyph_min_pt": 14},
+        {"glyph_min_pt": 24},
         {"uncovered_min_strokes": 12.0},
         {"min_stroke_coverage": 0.5},  # the worker's, not the service's
         {"a": 1},

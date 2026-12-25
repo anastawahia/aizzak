@@ -13,6 +13,8 @@ nothing but the models directory, and PyMuPDF is imported where a picture is dra
   other character at that step.
 * A vertical line is read upwards first, and downwards too when that reading is below
   ``min_accept_confidence`` (``inc-2/pr-c/design.md`` 3.9); the better one stays.
+* A line with a drawing of a character's size left at an end stays below
+  ``min_accept_confidence`` (``design.md`` 3.11).
 
 Text read from a drawing is returned to the caller and goes nowhere else: nothing here logs.
 """
@@ -23,7 +25,7 @@ import importlib
 import math
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, Final
@@ -439,6 +441,11 @@ def _read_at(
     return results
 
 
+def _doubted(read: Read, min_accept: float) -> Read:
+    """The reading with a confidence that does not accept it."""
+    return replace(read, conf=min(read.conf, max(round(min_accept - 0.01, 4), 0.0)))
+
+
 def _transcribe_lines(
     table: Any, engine: Engine, found: Sequence[lines.TextLine], options: Options
 ) -> list[Read]:
@@ -456,7 +463,10 @@ def _transcribe_lines(
     for place, result in zip(weak, down, strict=True):
         if result.conf > read[place].conf:
             read[place] = result
-    return read
+    return [
+        _doubted(result, options.min_accept_confidence) if line.doubtful else result
+        for line, result in zip(found, read, strict=True)
+    ]
 
 
 def _quad(box: lines.Box, angle: int) -> list[float]:

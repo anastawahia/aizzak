@@ -9,6 +9,9 @@ chords of a curve, of a primitive no larger than ``max_stroke_pt``. Strokes that
 A line's *frame* for the angle of its text: ``along`` grows in reading direction and ``across``
 grows downwards from the text's own point of view, so height is always the ``across`` extent.
 
+A line that may be missing a part (a drawing of a character's size left at one of its ends) is
+``doubtful``: it is read, and never accepted.
+
 Deterministic: every order is total and every tie goes to the smallest index. Bounded: past
 ``MAX_STROKES`` or ``MAX_DRAWN``, or when the strokes are piled so that looking for neighbours
 would not end (``MAX_CELL_ENTRIES``, ``MAX_PAIRS``), no line is isolated and ``truncated`` says
@@ -25,7 +28,15 @@ from typing import Any, Final
 
 import numpy as np
 
-from services.ele_parse.contract import KIND_CLOSED, KIND_CURVE, KIND_LINE, KIND_QUAD, KIND_RECT
+from services.ele_parse.contract import (
+    FLAG_FILL,
+    FLAG_STROKE,
+    KIND_CLOSED,
+    KIND_CURVE,
+    KIND_LINE,
+    KIND_QUAD,
+    KIND_RECT,
+)
 
 MAX_STROKES: Final = 200_000  # candidate strokes of one page
 MAX_DRAWN: Final = 2_000_000  # strokes of any primitive that are looked at around them
@@ -53,10 +64,34 @@ _ROUNDNESS: Final = 0.08  # deviation of the radius over its mean
 _BUBBLE_MIN: Final = 0.6  # diameter, times line_height_max
 _BUBBLE_MAX: Final = 6.0
 _HEIGHT_RATIO: Final = (0.6, 1.6)
+# the centre of the next glyph is at least this far along, times the lower height: side by side
+# letters seen from the side are not a line
+_ADVANCE: Final = 0.2
+# the safety net looks at drawings up to this many times line_height_max: a letter above the range
+_TALL: Final = 3.0
 # glyphs of a line are on average not longer along it than they are high; past this factor the
 # chain is a column of upright glyphs read sideways
 _LYING: Final = 1.25
 _MARK_REACH: Final = 0.6  # times the line's height
+# the largest mark, whatever ``glyph_max_pt`` allows a character: a longer flat stroke is a wire
+_MARK_MAX_PT: Final = 14.0
+# past this size a stroked shape is a character only with a letter's proportions, at most this
+# much wider than high (a W is 1.45): a symbol beside a text must not join its chain and spoil
+# it. Filled outlines that touch are one wider shape, and stay
+_WIDE_PT: Final = 14.0
+_LETTER_WIDE: Final = 1.6
+# a "character" this much thinner along the line than it is high is a bar; a chain of at most
+# this many bars may be the bars of a sign of the text beside it
+_BAR: Final = 0.35
+_BARS_MAX: Final = 3
+# a plain rectangle up to this thin, standing alone, is a dash and not a turned letter
+_PLAIN_BAR: Final = 0.6
+# a rectangle or quad larger than this, alone in its path, is a stroke of text only when it is a
+# bar (``_BAR``): a drawn box is no character
+_BOX_PT: Final = 12.0
+# a filled, unstroked circle up to this many times line_height_max is the outline of a letter
+# (the outer contour of an O or Q), not a bubble
+_LETTER_ROUND: Final = 1.2
 _CLEARANCE: Final = 0.5  # times the glyph's height, for a lone glyph
 _SMALL_RECT: Final = 3.0  # times line_height_max: the sides of a box around a lone glyph
 _INSIDE_PT: Final = 0.1  # how far a contained line may reach past the one that holds it
@@ -71,12 +106,12 @@ Array = np.ndarray[Any, Any]
 class LineOptions:
     """The thresholds of ``options.lines`` and ``options.angles`` (LLD 3.2.5); points."""
 
-    max_stroke_pt: float = 12.0
+    max_stroke_pt: float = 18.0
     line_height_min: float = 5.0
     line_height_max: float = 16.0
     glyph_join_pt: float = 0.6
     glyph_min_pt: float = 0.8
-    glyph_max_pt: float = 14.0
+    glyph_max_pt: float = 24.0
     gap_ratio: float = 0.9
     overlap_ratio: float = 0.6
     word_gap_ratio: float = 0.45
@@ -92,6 +127,9 @@ class TextLine:
     height: float  # median height of its glyphs, across the line
     prims: tuple[int, ...]  # rows of the primitive table, ascending; in no other line
     words: tuple[Box, ...]  # in reading order
+    # a drawing of a character's size stands at an end of the line and is in no line: the text
+    # may be incomplete, and must not be accepted
+    doubtful: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +371,72 @@ def _groups(strokes: _Strokes, join: float) -> Array:
     return labels
 
 
+def _plain(strokes: _Strokes, group: Array, low: Array, high: Array) -> Array:
+    """Per group, whether all its strokes lie on the edges of its box: a bar or a frame."""
+    on = [np.abs(end - edge[group]) <= _INSIDE_PT for end in (strokes.a, strokes.b)
+          for edge in (low, high)]  # fmt: skip
+    a_low, a_high, b_low, b_high = on
+    along_edge = ((a_low & b_low) | (a_high & b_high)).any(axis=1)
+    plain = np.ones(len(low), dtype=bool)
+    np.logical_and.at(plain, group, along_edge)
+    return plain
+
+
+def _counters(
+    strokes: _Strokes, group: Array, low: Array, high: Array, path: Array, options: LineOptions
+) -> Array:
+    """A group label per group: a group whose box lies in the box of a larger group of a
+    character's size follows it (the inner contour of a filled ``0``), so that it is neither
+    before nor after anything on a line. A rectangular frame holds only what is of its own path:
+    a number in a drawn box stays a number of its own. ``path`` is per primitive row."""
+    count = len(low)
+    frame = _plain(strokes, group, low, high)
+    size = high - low
+    fits = (size.max(axis=1) <= options.glyph_max_pt) & (
+        size.min(axis=1) <= options.line_height_max
+    )
+    rows = np.flatnonzero(fits)
+    labels = np.arange(count)
+    if len(rows) <= 1:
+        return labels
+    of_path = np.unique(np.column_stack([group, path[strokes.prim]]), axis=0)
+    paths: dict[int, set[int]] = {}
+    for member, number in of_path.tolist():
+        paths.setdefault(member, set()).add(number)
+    order = rows[np.lexsort((rows, -(size[rows, 0] * size[rows, 1])))]
+    cell = options.glyph_max_pt
+    boxes = np.concatenate([low, high], axis=1).tolist()
+    framed = frame.tolist()
+    holders: dict[tuple[int, int], list[int]] = {}
+    looked = 0
+    for index in order.tolist():
+        x0, y0, x1, y1 = boxes[index]
+        found = holders.get((math.floor(x0 / cell), math.floor(y0 / cell)), [])
+        looked += len(found) + 1
+        if looked > MAX_PAIRS // 10:
+            raise _Overload
+        for other in found:
+            a0, b0, a1, b1 = boxes[other]
+            if (
+                x0 >= a0 - _INSIDE_PT
+                and y0 >= b0 - _INSIDE_PT
+                and x1 <= a1 + _INSIDE_PT
+                and y1 <= b1 + _INSIDE_PT
+                and (not framed[other] or not paths[other].isdisjoint(paths[index]))
+            ):
+                labels[index] = other
+                break
+        else:
+            for column in range(
+                math.floor((x0 - _INSIDE_PT) / cell), math.floor((x1 + _INSIDE_PT) / cell) + 1
+            ):
+                for row in range(
+                    math.floor((y0 - _INSIDE_PT) / cell), math.floor((y1 + _INSIDE_PT) / cell) + 1
+                ):
+                    holders.setdefault((column, row), []).append(index)
+    return labels
+
+
 # ------------------------------------------------------------------ step 1: dashes and wire ends
 def _on_line(strokes: _Strokes, i: Array, j: Array, limit: float) -> Array:
     """Whether both ends of segment ``j`` lie on the straight line of segment ``i``."""
@@ -514,6 +618,8 @@ def _bubbles(
     closed = np.zeros(strokes.count, dtype=bool)
     closed[np.isin(seq[strokes.prim], seq[kind == KIND_CLOSED])] = True
     paths = _split(np.flatnonzero(closed), seq[strokes.prim[closed]])
+    flags = np.asarray(columns["flags"], dtype=np.int64)
+    letter = flags & (FLAG_FILL | FLAG_STROKE) == FLAG_FILL
     found: list[Bubble] = []
     used = np.zeros(len(kind), dtype=bool)
     for group in (paths, _loops(strokes)):
@@ -524,6 +630,8 @@ def _bubbles(
             if circle is None:
                 continue
             prims = np.unique(strokes.prim[rows])
+            if letter[prims].all() and 2 * circle[2] <= _LETTER_ROUND * options.line_height_max:
+                continue
             used[prims] = True
             found.append(Bubble(*circle, tuple(prims.tolist())))
     found.sort(key=lambda b: (b.cy, b.cx, b.prims))
@@ -593,7 +701,7 @@ def _fits(ends: Array, bands: Array, a: Array, b: Array, options: LineOptions) -
     gap = ends[b, 0] - ends[a, 1]
     ratio = ha / np.maximum(hb, 1e-9)
     keep = (
-        (ends[b].sum(axis=1) > ends[a].sum(axis=1))  # further along: no cycle
+        (ends[b].sum(axis=1) - ends[a].sum(axis=1) > 2 * _ADVANCE * smaller)  # no cycle
         & (gap <= options.gap_ratio * smaller)
         & (overlap >= options.overlap_ratio)
         & (ratio >= _HEIGHT_RATIO[0])
@@ -608,6 +716,9 @@ class _Glyphs:
 
     low: Array
     high: Array
+    plain: Array | None = None  # per glyph: nothing but the edges of its own box
+    filled: Array | None = None  # per glyph: every stroke of it belongs to a filled path
+    inked: Array | None = None  # per glyph: some stroke of it does
     _frames: dict[int, Array] = field(default_factory=dict)
 
     def framed(self, angle: int) -> Array:
@@ -634,9 +745,13 @@ class _Chain:
 
 def _eligible(framed: Array, glyphs: _Glyphs, options: LineOptions) -> Array:
     height = framed[:, 3] - framed[:, 1]
+    shaped = (glyphs.side <= _WIDE_PT) | (framed[:, 2] - framed[:, 0] <= _LETTER_WIDE * height)
+    if glyphs.filled is not None:
+        shaped |= glyphs.filled
     return np.asarray(
         (glyphs.side >= options.glyph_min_pt)
         & (glyphs.side <= options.glyph_max_pt)
+        & shaped
         & (height >= options.line_height_min)
         & (height <= options.line_height_max)
     )
@@ -668,6 +783,63 @@ def _chains(glyphs: _Glyphs, options: LineOptions) -> list[_Chain]:
     return found
 
 
+def _without_bar_stacks(
+    chains: list[_Chain], glyphs: _Glyphs, options: LineOptions
+) -> list[_Chain]:
+    """The bars of ``=`` (or of the CJK numbers two and three) stand on each other, and seen from
+    the side they are a line of two or three letters ``I``. A turned chain of such bars alone is
+    no line. In the first direction it is none when text of the other direction, or another such
+    stack, stands beside it. Its bars are left to step 6."""
+    first = options.angles[0]
+    stacks: list[int] = []  # positions in ``chains`` of the stacks of the first direction
+    dropped: set[int] = set()
+    for place, chain in enumerate(chains):
+        boxes = glyphs.framed(chain.angle)[chain.members]
+        if len(chain.members) <= _BARS_MAX and np.all(
+            boxes[:, 2] - boxes[:, 0] <= _BAR * (boxes[:, 3] - boxes[:, 1])
+        ):
+            if (chain.angle - first) % 180:
+                dropped.add(place)
+            else:
+                stacks.append(place)
+    if stacks:
+        beside = 90 if first in (0, 180) else 0
+        framed = glyphs.framed(beside)
+        own = {g for p in stacks for g in chains[p].members}
+        near = [
+            g for g in np.flatnonzero(_eligible(framed, glyphs, options)).tolist() if g not in own
+        ]
+        items = [tuple(box) for box in framed[near].tolist()]
+        items += [_union(framed[chains[p].members]) for p in stacks]
+        size = options.line_height_max * (1 + options.gap_ratio) + options.glyph_max_pt
+        grid: dict[tuple[int, int], list[int]] = {}
+        for number, (a0, c0, a1, c1) in enumerate(items):
+            grid.setdefault(
+                (math.floor((a0 + a1) / 2 / size), math.floor((c0 + c1) / 2 / size)), []
+            ).append(number)
+        looked = 0
+        for offset, place in enumerate(stacks):
+            own_number = len(near) + offset
+            u0, v0, u1, v1 = items[own_number]
+            x = math.floor((u0 + u1) / 2 / size)
+            y = math.floor((v0 + v1) / 2 / size)
+            for dx, dy in ((i, j) for i in (-1, 0, 1) for j in (-1, 0, 1)):
+                found = grid.get((x + dx, y + dy), ())
+                looked += len(found) + 1
+                if looked > MAX_PAIRS // 10:
+                    raise _Overload
+                for number in found:
+                    a0, c0, a1, c1 = items[number]
+                    height = max(c1 - c0, v1 - v0)
+                    if (
+                        number != own_number
+                        and max(a0 - u1, u0 - a1) <= options.gap_ratio * height
+                        and min(c1, v1) - max(c0, v0) >= options.overlap_ratio * (v1 - v0)
+                    ):
+                        dropped.add(place)
+    return [chain for place, chain in enumerate(chains) if place not in dropped]
+
+
 def _resolve(chains: list[_Chain]) -> list[_Chain]:
     """Step 5: each glyph goes to its best chain (upright glyphs before glyphs on their side,
     then the score, then the first angle); what is left of a chain in pieces of two or more
@@ -696,6 +868,7 @@ class _Line:
     glyphs: list[int]
     marks: list[int]
     height: float
+    lone: bool = False  # one glyph that no chain holds: step 7 judges it unless it is joined
 
 
 def _grid_of(points: Array, rows: Array, size: float) -> dict[tuple[int, int], list[int]]:
@@ -706,22 +879,41 @@ def _grid_of(points: Array, rows: Array, size: float) -> dict[tuple[int, int], l
     return grid
 
 
-def _attach_marks(lines: list[_Line], glyphs: _Glyphs, free: Array, options: LineOptions) -> None:
+def _attach_marks(
+    lines: list[_Line], glyphs: _Glyphs, free: Array, options: LineOptions
+) -> list[_Line]:
     """Step 6: a free group that is flat in the line's frame (a dot, a dash, a bar) goes to the
-    nearest line within ``_MARK_REACH`` of its height."""
+    nearest line within ``_MARK_REACH`` of its height, or within a letter gap when it stands in
+    the line's band (the dot of a font of one width stands in the middle of a wide cell).
+    Returns the lines that gained one."""
     size = options.line_height_max
-    rows = np.flatnonzero(free & (glyphs.side <= options.glyph_max_pt))
+    flat = glyphs.side < options.glyph_min_pt
+    for angle in options.angles:  # lower than any line's mark may be
+        framed = glyphs.framed(angle)
+        lowest = max(options.line_height_min, _HEIGHT_RATIO[0] * options.line_height_max)
+        flat |= framed[:, 3] - framed[:, 1] < lowest
+    rows = np.flatnonzero(free & flat & (glyphs.side <= min(options.glyph_max_pt, _MARK_MAX_PT)))
+    if not len(rows):
+        return []
     grid = _grid_of((glyphs.low + glyphs.high) / 2, rows, size)
     framed = {angle: glyphs.framed(angle) for angle in options.angles}
     boxes = {angle: framed[angle].tolist() for angle in options.angles}
     small = (glyphs.side < options.glyph_min_pt).tolist()
+    page_boxes = np.concatenate([glyphs.low, glyphs.high], axis=1).tolist()
     nearest: dict[int, tuple[float, int]] = {}
     looked = 0
     for index, line in enumerate(lines):
         reach = _MARK_REACH * line.height
-        low = glyphs.low[line.glyphs].min(axis=0) - reach - options.glyph_max_pt / 2
-        high = glyphs.high[line.glyphs].max(axis=0) + reach + options.glyph_max_pt / 2
-        u0, v0, u1, v1 = _union(framed[line.angle][line.glyphs])
+        in_band = max(reach, options.gap_ratio * line.height)
+        held_by = line.glyphs + line.marks
+        low = glyphs.low[held_by].min(axis=0) - in_band - options.glyph_max_pt / 2
+        high = glyphs.high[held_by].max(axis=0) + in_band + options.glyph_max_pt / 2
+        # along, as far as its marks already reach (the dash before a low first letter)
+        u0, _, u1, _ = _span(boxes[line.angle], line.glyphs + line.marks)
+        _, v0, _, v1 = _span(boxes[line.angle], line.glyphs)
+        a0, c0, a1, c1 = _span(page_boxes, line.glyphs + line.marks)
+        margin = in_band + _MARK_MAX_PT / 2
+        low, high = (a0 - margin, c0 - margin), (a1 + margin, c1 + margin)
         for x in range(math.floor(low[0] / size), math.floor(high[0] / size) + 1):
             for y in range(math.floor(low[1] / size), math.floor(high[1] / size) + 1):
                 found = grid.get((x, y), ())
@@ -730,13 +922,112 @@ def _attach_marks(lines: list[_Line], glyphs: _Glyphs, free: Array, options: Lin
                     raise _Overload
                 for mark in found:
                     a0, c0, a1, c1 = boxes[line.angle][mark]
-                    if not (small[mark] or c1 - c0 < options.line_height_min):
+                    lowest = max(options.line_height_min, _HEIGHT_RATIO[0] * line.height)
+                    if not (small[mark] or c1 - c0 < lowest):
                         continue
-                    away = math.hypot(max(a0 - u1, u0 - a1, 0.0), max(c0 - v1, v0 - c1, 0.0))
-                    if away <= reach and (away, index) < nearest.get(mark, (math.inf, 0)):
+                    along, across = max(a0 - u1, u0 - a1, 0.0), max(c0 - v1, v0 - c1, 0.0)
+                    away = math.hypot(along, across)
+                    held = away <= reach or (across == 0.0 and along <= in_band)
+                    if held and (away, index) < nearest.get(mark, (math.inf, 0)):
                         nearest[mark] = (away, index)
     for mark in sorted(nearest):
         lines[nearest[mark][1]].marks.append(mark)
+    return [lines[index] for index in sorted({index for _away, index in nearest.values()})]
+
+
+def _beside_lines(
+    lines: list[_Line], glyphs: _Glyphs, free: Array, options: LineOptions
+) -> dict[int, int]:
+    """``{glyph: angle}`` of the free glyphs of a line's height that stand in the band of a line,
+    within two letter gaps of one of its ends."""
+    found: dict[int, int] = {}
+    size = options.line_height_max * _HEIGHT_RATIO[1]
+    looked = 0
+    for angle in options.angles:
+        mine = [line for line in lines if line.angle == angle]
+        if not mine:
+            continue
+        framed = glyphs.framed(angle)
+        rows = np.flatnonzero(free & _eligible(framed, glyphs, options))
+        grid = _grid_of((glyphs.low + glyphs.high) / 2, rows, size)
+        boxes = framed.tolist()
+        for line in mine:
+            u0, v0, u1, v1 = _union(framed[line.glyphs + line.marks])
+            reach = 2 * options.gap_ratio * line.height
+            low = glyphs.low[line.glyphs].min(axis=0) - reach - size
+            high = glyphs.high[line.glyphs].max(axis=0) + reach + size
+            for x in range(math.floor(low[0] / size), math.floor(high[0] / size) + 1):
+                for y in range(math.floor(low[1] / size), math.floor(high[1] / size) + 1):
+                    held = grid.get((x, y), ())
+                    looked += len(held) + 1
+                    if looked > MAX_PAIRS // 3:
+                        return found
+                    for row in held:
+                        a0, c0, a1, c1 = boxes[row]
+                        if max(a0 - u1, u0 - a1) <= reach and min(c1, v1) - max(
+                            c0, v0
+                        ) >= options.overlap_ratio * min(c1 - c0, v1 - v0):
+                            found.setdefault(row, angle)
+    return found
+
+
+def _not_in_a_row(lines: list[_Line], glyphs: _Glyphs, options: LineOptions) -> list[_Line]:
+    """Without the lone glyphs that would be a turned line but stand, within a letter gap, beside
+    a letter of their height in the first direction: a wide letter a little under the lowest
+    height is high enough seen from the side, and is no line of its own."""
+    if not options.angles:
+        return lines
+    first = options.angles[0]
+    turned = [line for line in lines if line.lone and (line.angle - first) % 180]
+    if not turned:
+        return lines
+    framed = glyphs.framed(first)
+    height = framed[:, 3] - framed[:, 1]
+    letters = np.flatnonzero(
+        (height >= _HEIGHT_RATIO[0] * options.line_height_min)
+        & (height <= options.line_height_max)
+        & (glyphs.side <= options.glyph_max_pt)
+    )
+    size = options.line_height_max
+    grid = _grid_of((glyphs.low + glyphs.high) / 2, letters, size)
+    boxes = framed.tolist()
+    page_boxes = np.concatenate([glyphs.low, glyphs.high], axis=1).tolist()
+    reach = (1 + options.gap_ratio) * options.line_height_max + options.glyph_max_pt / 2
+    dropped: set[int] = set()
+    looked = 0
+    for line in turned:
+        glyph = line.glyphs[0]
+        u0, v0, u1, v1 = boxes[glyph]
+        x0, y0, x1, y1 = page_boxes[glyph]
+        near = (
+            other
+            for x in range(math.floor((x0 - reach) / size), math.floor((x1 + reach) / size) + 1)
+            for y in range(math.floor((y0 - reach) / size), math.floor((y1 + reach) / size) + 1)
+            for other in grid.get((x, y), ())
+        )
+        for other in near:
+            looked += 1
+            a0, c0, a1, c1 = boxes[other]
+            tall = max(c1 - c0, v1 - v0)
+            if (
+                other != glyph
+                and max(a0 - u1, u0 - a1) <= options.gap_ratio * tall
+                and abs((c0 + c1) - (v0 + v1)) <= (1 - options.overlap_ratio) * tall
+                and min(c1 - c0, v1 - v0) >= _HEIGHT_RATIO[0] * tall
+                and a0 + a1 != u0 + u1
+            ) or looked > MAX_PAIRS // 3:  # past the budget a turned glyph is not trusted
+                dropped.add(glyph)
+                break
+    return [line for line in lines if not (line.lone and line.glyphs[0] in dropped)]
+
+
+def _span(boxes: list[list[float]], members: list[int]) -> tuple[float, float, float, float]:
+    """``_union`` of the ``members`` of framed boxes held as lists."""
+    if len(members) == 1:
+        a0, c0, a1, c1 = boxes[members[0]]
+        return a0, c0, a1, c1
+    a0s, c0s, a1s, c1s = zip(*(boxes[member] for member in members), strict=True)
+    return min(a0s), min(c0s), max(a1s), max(c1s)
 
 
 def _union(boxes: Array) -> Box:
@@ -765,11 +1056,14 @@ def _rejoin(lines: list[_Line], glyphs: _Glyphs, options: LineOptions) -> list[_
             members = [g for part in parts for g in part.glyphs]
             members.sort(key=lambda g: (framed[g, 0] + framed[g, 2], g))
             marks = sorted(m for part in parts for m in part.marks)
-            merged.append(_Line(angle, members, marks, _height(framed, members)))
+            lone = len(parts) == 1 and parts[0].lone
+            merged.append(_Line(angle, members, marks, _height(framed, members), lone))
     return merged
 
 
 def _height(framed: Array, members: list[int]) -> float:
+    if len(members) == 1:  # most lines of a crowded page: no median to take
+        return float(framed[members[0], 3] - framed[members[0], 1])
     return float(np.median(framed[members, 3] - framed[members, 1]))
 
 
@@ -984,6 +1278,103 @@ def _merge_contained(lines: list[TextLine], cell: float) -> list[TextLine]:
     ]
 
 
+def _tall_paths(page: _Page, options: LineOptions) -> tuple[Array, Array, Array]:
+    """``(low, high, strokes)`` of the paths that lost a primitive for being longer than
+    ``max_stroke_pt`` and could still be a letter above the range: no larger than ``_TALL`` line
+    heights, and filled or with a curve or a slanted line (a wire or a frame is neither)."""
+    kind, corners, path = page.kind, page.corners, page.path
+    drawn = np.flatnonzero(kind != KIND_CLOSED)
+    none = np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, dtype=np.int64)
+    long = drawn[_extent(kind, corners)[drawn] > options.max_stroke_pt]
+    if not len(long):
+        return none
+    rows = drawn[np.isin(path[drawn], path[long])]
+    for bubble in page.bubbles:
+        rows = rows[~np.isin(rows, bubble.prims)]
+    if not len(rows):
+        return none
+    _, number = np.unique(path[rows], return_inverse=True)
+    count = int(number.max()) + 1
+    wide = (kind[rows] == KIND_CURVE) | (kind[rows] == KIND_QUAD)
+    used = np.where(wide[:, None, None], corners[rows], corners[rows][:, [0, 1, 0, 1]])
+    low, high = np.full((count, 2), np.inf), np.full((count, 2), -np.inf)
+    np.minimum.at(low, number, used.min(axis=1))
+    np.maximum.at(high, number, used.max(axis=1))
+    delta = np.abs(corners[rows, 1] - corners[rows, 0]).min(axis=1)
+    lettered = (kind[rows] == KIND_CURVE) | ((kind[rows] == KIND_LINE) & (delta > _TOUCH_PT))
+    lettered |= page.filled[rows]
+    letter = np.zeros(count, dtype=bool)
+    np.logical_or.at(letter, number, lettered)
+    letter &= (high - low).max(axis=1) <= _TALL * options.line_height_max
+    per = np.select([kind[rows] == KIND_CURVE, kind[rows] == KIND_LINE], [_CHORDS, 1], 4)
+    strokes = np.bincount(number, weights=per, minlength=count).astype(np.int64)
+    return low[letter], high[letter], strokes[letter]
+
+
+def _left_beside(
+    lines: list[TextLine], loose: _Glyphs, strokes: Array, options: LineOptions
+) -> tuple[list[TextLine], list[Region]]:
+    """The safety net: a line with a drawing of a character's size in no line at one of its ends,
+    within the letter gap and in its band, is ``doubtful``; the drawings are returned as regions.
+    ``loose`` holds the drawings in no line, ``strokes`` counts those of each."""
+    rows = np.flatnonzero(loose.side <= _TALL * options.line_height_max) if loose.count else []
+    if not lines or not len(rows):
+        return lines, []
+    size = _TALL * options.line_height_max
+    grid = _grid_of((loose.low + loose.high) / 2, rows, size)
+    boxes = {angle: loose.framed(angle).tolist() for angle in {line.angle for line in lines}}
+    # with a filled outline in it, a wide blob is a letter that a wire has grown into
+    stroked = [True] * loose.count if loose.inked is None else (~loose.inked).tolist()
+    found: list[TextLine] = []
+    left: set[int] = set()
+    looked = 0
+    for line in lines:
+        x0, y0, x1, y1 = line.box
+        low, high = np.asarray([[x0, y0]]), np.asarray([[x1, y1]])
+        u0, v0, u1, v1 = _framed(low, high, line.angle)[0].tolist()
+        gap = options.gap_ratio * line.height
+        reach = gap + size / 2  # the centre of a drawing is at most half of its side further
+        beside: list[int] = []
+        for x in range(math.floor((x0 - reach) / size), math.floor((x1 + reach) / size) + 1):
+            for y in range(math.floor((y0 - reach) / size), math.floor((y1 + reach) / size) + 1):
+                held = grid.get((x, y), ())
+                looked += len(held) + 1
+                if looked > MAX_PAIRS // 3:
+                    break
+                for glyph in held:
+                    a0, c0, a1, c1 = boxes[line.angle][glyph]
+                    height = c1 - c0
+                    if (
+                        height >= _HEIGHT_RATIO[0] * line.height
+                        # a stroked shape of the range's height and much wider is a symbol
+                        and not (
+                            stroked[glyph]
+                            and height <= options.line_height_max
+                            and a1 - a0 > _LETTER_WIDE * height
+                        )
+                        and max(a0 - u1, u0 - a1) <= gap
+                        and min(c1, v1) - max(c0, v0)
+                        >= options.overlap_ratio * min(height, v1 - v0)
+                    ):
+                        beside.append(glyph)
+        left.update(beside)
+        unjudged = looked > MAX_PAIRS // 3
+        found.append(replace(line, doubtful=True) if beside or unjudged else line)
+    regions = [
+        Region(
+            (
+                float(loose.low[g, 0]),
+                float(loose.low[g, 1]),
+                float(loose.high[g, 0]),
+                float(loose.high[g, 1]),
+            ),
+            int(strokes[g]),
+        )
+        for g in sorted(left)
+    ]
+    return found, regions
+
+
 def _uncovered(strokes: _Strokes, options: LineOptions) -> list[Region]:
     """Step 11: cells of 24 pt with many strokes outside every line, neighbours merged."""
     if not strokes.count:
@@ -1024,6 +1415,8 @@ class _Page:
     corners: Array  # per primitive row
     rects: Array  # boxes of the rectangles and quads
     bubbles: list[Bubble]
+    path: Array  # per primitive row, the number of its path
+    filled: Array  # per primitive row
 
 
 @dataclass(slots=True)
@@ -1038,12 +1431,27 @@ class _Rows:
     strokes: int  # the strokes of ``short``
 
 
+def _boxes(columns: Mapping[str, Sequence[int]], kind: Array, corners: Array, rows: Array) -> Array:
+    """Those of the rectangles and quads ``rows`` that are drawn boxes: larger than ``_BOX_PT``,
+    not thin, and nothing else in their path (the square of a ``Q`` has its tail beside it)."""
+    used = np.where(
+        (kind[rows] == KIND_QUAD)[:, None, None], corners[rows], corners[rows][:, [0, 1, 0, 1]]
+    )
+    side = used.max(axis=1) - used.min(axis=1)
+    big = (side.max(axis=1) > _BOX_PT) & (side.min(axis=1) > _BAR * side.max(axis=1))
+    path = np.asarray(columns["seq"], dtype=np.int64)
+    of_path = np.bincount(path[kind != KIND_CLOSED], minlength=int(path.max()) + 1)
+    return np.asarray(rows[big & (of_path[path[rows]] == 1)])
+
+
 def _rows(columns: Mapping[str, Sequence[int]], options: LineOptions) -> _Rows:
     kind = np.asarray(columns["kind"], dtype=np.int64)
     corners = _corners(columns)
     extent = _extent(kind, corners)
     drawn = np.flatnonzero(kind != KIND_CLOSED)
     short = drawn[extent[drawn] <= options.max_stroke_pt]
+    four_sided = short[np.isin(kind[short], (KIND_RECT, KIND_QUAD))]
+    short = np.setdiff1d(short, _boxes(columns, kind, corners, four_sided))
     return _Rows(kind, corners, extent, drawn, short, _stroke_count(kind, short))
 
 
@@ -1070,36 +1478,107 @@ def _page(columns: Mapping[str, Sequence[int]], rows: _Rows, options: LineOption
     candidates, group = candidates.take(~dashed), group[~dashed]
     boxed = corners[(kind == KIND_RECT) | (kind == KIND_QUAD)]
     rects = np.concatenate([boxed[:, :2].min(axis=1), boxed[:, :2].max(axis=1)], axis=1)
-    return _Page(candidates, group, kind, corners, rects, bubbles)
+    path = np.asarray(columns["seq"], dtype=np.int64)
+    filled = np.asarray(columns["flags"], dtype=np.int64) & FLAG_FILL > 0
+    return _Page(candidates, group, kind, corners, rects, bubbles, path, filled)
 
 
-def _isolate(page: _Page, options: LineOptions) -> tuple[list[TextLine], Array]:
-    """The lines, and a mask of the candidate strokes in them."""
+def _glyphs_of(page: _Page, options: LineOptions) -> tuple[Array, _Glyphs]:
+    """The glyph of each candidate stroke, and the boxes of the glyphs."""
     strokes = page.candidates
-    if not strokes.count:
-        return [], np.zeros(0, dtype=bool)
     _, group = np.unique(page.group, return_inverse=True)
-    count = int(group.max()) + 1
-    low, high = np.full((count, 2), np.inf), np.full((count, 2), -np.inf)
-    np.minimum.at(low, group, np.minimum(strokes.a, strokes.b))
-    np.maximum.at(high, group, np.maximum(strokes.a, strokes.b))
-    glyphs = _Glyphs(low, high)
+
+    def boxes() -> _Glyphs:
+        count = int(group.max()) + 1
+        low, high = np.full((count, 2), np.inf), np.full((count, 2), -np.inf)
+        np.minimum.at(low, group, np.minimum(strokes.a, strokes.b))
+        np.maximum.at(high, group, np.maximum(strokes.a, strokes.b))
+        return _Glyphs(low, high)
+
+    glyphs = boxes()
+    holder = _counters(strokes, group, glyphs.low, glyphs.high, page.path, options)
+    _, group = np.unique(holder[group], return_inverse=True)
+    glyphs = boxes()
+    glyphs.plain = _plain(strokes, group, glyphs.low, glyphs.high)
+    stroked = np.bincount(group, weights=~page.filled[strokes.prim], minlength=glyphs.count)
+    glyphs.filled = stroked == 0
+    glyphs.inked = stroked < np.bincount(group, minlength=glyphs.count)
+    return group, glyphs
+
+
+def _lines_of(glyphs: _Glyphs, options: LineOptions) -> tuple[list[_Line], Array]:
+    """Steps 4 to 6: the chains, their marks, and the single glyphs a mark joins to them; with
+    a mask of the glyphs still free."""
+    chains = _without_bar_stacks(_chains(glyphs, options), glyphs, options)
     lines = [
         _Line(c.angle, c.members, [], _height(glyphs.framed(c.angle), c.members))
-        for c in _resolve(_chains(glyphs, options))
+        for c in _resolve(chains)
     ]
-    free = np.ones(count, dtype=bool)
+    free = np.ones(glyphs.count, dtype=bool)
     free[[g for line in lines for g in line.glyphs]] = False
     _attach_marks(lines, glyphs, free, options)
     free[[m for line in lines for m in line.marks]] = False
+    alone = _lone_angles(glyphs, free, options)
+    # a glyph beside a line may be its next character whatever its shape (two letters that touch
+    # are one group, wider than it is high): it may join it over a mark, like a lone one
+    provisional = {**alone, **_beside_lines(lines, glyphs, free, options)}
+    single = [
+        _Line(angle, [row], [], _height(glyphs.framed(angle), [row]), lone=True)
+        for row, angle in sorted(provisional.items())
+    ]
+    free[[line.glyphs[0] for line in single]] = False
+    lines += single
+    grown = _attach_marks(lines, glyphs, free, options)
+    free[[m for line in grown for m in line.marks]] = False
+    _attach_marks(grown, glyphs, free, options)  # a mark may stand beyond another one
     lines = _rejoin(lines, glyphs, options)
-    lines += _lone(page, glyphs, group, free, options)
+    kept: list[_Line] = []
+    for line in lines:
+        if line.lone:  # still alone: a line of its own only where it could stand as one
+            angle = alone.get(line.glyphs[0])
+            if angle is None:
+                continue
+            height = _height(glyphs.framed(angle), line.glyphs)
+            kept.append(_Line(angle, line.glyphs, line.marks, height, lone=True))
+        else:
+            kept.append(line)
+    lines = _not_in_a_row(kept, glyphs, options)
+    free[:] = True
+    free[[g for line in lines if not line.lone for g in line.glyphs + line.marks]] = False
+    return lines, free
+
+
+def _isolate(page: _Page, options: LineOptions) -> tuple[list[TextLine], Array, list[Region]]:
+    """The lines, a mask of the candidate strokes in them, and the drawings the safety net
+    found beside them."""
+    strokes = page.candidates
+    if not strokes.count:
+        return [], np.zeros(0, dtype=bool), []
+    group, glyphs = _glyphs_of(page, options)
+    count = glyphs.count
+    lines, free = _lines_of(glyphs, options)
+    alone = [line for line in lines if line.lone]
+    lines = [line for line in lines if not line.lone]
+    lines += _lone(page, glyphs, group, free, alone, options)
     prims_of = _prims_of(strokes, group, count)
     apart = _disjoint([t for line in lines for t in _text_lines(line, glyphs, options, prims_of)])
     text = _merge_contained(apart, options.line_height_max)
     used = np.zeros(int(strokes.prim.max()) + 1, dtype=bool)
     used[[p for line in text for p in line.prims]] = True
-    return text, used[strokes.prim]
+    covered = used[strokes.prim]
+    unlined = np.ones(count, dtype=bool)
+    unlined[group[covered]] = False
+    tall_low, tall_high, tall_strokes = _tall_paths(page, options)
+    loose = _Glyphs(
+        np.concatenate([glyphs.low[unlined], tall_low]),
+        np.concatenate([glyphs.high[unlined], tall_high]),
+        inked=None
+        if glyphs.inked is None
+        else np.concatenate([glyphs.inked[unlined], np.zeros(len(tall_low), dtype=bool)]),
+    )
+    of_each = np.concatenate([np.bincount(group, minlength=count)[unlined], tall_strokes])
+    text, beside = _left_beside(text, loose, of_each, options)
+    return text, covered, beside
 
 
 def _prims_of(strokes: _Strokes, group: Array, count: int) -> list[Array]:
@@ -1108,19 +1587,38 @@ def _prims_of(strokes: _Strokes, group: Array, count: int) -> list[Array]:
     return np.split(strokes.prim[order], cuts)
 
 
+def _no_turned_line(glyphs: _Glyphs, row: int, angle: int, options: LineOptions) -> bool:
+    """A glyph that alone makes no turned line: a flat stroke (a dash, a bar of ``=``, not an
+    ``I``), or one that stands taller than the range in the first direction."""
+    first = options.angles[0]
+    if not (angle - first) % 180:
+        return False
+    a0, c0, a1, c1 = glyphs.framed(angle)[row].tolist()
+    upright = glyphs.framed(first)[row].tolist()
+    thin = _PLAIN_BAR if glyphs.plain is not None and glyphs.plain[row] else _BAR
+    return a1 - a0 <= thin * (c1 - c0) or upright[3] - upright[1] > options.line_height_max
+
+
 def _lone(
-    page: _Page, glyphs: _Glyphs, group: Array, free: Array, options: LineOptions
+    page: _Page,
+    glyphs: _Glyphs,
+    group: Array,
+    free: Array,
+    single: list[_Line],
+    options: LineOptions,
 ) -> list[_Line]:
     """Step 7: a lone glyph is a line inside a bubble or a small box, or away from any drawing
-    that is not text."""
-    angles = _lone_angles(glyphs, free, options)
+    that is not text. ``single`` holds those glyphs with their marks."""
+    of_glyph = {line.glyphs[0]: line for line in single}
+    angles = {row: line.angle for row, line in of_glyph.items()}
     if not angles:
         return []
     rows = np.asarray(sorted(angles), dtype=np.int64)
     accepted = _inside_bubble(glyphs, rows, page.bubbles)
     try:
         accepted |= _inside_box(glyphs, rows, page.rects, options)
-        rest = rows[~accepted]
+        refused = np.asarray([_no_turned_line(glyphs, row, angles[row], options) for row in rows])
+        rest = rows[~accepted & ~refused]
         if len(rest):
             # the drawing that is not text: every stroke but those of the glyphs that are in a line
             # or could be one (a column of single digits is text, each beside the next)
@@ -1132,16 +1630,14 @@ def _lone(
             lined = np.zeros(glyphs.count + 1, dtype=bool)
             lined[:-1] = ~free
             lined[rows] = True
+            lined[[m for line in single for m in line.marks]] = True
             other = ~lined[owner]
             height = np.asarray([_height(glyphs.framed(angles[r]), [r]) for r in rest.tolist()])
             clear = _clear(glyphs, rest, _CLEARANCE * height, drawing.take(other), owner[other])
-            accepted[~accepted] = clear
+            accepted[~accepted & ~refused] = clear
     except _Overload:  # they cannot be judged: none of the rest is taken
         pass
-    return [
-        _Line(angles[r], [r], [], _height(glyphs.framed(angles[r]), [r]))
-        for r in rows[accepted].tolist()
-    ]
+    return [of_glyph[r] for r in rows[accepted].tolist()]
 
 
 def isolate(columns: Mapping[str, Sequence[int]], options: LineOptions) -> Isolation:
@@ -1153,7 +1649,7 @@ def isolate(columns: Mapping[str, Sequence[int]], options: LineOptions) -> Isola
     rows = _rows(columns, options)
     try:
         page = _page(columns, rows, options)
-        text, covered = _isolate(page, options)
+        text, covered, beside = _isolate(page, options)
     except _Overload:
         return Isolation((), (), (), rows.strokes, 0.0, True)
     left = page.candidates.take(~covered)
@@ -1161,7 +1657,7 @@ def isolate(columns: Mapping[str, Sequence[int]], options: LineOptions) -> Isola
     return Isolation(
         lines=tuple(text),
         bubbles=tuple(page.bubbles[:MAX_BUBBLES]),
-        uncovered=tuple(_uncovered(left, options)),
+        uncovered=tuple(_uncovered(left, options) + beside),
         strokes=page.candidates.count,
         covered=round(share, 4),
         truncated=False,

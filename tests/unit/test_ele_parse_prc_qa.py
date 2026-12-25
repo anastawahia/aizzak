@@ -4,8 +4,8 @@ Two kinds of test:
 
 * AC-C-6: without ``recognize`` the page is shaped as 2.2.0 shaped it, over every kind of
   primitive (nothing else failed when a key was added or a primitive was marked as text).
-* QA-C-1 to QA-C-5: text that comes out wrong. Each is a strict ``xfail`` with its bug id: it
-  turns red the day the fault is fixed, and the marker goes. The first four need no model.
+* QA-C-1 to QA-C-4: text that came out wrong, fixed in the first rework round
+  (``inc-2/pr-c/design.md`` 3.11). They need no model. QA-C-5 is still open.
 """
 
 from __future__ import annotations
@@ -26,11 +26,6 @@ from tests.unit.test_ele_parse_recognize import (
     _page,
     _pdf,
 )
-
-
-def _bug(number: int, why: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(strict=True, reason=f"QA-C-{number}: {why}")
-
 
 # ------------------------------------------------------------------ AC-C-6: the shape of 2.2.0
 _PAGE_KEYS_2_2_0 = {
@@ -128,7 +123,6 @@ def test_qa_c_control_a_filled_identifier_is_one_line_from_its_first_character()
     assert line.angle == 0 and line.box[0] == pytest.approx(start, abs=1.0)
 
 
-@_bug(1, "the inner contour of a filled 0 takes the link of the letter before it")
 def test_qa_c1_no_placement_of_a_filled_identifier_loses_its_first_letters() -> None:
     """``-M08`` in 10 pt Helvetica: at some sub-point positions the line starts at ``0``."""
     table, starts = _outlined("-M08", 10, "helv", places=24)
@@ -137,7 +131,6 @@ def test_qa_c1_no_placement_of_a_filled_identifier_loses_its_first_letters() -> 
     assert sorted(line.box[0] for line in found) == pytest.approx(sorted(starts), abs=1.5)
 
 
-@_bug(2, "the two bars of = become a vertical line of their own and leave the identifier")
 def test_qa_c2_the_equals_sign_stays_in_its_line() -> None:
     table, (start,) = _outlined("=B2", 12, "helv")
     found = _isolated(table)
@@ -145,13 +138,11 @@ def test_qa_c2_the_equals_sign_stays_in_its_line() -> None:
     assert found[0].box[0] == pytest.approx(start, abs=1.5)
 
 
-@_bug(3, "one character after a colon or a dot is left out of the line before it")
 def test_qa_c3_a_terminal_number_after_a_colon_is_one_line() -> None:
     table, _starts = _outlined("-X12:3", 10, "cour")
     assert len(_isolated(table)) == 1
 
 
-@_bug(4, "a glyph wider than glyph_max_pt is dropped and the rest is reported as the line")
 def test_qa_c4_a_line_inside_the_height_range_is_whole_or_absent() -> None:
     """16 pt Helvetica: the capitals are 11.6 pt high (range 5 to 16), ``W`` is 15 pt wide."""
     table, (start,) = _outlined("-W0815", 16, "helv")
@@ -177,7 +168,6 @@ def _tall(page: Any, origin: tuple[float, float], text: str, height: float) -> i
     return drawn
 
 
-@_bug(4, "a stroke longer than max_stroke_pt (12) is dropped from a line 14 pt high")
 def test_qa_c4_single_strokes_14_points_high_are_whole_or_absent() -> None:
     with pymupdf.open() as document:
         page = document.new_page(width=300, height=100)
@@ -190,7 +180,7 @@ def test_qa_c4_single_strokes_14_points_high_are_whole_or_absent() -> None:
 # ------------------------------------------------------------------ live_ocr: the real engine
 @pytest.mark.live_ocr
 @_NEEDS_OCR
-@_bug(5, "text that reads downwards is accepted upside down, read upwards")
+@pytest.mark.xfail(strict=True, reason="QA-C-5: text that reads downwards is accepted upside down")
 @pytest.mark.parametrize("text", ["X7", "E5"])
 def test_qa_c5_live_downward_text_is_not_accepted_upside_down(tmp_path: Path, text: str) -> None:
     def draw(page: Any) -> None:

@@ -36,12 +36,12 @@ DEFAULT_ANGLES: Final = (0, 90)
 # ``options.lines``: name to (default, lowest, highest) (LLD 3.2.5; ``lines.LineOptions`` has
 # the same defaults, and a test holds them together)
 LINE_OPTIONS: Final[Mapping[str, tuple[float, float, float]]] = {
-    "max_stroke_pt": (12.0, 2.0, 40.0),
+    "max_stroke_pt": (18.0, 2.0, 40.0),
     "line_height_min": (5.0, 2.0, 60.0),
     "line_height_max": (16.0, 2.0, 60.0),
     "glyph_join_pt": (0.6, 0.05, 3.0),
     "glyph_min_pt": (0.8, 0.05, 60.0),
-    "glyph_max_pt": (14.0, 0.05, 60.0),
+    "glyph_max_pt": (24.0, 0.05, 60.0),
     "gap_ratio": (0.9, 0.05, 10.0),
     "overlap_ratio": (0.6, 0.05, 1.0),
     "word_gap_ratio": (0.45, 0.05, 10.0),
