@@ -81,6 +81,7 @@
 | قبل `G2` | **المالك:** مراجعة وسم 14 صفحة أخرى على الأقل ونص 200 سطر (`H3`) | LLD §2.4 |
 | `G2` | **qa-engineer:** دوائر الأطراف الصغيرة (دون 9.6 pt) الملاصقة لنص: هل تُقرأ `Q`؟ | [`design.md`](inc-2/pr-c/design.md) §3.8 |
 | `G2` | **backend-developer:** أعلى رموز وبايتات نص للصفحة في `f1_ms1.py`، وتجربة صفحة واحدة عبر `docker run` أولاً | [`design.md`](inc-2/pr-c/design.md) §3.10 |
+| `PR‑F` وما بعده | **backend-developer:** معرّف من سطر `doubtful` يصير `needs_review` ولا يُعتمد حقيقة | [`design.md`](inc-2/pr-c/design.md) §3.12 |
 | `G2`، وشرط لـ`PR‑F` | **qa-engineer ثم المالك:** S‑35: حدّ ذاكرة ابن التعرّف. 1,280 MiB ضيق (قيس 1,240 في صفحة عدائية)، واثنان عند 2,560 فوق سقف الحاوية | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | قبل `PR‑F` | **backend-developer:** S‑34: S‑26 تشمل التعرّف والمسح (صفحة عدائية تحجز خانة 45 ث، والطلب حتى 300). وعند تثبيت النموذج يُفحص أنه بلا `external_data` (S‑32) | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | `G2` | **qa-engineer:** النص العمودي: نصف السطور الصحيحة لا يُعتمد لأن قراءته المقلوبة عالية الثقة. يُضبط `STROKED_MARGIN`، ويُجرَّب حسم الاتجاه من سطور الصفحة. ومعه 180° والمائل ونص يلامس سلكاً | [`design.md`](inc-2/pr-c/design.md) §3.11 |
