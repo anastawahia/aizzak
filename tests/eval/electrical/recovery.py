@@ -7,7 +7,9 @@ pins it on made-up text. ``f1_ms1.py`` feeds it.
   line. Identifiers are compared **per page**, each one once a page: one that is printed twice, or
   read by both the line and the scan, counts once.
 * **Exact match**: the share of the truth's identifiers that were found, kind and convention
-  included.
+  included, in a line the recogniser was sure enough of: the same threshold as for the wrong
+  forms, so that neither count takes what the other would not. ``exact_without_threshold`` is
+  said beside it and judges nothing.
 * **Wrong forms**: among the identifiers accepted automatically (a valid shape, from a line the
   recogniser was sure enough of), the share that is not in the page's truth.
 * **Character accuracy**: over the lines of which the truth has the text, one minus the edit
@@ -98,6 +100,7 @@ class PageScore:
     wrong: int = 0
     characters: int = 0
     edits: int = 0
+    exact_any: int = 0  # found however weakly it was read
     # by kind and by convention: (truth, exact, accepted, wrong)
     cells: Mapping[tuple[str, str], tuple[int, int, int, int]] | None = None
 
@@ -112,15 +115,18 @@ def score_page(
 ) -> PageScore:
     wanted = set(truth)
     read: set[Identifier] = set()
+    sure: set[Identifier] = set()  # read with the confidence that counts
     accepted: set[Identifier] = set()
     for line in found:
         for identifier, valid in identifiers(parser, line.text):
             read.add(identifier)
-            if valid and line.confidence >= accepted_confidence:
-                accepted.add(identifier)
+            if line.confidence >= accepted_confidence:
+                sure.add(identifier)
+                if valid:
+                    accepted.add(identifier)
     wrong = accepted - wanted
     cells: dict[tuple[str, str], list[int]] = {}
-    for position, members in enumerate((wanted, wanted & read, accepted, wrong)):
+    for position, members in enumerate((wanted, wanted & sure, accepted, wrong)):
         for kind, convention, _canonical in members:
             for cell in (("kind", kind), ("convention", convention or "none")):
                 cells.setdefault(cell, [0, 0, 0, 0])[position] += 1
@@ -137,7 +143,8 @@ def score_page(
         edits += min(distance(text, answer), len(text))
     return PageScore(
         truth=len(wanted),
-        exact=len(wanted & read),
+        exact=len(wanted & sure),
+        exact_any=len(wanted & read),
         accepted=len(accepted),
         wrong=len(wrong),
         characters=characters,
@@ -153,8 +160,10 @@ def _share(part: int, whole: int) -> float | None:
 def summary(pages: Iterable[PageScore]) -> dict[str, object]:
     """The counts added up, the three rates (``None``: not measured) and the breakdown."""
     totals = [0, 0, 0, 0, 0, 0]
+    exact_any = 0
     cells: dict[tuple[str, str], list[int]] = {}
     for page in pages:
+        exact_any += page.exact_any
         for i, value in enumerate(
             (page.truth, page.exact, page.accepted, page.wrong, page.characters, page.edits)
         ):
@@ -178,6 +187,7 @@ def summary(pages: Iterable[PageScore]) -> dict[str, object]:
         "truth_identifiers": truth,
         "exact": exact,
         "exact_rate": _share(exact, truth),
+        "exact_without_threshold": exact_any,
         "accepted": accepted,
         "wrong": wrong,
         "wrong_rate": _share(wrong, accepted),
