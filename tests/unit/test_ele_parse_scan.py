@@ -7,6 +7,7 @@ ONNX Runtime. The ``live_ocr`` test runs the real one (see ``test_ele_parse_reco
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import subprocess
@@ -609,8 +610,17 @@ def test_the_server_answers_scan(server: app.EleParseServer) -> None:
     # a body of schema 2 may be 16 KiB
     long = {**body, "options": {"scan_confidence_factor": 0.5}, "file": FILE + " " * 8_000}
     assert _ask(server, "POST", path, long)[0] == 400
-    status, data = _ask(server, "POST", path, {**body, "file": "x" * 17_000})
-    assert status == 400 and b"at most 16384" in data
+    # one that declares more is refused unread. Only the length is sent: a body still being
+    # written when the server closes can lose the answer to a reset of the connection (CR-C-19)
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=60)
+    try:
+        connection.putrequest("POST", path)
+        connection.putheader("Content-Length", "17000")
+        connection.endheaders()
+        response = connection.getresponse()
+        assert response.status == 400 and b"at most 16384" in response.read()
+    finally:
+        connection.close()
 
 
 @pytest.mark.parametrize("models_there", [False, True], ids=["no models", "no detector"])
