@@ -9,7 +9,7 @@
 | نوع الوثيقة | تصميم عالي المستوى فقط: مكوّنات ومنافذ وعقود على مستوى المورد والحدث. **لا شيفرة ولا DDL ولا تواقيع** |
 | الإصدار | 0.22 (مسودة للمراجعة، بعد تصميم INC‑2 `PR‑C`) |
 | التاريخ | 2026-12-24 |
-| المدخل الملزم | [`requirements.md`](requirements.md) الإصدار 0.22؛ القرارات SRS D-01..D-38 محسومة |
+| المدخل الملزم | [`requirements.md`](requirements.md) الإصدار 0.23؛ القرارات SRS D-01..D-39 محسومة |
 | المدخل المساند | [`../research/ele-open-source/`](../research/ele-open-source/) (`00-summary.md`، `02-techniques-matrix.md`، `01-catalog.md`، `03-datasets-and-benchmarks.md`) |
 | الوثائق الحاكمة | `CLAUDE.md`، `docs/architecture.md` (arch D‑01…D‑26)، `docs/design/00…12`، `docs/design/openapi.yaml`، `.importlinter`، `docker-compose.yml`، `docker-compose.gpu.yml`، `docs/deploy-server.md` |
 | الحالة | مسودة. لا قرار ⚠️ معلّقاً كاملاً. بقي قرار محسوم جزئياً (DEC‑07، §18.3: بقيت ترقية التضمين وحدها)، وهو يحجب INC‑8P وحده. وفرع GPU في INC‑3 شرطي يقرره قياس تلك الزيادة، لا قرار معلّق. وتسعة عشر قراراً محسوماً (DEC‑01..DEC‑06، DEC‑08..DEC‑20)، آخرها DEC‑20 (2026-11-08، SRS D-36). وفي §18.4 صفوف التعارض التسعة بين SRS ووثائق المنصة كلها محسومة: واحد بـSRS D-22، وواحد بـDEC‑02، وواحد بـDEC‑08، وواحد بـDEC‑10، وواحد بـDEC‑11، وواحد بـDEC‑12، وواحد بـDEC‑15، وواحد بـDEC‑17، وآخر في التصميم |

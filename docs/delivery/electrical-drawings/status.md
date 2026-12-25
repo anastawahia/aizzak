@@ -4,7 +4,7 @@
 
 - **المعرّف:** `electrical-drawings`
 - **المشروع/المستودعات:** `/home/AIZZAK` (المنصة فقط؛ لا مستودع واجهة أمامية)
-- **الوثائق:** [المتطلبات](docs/requirements.md) 0.22، و[HLD](docs/hld.md) 0.22، و[LLD لـINC‑2](docs/lld-inc-2.md) 0.7
+- **الوثائق:** [المتطلبات](docs/requirements.md) 0.23، و[HLD](docs/hld.md) 0.22، و[LLD لـINC‑2](docs/lld-inc-2.md) 0.7
 - **الزيادة الجارية:** INC‑2. دُمج منها `PR‑A` و`PR‑B` و`PR‑B2` و`PR‑B3`، والجاري `PR‑C`، والباقي `PR‑D` إلى `PR‑I` (LLD §6.1)
 - **آخر تحديث:** 2026-12-24
 
@@ -30,7 +30,7 @@
 | 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الجولة 2: FAIL (QA‑C‑6 مانعة، وQA‑C‑7 تراجع). وما عداهما أخضر |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS** مرتين (حتى `947cefd`)، وأُغلقت S‑30 وS‑32 وS‑33، وفرق الجولة 3 يُراجع بعدها ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL** مرتين، والمفتوحة CR‑C‑13 مانعة ([`review.md`](inc-2/pr-c/review.md)) |
 | 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
-| 11 | بوابة `G1`: التراخيص | بشري | ⏸ | `inc-2/notices.md` | شرط قبل الدمج |
+| 11 | بوابة `G1`: التراخيص | بشري | ✅ | [`notices.md`](inc-2/notices.md) | 2026-12-25، بالتوصيات (SRS D-39). استثناء Intel IPP وOpenSSL 1.1.1w مؤقت |
 | 12 | بوابة ② الدمج | بشري | ⏸ | | |
 | 13 | النشر إلى staging | devops-engineer | ⏭ | | لا هدف staging (CLAUDE.md) |
 | 14 | بوابة ③ الإنتاج | بشري | ⏭ | | الموجة 8 مؤجّلة |
@@ -53,7 +53,7 @@
 للدورة الجارية وحدها. القرارات السابقة في سجل كل زيادة.
 
 - **C‑Q‑1 (المالك، 2026-12-24): (ب)،** لا RapidOCR ولا OpenCV في `ele-parse`؛ ONNX Runtime وNumPy وحدهما. طُبّق في LLD 0.7 وHLD 0.22.
-- **C‑Q‑2 (المالك، 2026-12-24): (أ)،** تُقَرّ التراخيص المضمَّنة الأربعة في `onnxruntime` و`numpy` وحدهما (SRS D-38). وتبقى `G1` على `notices.md` كاملاً قبل الدمج.
+- **C‑Q‑2 (المالك، 2026-12-24): (أ)،** تُقَرّ التراخيص المضمَّنة الأربعة في `onnxruntime` و`numpy` وحدهما (SRS D-38). وقُبلت `G1` في 2026-12-25 (SRS D-39).
 
 ## المتابعات المفتوحة
 
@@ -109,6 +109,7 @@
 | ⏰ قبل 2027-01-31 | حذف استثناء `CVE-2026-137940` في `pillow` حين يصدر الإصلاح، وإلا فشل `supply-chain` بعد هذا التاريخ | LLD §7.1 (`INC2‑Q‑7`) |
 | عيّنات أوسع | أربع مجموعات على الأقل من موردين مختلفين (SRS §8.3). ينتظرها قياس M‑32، والعتبات والقبول الآلي (`INC1‑R‑15`، `INC1‑R‑16`)، وإرخاء قاعدة الخطية (#8 من `PR‑A`) | [سجل INC‑1](inc-1/log.md) |
 | قبل تفعيل ملف `electrical` في Compose | قرار دفتر الموارد عند `large` | [سجل INC‑1](inc-1/log.md) |
+| قبل أول نشر على خادم | **devops-engineer:** بناء OpenCV لصورة `app` بلا Intel IPP وبلا FFmpeg، وبه ينتهي الاستثناء المؤقت (SRS D-39، ث‑21) | [`notices.md`](inc-2/notices.md) |
 | قبل أول نشر على خادم | `INC1‑R‑19` (صورة `app`)، و`INC1‑R‑20` (PyMuPDF بلا عزل في `worker-knowledge`)، وث‑1 (`embedding`)، وبقية C‑12، وPD‑5 إلى PD‑7 | `docs/lld-inc-1.md` §7.3، و`inc-1/pr-d/security-review.md` |
 | قبل الإنتاج | `INC1‑R‑17` (عزل أقوى بين المستأجرين في `ele-parse`)، وC‑6 (التقاسم العادل للطابور) | `docs/lld-inc-1.md` §7.3 |
 | ⏰ قبل الإنتاج أو الإتاحة عبر الشبكة | **المالك:** ترخيص المنصة، AGPL-3.0 أو استبدال المكتبات المرخصة بها (DEC‑10، SRS D-24) | [سجل INC‑0](inc-0/log.md) |
