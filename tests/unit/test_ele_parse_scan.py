@@ -247,6 +247,17 @@ def test_cr_c_3_a_part_of_a_line_never_replaces_the_line(outer_first: bool) -> N
     assert scan.unique([*found, other]) == [0 if outer_first else 1, 2]
 
 
+def test_cr_c_15_a_part_goes_only_for_a_box_that_stayed() -> None:
+    outer, first, second = _quad(100, 100), _quad(75, 100, 50, 16), _quad(130, 100, 40, 16)
+    # the whole line is read worse than one of its halves, which says other than it does: the
+    # whole line goes, and so its other half comes back
+    found = [(outer, "-X12:8", 0.70), (first, "-X12", 0.99), (second, ":3", 0.99)]
+    assert scan.unique(found) == [1, 2]
+    # read as well as its halves say it, the whole line stays and both halves go
+    found = [(outer, "-X12:3", 0.70), (first, "-X12", 0.99), (second, ":3", 0.99)]
+    assert scan.unique(found) == [0]
+
+
 def test_slanted_lines_that_share_only_their_upright_boxes_stay() -> None:
     a = _quad(200, 200, 300, 20, 30)
     b = _quad(240, 230, 300, 20, 30)  # parallel, one line below

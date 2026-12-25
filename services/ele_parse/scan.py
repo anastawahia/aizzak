@@ -459,10 +459,11 @@ def _alike(text: str) -> str:
 
 
 def unique(found: Sequence[tuple[Array, str, float]]) -> list[int]:
-    """The positions of ``(corners, text, confidence)`` that stay. First, a box that lies in
-    another and reads a part of its text goes, however sure it is: a part of an identifier must
-    not replace it. Of the rest, surest first: two that overlap by half and read alike are one,
-    and so are two of which one lies in the other."""
+    """The positions of ``(corners, text, confidence)`` that stay. First, among the boxes that lie
+    in no other whose text holds theirs, surest first: two that overlap by half and read alike
+    are one, and so are two of which one lies in the other. Then a box that does lie in one is a
+    part of it and goes, however sure it is (a part of an identifier must not replace it), if
+    that one stayed; if it did not, the part is judged like the rest."""
     corners = [item[0] for item in found]
     texts = [_alike(item[1]) for item in found]
     areas = [_area([(float(x), float(y)) for x, y in c]) for c in corners]
@@ -485,11 +486,12 @@ def unique(found: Sequence[tuple[Array, str, float]]) -> list[int]:
         return overlap(corners[i], corners[j]) >= _INSIDE * areas[i]
 
     every = np.arange(len(found))
-    whole = [
-        i for i in range(len(found)) if not any(j != i and part_of(i, j) for j in near(i, every))
-    ]
+    holders = [{j for j in near(i, every) if j != i and part_of(i, j)} for i in range(len(found))]
     kept: list[int] = []
-    for i in sorted(whole, key=lambda i: (-found[i][2], -areas[i], i)):
+    # a box lies in fewer boxes than any part of it does: a holder is judged before its parts
+    for i in sorted(range(len(found)), key=lambda i: (len(holders[i]), -found[i][2], -areas[i], i)):
+        if not holders[i].isdisjoint(kept):
+            continue
         for j in near(i, np.asarray(kept, dtype=np.int64)):
             shared = overlap(corners[i], corners[j])
             if shared >= _INSIDE * min(areas[i], areas[j]):
