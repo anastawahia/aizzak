@@ -92,6 +92,7 @@ _TWO: Final = 2
 _MOSTLY: Final = 0.7
 # a glyph with more rings times paths than this is not compared: its line is doubtful
 _MOST_RINGED: Final = 4096
+_MOST_STUBS: Final = 8  # primitives of a wire beyond the circle at an end of a line
 # a path of at least this many curves may be a ring around characters
 _RING_CURVES: Final = 3
 # two lines that share this much of the lower one, across, can be beside each other
@@ -2614,9 +2615,10 @@ def _separator(
         thin = high[own, axis] - low[own, axis] <= _THIN_PT
         return 1 if sticks and thin else 0
     strokes = page.candidates
-    held = np.zeros(strokes.count, dtype=bool)
-    for prim in np.asarray(line.prims).tolist():
-        held[slice(*np.searchsorted(strokes.prim, (prim, prim + 1)))] = True
+    # the strokes of this line alone: a mask over those of the page would cost the page per line
+    every = np.asarray(line.prims, dtype=np.int64)
+    start = np.searchsorted(strokes.prim, every)
+    held = ranges(start, np.searchsorted(strokes.prim, every, side="right") - start)
     a = np.minimum(strokes.a[held], strokes.b[held])
     b = np.maximum(strokes.a[held], strokes.b[held])
     at = (a[:, axis] <= u + _AT_PT) & (b[:, axis] >= u - _AT_PT)
@@ -2643,8 +2645,9 @@ def _loose_ends(
     taken = [
         (number, which)
         for number, found in cuts.items()
+        for own in (set(lines[number].prims),)
         for which in found
-        if int(drawing.prim[which]) in set(lines[number].prims)
+        if int(drawing.prim[which]) in own
     ]
     if not taken:
         return set()
@@ -2782,13 +2785,21 @@ def _rounded(lines: list[TextLine], page: _Page, options: LineOptions) -> list[T
         return lines
     low, high = _stroke_boxes(page)
     ends: list[tuple[int, int, bool, bool]] = []  # line, path, differs, plainly
+    unjudged: set[int] = set()
+    looked = 0
     leads: dict[int, list[int]] = {}  # position in ``ends`` to the paths of the wire stubs
     for index, line in enumerate(lines):
         prims = np.asarray(line.prims, dtype=np.int64)
         numbers = page.path[prims]
         if not round_[numbers].any():
             continue
-        for number in np.unique(numbers[round_[numbers]]).tolist():
+        for number in _at_an_end(
+            line, numbers, round_, (round_low, round_high), low[prims], high[prims]
+        ):
+            looked += len(prims)
+            if looked > MAX_PAIRS // 10:
+                unjudged.add(index)
+                break
             mine, rest = prims[numbers == number], prims[numbers != number]
             box = (round_low[number], round_high[number])
             stubs = _stubs(line, page, box, rest, low, high)
@@ -2798,11 +2809,11 @@ def _rounded(lines: list[TextLine], page: _Page, options: LineOptions) -> list[T
                     leads[len(ends)] = page.path[rest[stubs]].tolist()
                 ends.append((index, number, *verdict))
     if not ends:
-        return lines
+        return _without_rounds(list(lines), page, {}, unjudged, low, high)
     wired = _wired(lines, page, options, ends, round_low, round_high)
     result = list(lines)
     gone: dict[int, list[int]] = {}
-    doubted: set[int] = set()
+    doubted = set(unjudged)
     for position, ((index, number, differs, plainly), wire) in enumerate(
         zip(ends, wired, strict=True)
     ):
@@ -2812,6 +2823,26 @@ def _rounded(lines: list[TextLine], page: _Page, options: LineOptions) -> list[T
         elif attached or differs:
             doubted.add(index)
     return _without_rounds(result, page, gone, doubted, low, high)
+
+
+def _at_an_end(
+    line: TextLine,
+    numbers: Array,
+    round_: Array,
+    boxes: tuple[Array, Array],
+    low: Array,
+    high: Array,
+) -> list[int]:
+    """The round paths among ``numbers``, those of the primitives of ``line`` (boxed by ``low``
+    and ``high``), past whose middle few others reach: it spares judging every one of a long row
+    of circles against the whole row."""
+    axis = 1 if line.angle % 180 else 0
+    paths, own = np.unique(numbers[round_[numbers]], return_counts=True)
+    start, stop = boxes[0][paths, axis], boxes[1][paths, axis]
+    middle, quarter = (start + stop) / 2, (stop - start) / 4
+    after = len(numbers) - np.searchsorted(np.sort(high[:, axis]), middle + quarter, side="right")
+    before = np.searchsorted(np.sort(low[:, axis]), middle - quarter, side="left")
+    return [int(p) for p in paths[np.minimum(after, before) <= own + _MOST_STUBS].tolist()]
 
 
 def _without_rounds(

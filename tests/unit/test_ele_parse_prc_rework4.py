@@ -252,3 +252,17 @@ def test_nested_boxes_of_one_text_are_not_all_compared(monkeypatch: pytest.Monke
     monkeypatch.setattr(scan, "overlap", counted)
     assert len(scan.unique(found)) == 1
     assert calls[0] <= count * (scan._MOST_HOLDERS + 2)
+
+
+def test_only_the_circles_near_an_end_of_a_long_row_are_judged() -> None:
+    count, strokes = 100, 8
+    numbers = np.repeat(np.arange(count), strokes)
+    boxes = (
+        np.array([[10.0 * i, 0.0] for i in range(count)]),
+        np.array([[10.0 * i + 8, 8.0] for i in range(count)]),
+    )
+    low, high = boxes[0][numbers], boxes[1][numbers]
+    line = lines.TextLine(0, (0, 0, 998, 8), 8.0, tuple(range(len(numbers))), ((0, 0, 998, 8),))
+    judged = lines._at_an_end(line, numbers, np.ones(count, dtype=bool), boxes, low, high)
+    assert {0, count - 1} <= set(judged)
+    assert len(judged) <= 2 * (1 + lines._MOST_STUBS // strokes + 1)
