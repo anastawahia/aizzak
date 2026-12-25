@@ -62,6 +62,8 @@ _LEVEL_COS: Final = math.cos(math.radians(5.0))
 _LONG: Final = 2.0  # a box longer than this times its height has a direction of its own
 _SAME_IOU: Final = 0.5
 _INSIDE: Final = 0.9  # of the smaller box: it is "contained"
+# of the boxes one lies in, no more than this are told apart
+_MOST_HOLDERS: Final = 32
 _MAX_CROP_PX: Final = 8 * recognize.MAX_WIDTH_PX
 _CUT_FROM_PX: Final = recognize.MAX_WIDTH_PX // 2
 _SPACE_PX: Final = 14  # a blank this wide, at 48 pixels of height, is a space between words
@@ -486,10 +488,34 @@ def unique(found: Sequence[tuple[Array, str, float]]) -> list[int]:
         return overlap(corners[i], corners[j]) >= _INSIDE * areas[i]
 
     every = np.arange(len(found))
-    holders = [{j for j in near(i, every) if j != i and part_of(i, j)} for i in range(len(found))]
+    sizes = np.asarray(areas)
+
+    def holders_of(i: int) -> set[int]:
+        """The boxes ``i`` lies in, the largest first and no more than ``_MOST_HOLDERS``."""
+        others = every[every != i]
+        # what two boxes share is no more than what their upright outlines share
+        wide = np.minimum(boxes[others, 2], boxes[i, 2]) - np.maximum(boxes[others, 0], boxes[i, 0])
+        high = np.minimum(boxes[others, 3], boxes[i, 3]) - np.maximum(boxes[others, 1], boxes[i, 1])
+        others = others[(wide > 0) & (high > 0) & (wide * high >= _INSIDE * areas[i])]
+        held: set[int] = set()
+        for j in others[np.argsort(-sizes[others], kind="stable")].tolist():
+            if part_of(i, j):
+                held.add(j)
+                if len(held) == _MOST_HOLDERS:
+                    break
+        return held
+
+    holders = [holders_of(i) for i in range(len(found))]
     kept: list[int] = []
+
     # a box lies in fewer boxes than any part of it does: a holder is judged before its parts
-    for i in sorted(range(len(found)), key=lambda i: (len(holders[i]), -found[i][2], -areas[i], i)):
+    def turn(i: int) -> tuple[int, float, float, int]:
+        # past the cap the number says nothing of which holds which: the larger go first
+        if len(holders[i]) == _MOST_HOLDERS:
+            return _MOST_HOLDERS, -areas[i], -found[i][2], i
+        return len(holders[i]), -found[i][2], -areas[i], i
+
+    for i in sorted(range(len(found)), key=turn):
         if not holders[i].isdisjoint(kept):
             continue
         for j in near(i, np.asarray(kept, dtype=np.int64)):
