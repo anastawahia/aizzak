@@ -12,16 +12,16 @@ No test is skipped for a missing Landlock: a host without it cannot run the serv
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
 import resource
-import socket
 import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -37,8 +37,21 @@ from services.ele_parse import (
 )
 from services.ele_parse.__main__ import EXIT_NOT_LOCKED, main
 
+from tests.unit.support_ele_parse_lock import (
+    _ENGINE_STUB,
+    _LIMITS,
+    _PRELUDE,
+    _UNLOCKED,
+    _child_argv,
+    _free_port,
+    _output,
+    _probe,
+    _python,
+    _requests,
+    _start_victim,
+)
+
 ROOT: Final = sandbox.ROOT
-_LIMITS: Final = ("--memory-mb", "1024", "--cpu-seconds", "30")
 _X86: Final = os.uname().machine == "x86_64"
 
 
@@ -48,105 +61,6 @@ def test_this_host_can_lock() -> None:
     except sandbox.LockUnavailable as exc:
         pytest.fail(f"this host cannot lock the ele-parse child, so its tests cannot pass: {exc}")
     assert abi >= 1 and abi == lockdown.landlock_abi()
-
-
-# ---------------------------------------------------------------------- what runs in the child
-_PRELUDE: Final = """
-import ctypes, errno, fcntl, json, mmap, os, resource, signal, socket, struct, sys, threading, time
-from services.ele_parse import child, lockdown, sandbox
-
-libc = ctypes.CDLL(None, use_errno=True)
-libc.syscall.argtypes = [ctypes.c_long] * 7
-libc.syscall.restype = ctypes.c_long
-libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
-ARM = os.uname().machine == "aarch64"
-
-
-def nr(x86, arm):
-    return arm if ARM else x86
-
-
-def text(value):
-    return ctypes.create_string_buffer(os.fsencode(value))
-
-
-def raw(number, *args):
-    values = [ctypes.addressof(a) if isinstance(a, ctypes.Array) else a for a in args]
-    ctypes.set_errno(0)
-    result = libc.syscall(number, *values, *[0] * (6 - len(values)))
-    if result < 0:
-        raise OSError(ctypes.get_errno(), "refused")
-    return result
-
-
-def spawn(number, *args):
-    if raw(number, *args) == 0:  # a new process that should not exist: it leaves at once
-        os._exit(0)
-
-
-def attempt(action):
-    try:
-        action()
-    except OSError as exc:
-        return errno.errorcode.get(exc.errno, str(exc.errno))
-    except RuntimeError:
-        return "RuntimeError"
-    return "OK"
-
-
-def outcomes(actions):
-    return {name: attempt(action) for name, action in actions.items()}
-
-
-def read(path):
-    with open(path, "rb", buffering=0) as handle:
-        handle.read(5)
-
-
-def use(flags, path):
-    os.close(os.open(path, flags, 0o600))
-"""
-
-_UNLOCKED: Final = "lockdown.lock = lambda *args, **kwargs: None\n"
-
-
-def _python(
-    program: str, request: object, *, args: Sequence[str] = (), timeout: float = 60
-) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        [sys.executable, "-c", program, *args],
-        input=json.dumps(request).encode(),
-        capture_output=True,
-        cwd=ROOT,
-        env=sandbox.child_env(),
-        start_new_session=True,
-        timeout=timeout,
-        check=False,
-    )
-
-
-def _probe(
-    probes: str,
-    request: dict[str, Any],
-    *,
-    unlocked: bool = False,
-    threads: bool = False,
-    before: str = "",
-) -> dict[str, Any]:
-    """What ``probes(request)`` found inside a child that ran ``child.main``."""
-    argv = [*_LIMITS, *(["--threads"] if threads else [])]
-    program = (
-        _PRELUDE
-        + probes
-        + "\nchild.handle = lambda request: {'ok': True, 'result': probes(request)}\n"
-        + (_UNLOCKED if unlocked else "")
-        + before
-        + f"sys.exit(child.main({argv!r}))\n"
-    )
-    done = _python(program, request)
-    assert done.returncode == 0, done.stderr.decode()
-    result: dict[str, Any] = json.loads(done.stdout)["result"]
-    return result
 
 
 # ------------------------------------------------------------------------------------- fixtures
@@ -177,10 +91,6 @@ def stage(tmp_path: Path) -> dict[str, str]:
     other = _pdf(tmp_path / "stage" / "ws2" / "b.pdf")
     (tmp_path / "stage" / "ws1" / "link.pdf").symlink_to(other)
     return {"path": str(own), "other": str(other), "stage": str(tmp_path / "stage")}
-
-
-def _start_victim() -> subprocess.Popen[bytes]:
-    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
 
 
 @pytest.fixture
@@ -550,24 +460,14 @@ _AFTER_THE_OPERATION: Final = """
 real = child.handle
 
 
-def handle(request):
-    answer = real(request)
+def handle(request, *engine):
+    answer = real(request, *engine)
     sys.stderr.write(json.dumps(few()))
     return answer
 
 
 child.handle = handle
 """
-
-
-def _requests(path: str) -> dict[str, dict[str, Any]]:
-    return {
-        "open": {"op": "open", "path": path},
-        "summary": {"op": "summary", "path": path},
-        "pages": {"op": "pages", "path": path, "first": 1, "last": 2, "token_sample": 50},
-        "extract": {"op": "extract", "path": path, "page": 1, "outline": True},
-        "render": {"op": "render", "path": path, "page": 1, "levels": [0, 1]},
-    }
 
 
 @pytest.mark.parametrize("unlocked", [False, True], ids=["locked", "control"])
@@ -578,8 +478,9 @@ def test_ac6_the_attempts_are_refused_in_every_operation(
     program = (
         _refusals(stage["other"], str(tmp_path / "written"))
         + _AFTER_THE_OPERATION
+        + _ENGINE_STUB
         + (_UNLOCKED if unlocked else "")
-        + "sys.exit(child.main(['--memory-mb', '1280', '--cpu-seconds', '60']))\n"
+        + f"sys.exit(child.main({_child_argv(_requests(stage['path'])[op])!r}))\n"
     )
     done = _python(program, _requests(stage["path"])[op])
     assert done.returncode == 0, done.stderr.decode()
@@ -634,8 +535,8 @@ sys.exit(child.main())
         assert main(command) == 0
     assert "failed" not in json.loads((tmp_path / "e" / "p2.json").read_text())
     assert list((tmp_path / "r").rglob("*.png"))
-    # lock+summary+pages, lock+open+two pages, lock+render
-    assert len(argvs) == 9 and all(argv[2] == program for argv in argvs)
+    # two locks (without and with threads)+summary+pages, +open+two pages, +render
+    assert len(argvs) == 12 and all(argv[2] == program for argv in argvs)
 
 
 # ------------------------------------------------------------------------- AC-B3-7: threads
@@ -663,7 +564,13 @@ def probes(request):
 def test_ac7_with_threads_a_thread_runs_under_the_same_refusals(
     stage: dict[str, str], victim: subprocess.Popen[bytes]
 ) -> None:
-    found = _probe(_IN_A_THREAD, {**stage, "victim": victim.pid}, threads=True)
+    """The first filter alone: ``seal``, which would refuse the thread, is left out."""
+    found = _probe(
+        _IN_A_THREAD,
+        {**stage, "victim": victim.pid},
+        threads=True,
+        before="lockdown.seal = lambda: None\n",
+    )
     refused = {
         "signal": "ENOSYS",
         "other file": "EACCES",
@@ -682,13 +589,15 @@ def test_ac7_the_filter_alone_refuses_a_thread(stage: dict[str, str]) -> None:
     before = (
         "real_lock = lockdown.lock\n"
         "lockdown.lock = lambda path, *, threads: real_lock(path, threads=False)\n"
+        "lockdown.seal = lambda: None\n"
     )
     found = _probe(_IN_A_THREAD, {**stage, "victim": os.getpid()}, threads=True, before=before)
     assert found == {"thread": "refused"}
 
 
-def test_ac7_no_operation_has_threads_and_only_threads_leave_the_process_limit() -> None:
-    assert all(limit.threads is False for limit in sandbox.OP_LIMITS.values())
+def test_ac7_only_recognition_has_threads_and_only_threads_leave_the_process_limit() -> None:
+    threaded = {name for name, limit in sandbox.OP_LIMITS.items() if limit.threads}
+    assert threaded == {"extract_ocr", "scan"}
     assert "--threads" not in sandbox.child_argv(sandbox.OP_LIMITS["extract"].limits_for(1.0))
     inherited = str(resource.getrlimit(resource.RLIMIT_NPROC))
     for threads, expected in ((False, "(0, 0)"), (True, inherited)):
@@ -701,17 +610,6 @@ def test_ac7_no_operation_has_threads_and_only_threads_leave_the_process_limit()
 
 
 # ------------------------------------------------------------- AC-B3-8: the output is the same
-def _output(request: dict[str, Any], *, unlocked: bool) -> bytes:
-    program = (
-        "import sys; from services.ele_parse import child, lockdown\n"
-        + (_UNLOCKED if unlocked else "")
-        + "sys.exit(child.main(['--memory-mb', '1280', '--cpu-seconds', '60']))\n"
-    )
-    done = _python(program, request)
-    assert done.returncode == 0 and done.stderr == b"", done.stderr.decode()
-    return done.stdout
-
-
 def _without_the_time(blob: bytes) -> tuple[Any, ...]:
     frame = frames.decode(blob, op="extract")
     parts: list[tuple[int, str, str, Any]] = []
@@ -720,7 +618,7 @@ def _without_the_time(blob: bytes) -> tuple[Any, ...]:
         if part.kind == "page_json":
             data = json.loads(data)
             assert "failed" not in data
-            del data["stats"]["extract_ms"]
+            del data["stats"]["extract_ms"], data["stats"]["recognize_ms"]
         parts.append((part.page, part.kind, part.name, data))
     header = {key: value for key, value in frame.header.items() if key != "parts"}
     return header, parts
@@ -730,7 +628,7 @@ def _without_the_time(blob: bytes) -> tuple[Any, ...]:
 def test_ac8_the_lock_changes_no_byte_of_an_answer(stage: dict[str, str], op: str) -> None:
     request = _requests(stage["path"])[op]
     locked, unlocked = _output(request, unlocked=False), _output(request, unlocked=True)
-    if op == "extract":
+    if op.startswith("extract"):
         assert _without_the_time(locked) == _without_the_time(unlocked)
     else:
         assert locked == unlocked
@@ -820,12 +718,6 @@ def test_ac9_a_child_that_cannot_lock_exits_before_the_request(
         assert (done.returncode, done.stdout, done.stderr) == (4, b"", b"LockError")
 
 
-def _free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return int(probe.getsockname()[1])
-
-
 @pytest.mark.parametrize("command", ["serve", "inspect", "extract", "render"])
 def test_ac9_without_landlock_the_server_and_every_command_exit_78(
     stage: dict[str, str], tmp_path: Path, command: str
@@ -887,7 +779,7 @@ def test_ac9_the_server_says_it_is_locked_and_then_serves(tmp_path: Path) -> Non
                 time.sleep(0.1)
             finally:
                 connection.close()
-        assert body["service_version"] == "2.2.0"
+        assert body["service_version"] == "2.3.0"
         assert f"ele-parse: children are locked (landlock abi {lockdown.landlock_abi()})" in (
             log.read_text()
         )
@@ -1204,3 +1096,390 @@ def test_ac12_a_file_that_cannot_be_opened_keeps_its_verdict(
             {"op": "summary", "path": path}, timeout_s=30, limits=sandbox.Limits(1024, 30)
         )
     assert (raised.value.status, raised.value.code) == (422, "corrupt")
+
+
+# --------------------------------------------------------- AC-C-1: threads, then the seal (S-30)
+# The engine's place in ``child.main`` (after the lock, before the seal) starts a thread that
+# waits; the operation, which runs after the seal, has that OLD thread do the probing.
+_OLD_THREAD: Final = """
+asked, answers = threading.Event(), []
+wanted = {}
+
+
+def work():
+    asked.wait()
+    try:
+        answers.append(probes(wanted))
+    except BaseException as exc:
+        answers.append({"the probes": repr(exc)})
+
+
+worker = threading.Thread(target=work, daemon=True)
+child._load_engine = lambda request: worker.start()
+
+
+def handle(request):
+    wanted.update(request)
+    asked.set()
+    worker.join()
+    return {"ok": True, "result": answers[0]}
+"""
+
+
+def _old_thread(probes: str, request: dict[str, Any], *, before: str = "") -> dict[str, Any]:
+    """What ``probes(request)`` found in a thread started before the seal, run after it."""
+    program = (
+        _PRELUDE
+        + probes
+        + _OLD_THREAD
+        + before
+        + "child.handle = handle\n"
+        + f"sys.exit(child.main({[*_LIMITS, '--threads']!r}))\n"
+    )
+    done = _python(program, request)
+    assert done.returncode == 0, done.stderr.decode()
+    result: dict[str, Any] = json.loads(done.stdout)["result"]
+    return result
+
+
+def test_ac_c1_an_old_thread_is_refused_everything_of_ac_b3_1_to_5(
+    stage: dict[str, str], victim: subprocess.Popen[bytes]
+) -> None:
+    before = _limits_of(victim.pid), _snapshot(stage)
+    found = _old_thread(_NEIGHBOURS, {"victim": victim.pid, "parent": os.getpid()})
+    assert found.pop("write to the pipe") == "OK"
+    assert {name for name in found if found[name] == "EACCES"} == _BY_LANDLOCK
+    assert {name for name in found if found[name] != "ENOSYS"} == _BY_LANDLOCK, found
+    files = _old_thread(_FILES, {**stage, "victim": victim.pid})
+    assert {name for name, outcome in files.items() if outcome == "OK"} == _ALLOWED_FILES
+    assert set(files.values()) == {"OK", "EACCES"}, files
+    for probes, request in ((_PROCESSES, {}), (_KERNEL, {}), (_WRITES, stage)):
+        refused = _old_thread(probes, request)
+        assert len(refused) >= 8 and set(refused.values()) == {"ENOSYS"}, refused
+    time.sleep(0.2)
+    assert victim.poll() is None and (_limits_of(victim.pid), _snapshot(stage)) == before
+
+
+_SEALED: Final = """
+def probes(request):
+    def new_thread():
+        threading.Thread(target=int).start()
+
+    actions = {
+        "a thread": new_thread,
+        "clone3": lambda: spawn(435, ctypes.create_string_buffer(88), 88),
+        "seccomp": lambda: raw(nr(317, 277), 1, 1, 0),
+    }
+    if request.get("raw_clone"):  # sealed only: a raw thread on this one's stack would crash
+        actions["clone"] = lambda: spawn(nr(56, 220), 0x3D0F00, 0, 0, 0, 0)
+    return outcomes(actions)
+"""
+
+
+def test_ac_c1_after_the_seal_no_thread_starts_and_no_filter_is_added() -> None:
+    refused = {"a thread": "RuntimeError", "clone": "ENOSYS", "clone3": "ENOSYS"}
+    refused["seccomp"] = "ENOSYS"
+    assert _old_thread(_SEALED, {"raw_clone": True}) == refused
+    assert _probe(_SEALED, {"raw_clone": True}, threads=True) == refused  # the thread that sealed
+
+
+def test_ac_c1_control_without_the_seal_a_thread_still_starts() -> None:
+    found = _old_thread(_SEALED, {}, before="lockdown.seal = lambda: None\n")
+    assert found["a thread"] == "OK"
+    assert found["seccomp"] == "EFAULT"  # allowed: the kernel read the null program
+
+
+def test_ac_c1_before_the_seal_only_the_exact_seccomp_call_is_allowed() -> None:
+    probes = """
+def probes(request):
+    seccomp = nr(317, 277)
+    return outcomes({
+        "the seal's": lambda: raw(seccomp, 1, 1, 0),
+        "one thread only": lambda: raw(seccomp, 1, 0, 0),
+        "strict mode": lambda: raw(seccomp, 0, 1, 0),
+        "more flags": lambda: raw(seccomp, 1, 3, 0),
+    })
+"""
+    found = _probe(probes, {}, threads=True, before="lockdown.seal = lambda: None\n")
+    assert found.pop("the seal's") == "EFAULT"
+    assert set(found.values()) == {"ENOSYS"}, found
+    without = _probe(probes, {})
+    assert set(without.values()) == {"ENOSYS"}, without
+
+
+def test_ac_c1_two_threads_work_after_the_seal() -> None:
+    program = (
+        _PRELUDE
+        + """
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
+
+pool = ThreadPoolExecutor(2)
+ready = threading.Barrier(3)
+
+
+def start(request):
+    for _ in range(2):
+        pool.submit(ready.wait)
+    ready.wait()
+
+
+def digest(value):
+    return hashlib.sha256(bytes([value]) * (1 << 20)).hexdigest()
+
+
+def handle(request):
+    found = list(pool.map(digest, range(32)))
+    assert found == [digest(value) for value in range(32)]
+    return {"ok": True, "result": {"threads": threading.active_count(), "done": len(found)}}
+
+
+child._load_engine, child.handle = start, handle
+"""
+        + f"sys.exit(child.main({[*_LIMITS, '--threads']!r}))\n"
+    )
+    done = _python(program, {})
+    assert (done.returncode, done.stderr) == (0, b""), done.stderr.decode()
+    assert json.loads(done.stdout)["result"] == {"threads": 3, "done": 32}
+
+
+# a thread that has a filter of its own cannot take the second one: TSYNC answers with its id
+_OWN_FILTER: Final = """
+import ctypes, os, struct, sys, threading
+from services.ele_parse import lockdown
+
+libc = ctypes.CDLL(None, use_errno=True)
+allow = struct.pack("=HBBI", 0x06, 0, 0, 0x7FFF0000)
+installed, leave = threading.Event(), threading.Event()
+
+
+def own_filter():
+    assert libc.prctl(38, 1, 0, 0, 0) == 0  # of this thread
+    lockdown._set_filter(os.uname().machine, allow, 0)
+    installed.set()
+    leave.wait()
+
+
+assert libc.prctl(38, 1, 0, 0, 0) == 0
+if sys.argv[1] == "diverged":
+    threading.Thread(target=own_filter, daemon=True).start()
+    assert installed.wait(10)
+try:
+    lockdown.seal()
+except lockdown.LockError as exc:
+    print(lockdown.describe(exc))
+else:
+    print("sealed")
+try:
+    spare = threading.Thread(target=int)
+    spare.start()
+    print("thread ran")
+except RuntimeError:
+    print("thread refused")
+leave.set()
+"""
+
+
+def test_ac_c1_a_positive_answer_of_tsync_is_a_lock_error() -> None:
+    diverged = _python(_OWN_FILTER, {}, args=["diverged"])
+    assert diverged.returncode == 0, diverged.stderr.decode()
+    refusal, after = diverged.stdout.decode().splitlines()
+    assert "did not take the second seccomp filter (ESRCH)" in refusal
+    assert after == "thread ran"  # and no thread took it
+    control = _python(_OWN_FILTER, {}, args=["alone"])
+    assert control.stdout.decode().splitlines() == ["sealed", "thread refused"], control.stderr
+
+
+@pytest.mark.parametrize("answer", [1, 4321])
+def test_ac_c1_seal_accepts_exactly_zero(monkeypatch: pytest.MonkeyPatch, answer: int) -> None:
+    monkeypatch.setattr(lockdown, "_set_filter", lambda *_args: answer)
+    with pytest.raises(lockdown.LockError, match=f"thread {answer} did not take"):
+        lockdown.seal()
+
+
+@pytest.mark.parametrize("threads", [False, True], ids=["no_threads", "threads"])
+def test_ac_c1_lock_refuses_a_process_with_a_second_thread(
+    stage: dict[str, str], threads: bool
+) -> None:
+    program = (
+        "import sys, threading; from services.ele_parse import child\n"
+        "done = threading.Event()\n"
+        "threading.Thread(target=done.wait, daemon=True).start()\n"
+        "code = child.main(sys.argv[1:])\n"
+        "done.set()\n"
+        "sys.exit(code)\n"
+    )
+    args = [*_LIMITS, "--threads"] if threads else list(_LIMITS)
+    if not threads:  # RLIMIT_NPROC = 0 would not stop a thread that already runs
+        assert "--threads" not in args
+    request = {"op": "lock"}
+    done = _python(program, request, args=args)
+    assert (done.returncode, done.stderr) == (0, b""), done.stderr
+    answer = json.loads(done.stdout)
+    assert (answer["ok"], answer["code"]) == (False, "not_locked")
+    assert answer["detail"] == "the process has 2 threads, not one (EBUSY)"
+    ordinary = _python(program, {"op": "open", "path": stage["path"]}, args=args)
+    assert (ordinary.returncode, ordinary.stdout, ordinary.stderr) == (4, b"", b"LockError")
+
+
+def test_ac_c1_the_check_at_start_locks_without_and_with_threads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    argvs: list[list[str]] = []
+    real = subprocess.Popen
+
+    def popen(args: list[str], **kwargs: Any) -> Any:
+        argvs.append(args)
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(sandbox.subprocess, "Popen", popen)
+    assert sandbox.require_lock() == lockdown.landlock_abi()
+    assert ["--threads" in argv for argv in argvs] == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("patch", "cause"),
+    [
+        ("lockdown.seal = lambda: None", "starting a thread after the seal was not refused"),
+        (
+            "lockdown.build_seal = lambda machine: struct.pack('=HBBI', 6, 0, 0, 0x7FFF0000)",
+            "starting a thread after the seal was not refused",
+        ),
+        ("lockdown._set_filter = no_tsync", "thread 7 did not take the second seccomp filter"),
+        (
+            "real = lockdown.build_filter\n"
+            "lockdown.build_filter = lambda m, p, *, threads: real(m, p, threads=False)",
+            "no thread could be started with threads=True",
+        ),
+    ],
+    ids=["no_seal", "a_seal_that_allows_all", "tsync_fails", "a_filter_without_threads"],
+)
+def test_ac_c1_a_seal_that_does_not_hold_fails_the_check_at_start(
+    monkeypatch: pytest.MonkeyPatch, patch: str, cause: str
+) -> None:
+    program = (
+        "import struct, sys; from services.ele_parse import child, lockdown\n"
+        "real_set = lockdown._set_filter\n"
+        "def no_tsync(machine, program, flags):\n"
+        "    return 7 if flags else real_set(machine, program, flags)\n"
+        f"{patch}\n"
+        "sys.exit(child.main())\n"
+    )
+    monkeypatch.setattr(sandbox, "DEFAULT_ARGV", (sys.executable, "-c", program))
+    with pytest.raises(sandbox.LockUnavailable, match=cause):
+        sandbox.require_lock()
+
+
+# ----------------------------------------------- AC-C-2: without threads, byte for byte as 2.2.0
+# sha256 of ``build_filter(machine, 4321, threads=False)``, taken from the code of 2.2.0 (2ae67ad)
+_FILTER_2_2_0: Final = {
+    "x86_64": (1160, "31625559e0e132b14b22464e0c6f07841b91fc794e5f9a42d67f0753f6503823"),
+    "aarch64": (1096, "4195a2911a5bc03f7de0b0406ab13c3121c3ee016d7d22e8c2fc1f6eeaa3ae41"),
+}
+_ENGINE_PATHS: Final = (Path("/proc/cpuinfo"), Path("/sys/devices/system/cpu"))
+
+
+@pytest.mark.parametrize("machine", sorted(_AUDIT))
+def test_ac_c2_the_filter_without_threads_is_that_of_2_2_0(machine: str) -> None:
+    program = lockdown.build_filter(machine, _PID, threads=False)
+    assert (len(program), hashlib.sha256(program).hexdigest()) == _FILTER_2_2_0[machine]
+
+
+def test_ac_c2_the_paths_without_models_are_those_of_2_2_0(tmp_path: Path) -> None:
+    before = (
+        Path("/usr"),
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+        ROOT / "services",
+        Path("/etc/ld.so.cache"),
+    )
+    assert lockdown.readable_paths() == tuple(dict.fromkeys(before))
+    with_models = lockdown.readable_paths(models_dir=tmp_path)
+    assert with_models == (*lockdown.readable_paths(), tmp_path, *_ENGINE_PATHS)
+
+
+@pytest.mark.parametrize("threads", [False, True], ids=["no_threads", "threads"])
+@pytest.mark.parametrize("machine", sorted(_AUDIT))
+def test_ac_c2_both_filters_of_both_architectures(machine: str, threads: bool) -> None:
+    arch = _AUDIT[machine]
+    seccomp = {"x86_64": 317, "aarch64": 277}[machine]
+    first = lockdown.build_filter(machine, _PID, threads=threads)
+    expected = _ALLOW if threads else _REFUSE
+    assert _verdict(first, arch, seccomp, 1, 1) == expected
+    for args in ((0, 1), (1, 0), (2, 1), (1, 3)):
+        assert _verdict(first, arch, seccomp, *args) == _REFUSE, args
+    assert _verdict(first, arch, seccomp, 1 | (1 << 32), 1) == expected  # unsigned int in C
+    seal = lockdown.build_seal(machine)
+    refused = {_CLONE[machine], 435, seccomp}
+    verdicts = {n: _verdict(seal, arch, n, 1, 1) for n in range(1024)}
+    assert {n for n, verdict in verdicts.items() if verdict != _ALLOW} == refused
+    assert {verdicts[n] for n in refused} == {_REFUSE}
+    for other in {0x40000003, 0x40000028, *_AUDIT.values()} - {arch}:
+        assert _verdict(seal, other, 0) == _KILL
+
+
+def test_ac_c2_the_seal_of_an_unknown_machine_is_a_lock_error() -> None:
+    with pytest.raises(lockdown.LockError):
+        lockdown.build_seal("riscv64")
+
+
+def test_ac_c2_the_models_are_readable_only_when_named(tmp_path: Path) -> None:
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "models.json").write_bytes(b"{}  ")
+    probes = """
+def probes(request):
+    return outcomes({
+        "a model": lambda: read(request["models"] + "/models.json"),
+        "list the models": lambda: os.listdir(request["models"]),
+        "cpuinfo": lambda: read("/proc/cpuinfo"),
+        "the processors": lambda: os.listdir("/sys/devices/system/cpu"),
+        "write a model": lambda: use(os.O_WRONLY, request["models"] + "/models.json"),
+        "drm": lambda: os.listdir("/sys/class"),
+    })
+"""
+    request = {"models": str(models)}
+    named = (
+        "real_lock = lockdown.lock\n"
+        "lockdown.lock = lambda path, *, threads: real_lock(\n"
+        f"    path, threads=threads, models_dir=__import__('pathlib').Path({str(models)!r})\n"
+        ")\n"
+    )
+    found = _probe(probes, request, threads=True, before=named)
+    assert found.pop("write a model") == "ENOSYS" and found.pop("drm") == "EACCES"
+    assert set(found.values()) == {"OK"}, found
+    unnamed = _probe(probes, request, threads=True)
+    assert unnamed.pop("write a model") == "ENOSYS"
+    assert set(unnamed.values()) == {"EACCES"}, unnamed
+
+
+# ---------------------------------- the order in ``child.main``, as far as it goes with no engine
+@pytest.mark.parametrize("threads", [False, True], ids=["no_threads", "threads"])
+def test_the_lock_then_the_threads_then_the_seal_then_pymupdf(
+    stage: dict[str, str], threads: bool
+) -> None:
+    program = (
+        "import sys; from services.ele_parse import child, lockdown\n"
+        "order = []\n"
+        "real_lock, real_seal, real_handle = lockdown.lock, lockdown.seal, child.handle\n"
+        "def seen(step):\n"
+        "    order.append(f\"{step} pymupdf={'pymupdf' in sys.modules}\")\n"
+        "def lock(path, *, threads):\n"
+        "    seen('lock')\n"
+        "    real_lock(path, threads=threads)\n"
+        "def seal():\n"
+        "    seen('seal')\n"
+        "    real_seal()\n"
+        "def handle(request):\n"
+        "    seen('handle')\n"
+        "    assert real_handle(request)['ok']\n"
+        "    return {'ok': True, 'result': {'order': order}}\n"
+        "lockdown.lock, lockdown.seal, child.handle = lock, seal, handle\n"
+        "child._load_engine = lambda request: seen('engine')\n"
+        "sys.exit(child.main(sys.argv[1:]))\n"
+    )
+    args = [*_LIMITS, "--threads"] if threads else list(_LIMITS)
+    done = _python(program, {"op": "open", "path": stage["path"]}, args=args)
+    assert done.returncode == 0, done.stderr.decode()
+    steps = ["lock", "engine", "seal", "handle"] if threads else ["lock", "handle"]
+    assert json.loads(done.stdout)["result"]["order"] == [f"{s} pymupdf=False" for s in steps]

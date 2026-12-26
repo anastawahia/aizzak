@@ -286,6 +286,48 @@ def test_scan_sh_installs_the_hashed_pip_before_the_project() -> None:
     assert pip_step < project_step
 
 
+# package -> (version, sha256 of the linux/amd64 wheel and of the linux/aarch64 one; a
+# pure-Python wheel is one file for both), as PyPI gave them on 2026-12-24
+_ELE_PARSE_WHEELS = {
+    "pymupdf": (
+        "1.28.2",
+        (
+            "397d6715c1f0df7548a92d0afd8ce370fc48fa47aeefac16be2bc04a16a8227f",
+            "3050a233dde1211efe89ada74e2add6238436434159f46097a1423aad2842545",
+        ),
+    ),
+    "onnxruntime": (
+        "1.32.0",
+        (
+            "99e1074c4b2197accd5073052a465361be17b89c093b8ffb6e6bd8f986c52df8",
+            "e36c187006e7a7c8b8d6d57f1a209dd63f52430dca6c282b177718ad6b841054",
+        ),
+    ),
+    "numpy": (
+        "2.5.5",
+        (
+            "704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507",
+            "a0750f2156d53446caca85663d0b65d67214e1664b9050454a731ea1418d176a",
+        ),
+    ),
+    "protobuf": (
+        "7.37.1",
+        (
+            "bd78ca54d30a0569dafd4230d20891906145c06a98343e83bf71b186fca81417",
+            "c494ba8431716cae99d878cf5c7bacb778e4037b0da3c9b060e93e799705801b",
+        ),
+    ),
+    "flatbuffers": (
+        "26.12.11",
+        ("d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3",),
+    ),
+    "packaging": (
+        "26.4",
+        ("81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",),
+    ),
+}
+
+
 def test_the_ele_parse_requirements_pin_pymupdf_once_and_hash_every_line() -> None:
     lines = [
         ln
@@ -297,14 +339,21 @@ def test_the_ele_parse_requirements_pin_pymupdf_once_and_hash_every_line() -> No
     text = "\n".join(lines).replace("\\\n", " ")
     requirements = [r for r in text.splitlines() if r.strip()]
     assert requirements, "no requirement left"
-    pymupdf = [r for r in requirements if re.match(r"pymupdf\b", r, re.IGNORECASE)]
-    assert len(pymupdf) == 1, pymupdf
-    assert re.match(r"pymupdf==\d+(\.\d+)+ ", pymupdf[0]), pymupdf[0]
+    pinned = [requirement.split()[0] for requirement in requirements]
+    # one PyMuPDF line, one version, and nothing that is not on the reviewed list: neither
+    # RapidOCR nor OpenCV (owner C-Q-1); a new package or release is a new notices review
+    assert sorted(p for p in pinned if not p.startswith("pip==")) == sorted(
+        f"{name}=={version}" for name, (version, _) in _ELE_PARSE_WHEELS.items()
+    )
+    assert len(pinned) == len(_ELE_PARSE_WHEELS) + 1, pinned  # and pip
     for requirement in requirements:
         assert re.match(r"[A-Za-z0-9_.-]+==\d+(\.\d+)* ", requirement), requirement
         hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})(?: |$)", requirement)
         assert hashes, f"no hash: {requirement}"
         assert requirement.count("--hash=") == len(hashes), requirement
+        name = requirement.split("==")[0]
+        if name != "pip":
+            assert hashes == list(_ELE_PARSE_WHEELS[name][1]), name
 
 
 def test_the_ele_parse_dockerfile_pins_the_base_by_digest_and_installs_with_hashes() -> None:

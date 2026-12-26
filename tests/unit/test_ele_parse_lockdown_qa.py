@@ -30,7 +30,7 @@ import pytest
 from services.ele_parse import __main__ as command_line
 from services.ele_parse import app, contract, frames, lockdown, page_runner, sandbox
 
-from tests.unit.test_ele_parse_lockdown import (
+from tests.unit.support_ele_parse_lock import (
     _free_port,
     _output,
     _probe,
@@ -257,7 +257,7 @@ def _damaged_or_protected(path: Path, kind: str) -> None:
 
 
 def _timeless(blob: bytes) -> list[tuple[str, Any]]:
-    """The parts of an ``extract`` frame without ``extract_ms``; a failed page's record, which a
+    """The parts of an ``extract`` frame without its times; a failed page's record, which a
     damaged file may get, has no ``stats``."""
     parts: list[tuple[str, Any]] = []
     for part in frames.decode(blob, op="extract").parts:
@@ -265,6 +265,7 @@ def _timeless(blob: bytes) -> list[tuple[str, Any]]:
         if part.kind == "page_json":
             data = json.loads(data)
             data.get("stats", {}).pop("extract_ms", None)
+            data.get("stats", {}).pop("recognize_ms", None)
         parts.append((part.name, data))
     return parts
 
@@ -293,7 +294,7 @@ def test_fonts_and_damaged_files_get_the_same_answer_locked_and_unlocked(
     if op == "pages":
         request["last"] = 1
     locked, unlocked = _output(request, unlocked=False), _output(request, unlocked=True)
-    if op == "extract" and locked.startswith(frames.MAGIC):
+    if op.startswith("extract") and locked.startswith(frames.MAGIC):
         assert _timeless(locked) == _timeless(unlocked)
     else:
         assert locked == unlocked

@@ -6,9 +6,16 @@ of its own that is ``--internal``, and measures what the box allows. Opt-in, lik
 
 * ``RUN_ELE_PARSE_CONTAINER_TEST=1``;
 * ``docker`` is on ``PATH``;
-* the image ``aizzak/ele-parse:dev`` is already built (``docker build -f
-  services/ele_parse/Dockerfile -t aizzak/ele-parse:dev .``). Every container is started with
-  ``--pull never``.
+* the image ``aizzak/ele-parse:dev`` (or the one ``ELE_PARSE_TEST_IMAGE`` names) is already
+  built (``docker build -f services/ele_parse/Dockerfile -t aizzak/ele-parse:dev .``). Every
+  container is started with ``--pull never``.
+
+The tests with models (AC-C-13) are skipped unless ``ELE_PARSE_TEST_MODELS_DIR`` names a
+directory with ``models.json`` and its files, as for the ``live_ocr`` tests: no model is in the
+repository or in the image. They are copied to a temporary directory and mounted read-only.
+
+The CPU, memory and process limits and the environment are READ from the Compose service, so the
+box under test is the box that is declared.
 
 Topology: one ``--internal`` network, one ``ele-parse`` container on it, and a probe container on
 the same network (the worker's stand-in). Nothing is attached to the live stack's networks, no
@@ -21,6 +28,11 @@ What it proves (LLD 5.2): no route out (``1.1.1.1:53`` fails), no write to ``/``
 a heavy request is killed by the limit rather than served, and the probe on the internal
 network can reach the service by name.
 
+And recognition in the real image (``inc-2/pr-c/design.md``, AC-C-13): healthy with
+``recognizer: null`` and 503 without models; with them mounted, ``extract`` with recognition and
+``scan`` read drawn text from locked children, whose threads stay far under the process limit;
+a wrong model stops the container with exit 65, a setting out of range with 78.
+
 And the lock of the child in the real image (``inc-2/pr-b3/design.md``, AC-B3-13): the service
 becomes healthy, a locked child is refused one attempt from each row of section 3.1 (an unlocked
 child in the same container is not), the four operations work over HTTP, and under a seccomp
@@ -30,6 +42,7 @@ profile without Landlock the container exits 78 and binds no socket.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -37,17 +50,49 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from services.ele_parse import frames
+import yaml
+from services.ele_parse import SERVICE_VERSION, frames
 
+from tests.unit.test_ele_parse_lines import _text
 from tests.unit.test_electrical_pr_c_rework2 import _fonts_pdf
 
 _IMAGE = os.environ.get("ELE_PARSE_TEST_IMAGE", "aizzak/ele-parse:dev")
 _LABEL = "aizzak.harness=ele-parse-containers"
 _STAGE = "/var/lib/aizzak/ele-stage"
+_MODELS = "/app/models"
+_SITE = "/usr/local/lib/python3.12/site-packages"
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _compose_service() -> dict[str, object]:
+    loaded = yaml.safe_load((_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    service = loaded["services"]["ele-parse"]
+    assert isinstance(service, dict)
+    return service
+
+
+def _fallback(value: object) -> str:
+    """``${KEY:-fallback}`` -> ``fallback``; a plain value stays."""
+    text = str(value)
+    return text.partition(":-")[2].removesuffix("}") if text.startswith("${") else text
+
+
+def _compose_flags() -> list[str]:
+    """The limits and the environment Compose gives the service, as ``docker run`` flags."""
+    service = _compose_service()
+    limits = service["deploy"]["resources"]["limits"]  # type: ignore[index]
+    flags = [
+        "--pids-limit", str(limits["pids"]),
+        "--memory", _fallback(limits["memory"]),
+        "--cpus", _fallback(limits["cpus"]),
+    ]  # fmt: skip
+    for key, value in service["environment"].items():  # type: ignore[attr-defined]
+        flags += ["-e", f"{key}={_fallback(value)}"]
+    return flags
 
 
 def _skip_reason() -> str:
@@ -117,9 +162,8 @@ class _Box:
             "--network", self.network, "--network-alias", "ele-parse",
             "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:size=64m",
-            "--pids-limit", "64", "--memory", "3g", "--cpus", "2.0",
             "-v", f"{self.stage}:{_STAGE}:ro",
-            "-e", f"ELE_PARSE_STAGE_ROOT={_STAGE}",
+            *_compose_flags(),
         ]  # fmt: skip
         for key, value in env.items():
             flags += ["-e", f"{key}={value}"]
@@ -393,7 +437,7 @@ _HTTP_BYTES = (
 # A real child (``child.main``: the limits, the request, the lock) whose operation is replaced by
 # one attempt for each row of design section 3.1.
 _ROWS_CHILD = """
-import ctypes, errno, fcntl, json, os, signal, socket, sys
+import ctypes, errno, fcntl, json, os, signal, socket, sys, threading
 from services.ele_parse import child, lockdown
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -415,6 +459,8 @@ def attempt(action):
         action()
     except OSError as exc:
         return errno.errorcode.get(exc.errno, str(exc.errno))
+    except RuntimeError:  # how Python says that no thread could be started
+        return "REFUSED"
     return "OK"
 
 
@@ -456,13 +502,26 @@ def probes(request):
         "ioctl": lambda: raw(16, 29, reader, 0x541B, count),  # FIONREAD
         "signal through fcntl": signal_through_fcntl,  # last: unlocked, it ends the victim
     }
+    if request.get("recognize"):  # sealed by now: nothing more may start or filter itself
+        nothing = ctypes.create_string_buffer(16)  # struct sock_fprog of no instruction
+        actions = {
+            "a new thread": lambda: threading.Thread(target=int).start(),
+            "another filter": lambda: raw(317, 277, 1, 0, nothing),  # seccomp(SET_MODE_FILTER)
+            **actions,
+        }
     return {key: attempt(action) for key, action in actions.items()}
 
 
-child.handle = lambda request: {"ok": True, "result": probes(request)}
+child.handle = lambda request, engine=None: {
+    "ok": True,
+    "result": probes(request) | ({"engine": type(engine).__name__} if engine else {}),
+}
 if sys.argv[1] == "unlocked":
     lockdown.lock = lambda *args, **kwargs: None
+    lockdown.seal = lambda: None  # since 2.3.0 a child with --threads seals itself too
     # --threads leaves RLIMIT_NPROC alone, so that the control can fork
+    extra = ["--threads"]
+elif sys.argv[1] == "recognising":
     extra = ["--threads"]
 else:
     extra = []
@@ -473,12 +532,14 @@ _ROWS_PARENT = """
 import json, subprocess, sys, time
 from services.ele_parse import sandbox
 
-program, mode, own, other = sys.argv[1:5]
+program, mode, own, other, more = sys.argv[1:6]
 victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
 try:
     done = subprocess.run(
         [sys.executable, "-c", program, mode],
-        input=json.dumps({"op": "probe", "path": own, "other": other, "victim": victim.pid}),
+        input=json.dumps(
+            {"op": "probe", "path": own, "other": other, "victim": victim.pid} | json.loads(more)
+        ),
         capture_output=True, text=True, cwd=sandbox.ROOT, env=sandbox.child_env(),
         start_new_session=True, timeout=60,
     )
@@ -520,7 +581,9 @@ def test_the_service_with_the_lock_becomes_healthy(network: str, stage: Path) ->
         state = _docker("inspect", "-f", "{{.State.Health.Status}}", ele.name).stdout.strip()
     assert state == "healthy"
     status, body = _call(ele.name, "http://127.0.0.1:8090/health")
-    assert status == 200 and json.loads(body)["service_version"] == "2.2.0", body
+    health = json.loads(body)
+    assert status == 200 and health["service_version"] == SERVICE_VERSION == "2.3.0", body
+    assert health["recognizer"] is None and health["detector"] is None, body
     logs = _docker("logs", ele.name)
     print(f"\n{logs.stderr.strip()}\n{body.strip()}")
     assert "ele-parse: children are locked (landlock abi " in logs.stderr
@@ -531,7 +594,9 @@ def test_every_row_of_the_threat_table_is_refused_in_a_locked_child(
     box: _Box, stage: Path, mode: str
 ) -> None:
     own, other = (f"{_STAGE}/{_make_pdf(stage)}" for _ in range(2))
-    done = _docker("exec", box.name, "python", "-c", _ROWS_PARENT, _ROWS_CHILD, mode, own, other)
+    done = _docker(
+        "exec", box.name, "python", "-c", _ROWS_PARENT, _ROWS_CHILD, mode, own, other, "{}"
+    )  # fmt: skip
     report = json.loads(done.stdout)
     assert report["code"] == 0, report["stderr"]
     found = json.loads(report["stdout"])["result"]
@@ -561,7 +626,7 @@ def test_the_frame_operations_work_over_http_under_the_lock(
     frame = frames.decode(blob, op=op)
     names = [part.name for part in frame.parts]
     print(f"\n{op}: {len(blob)} bytes, {names}")
-    assert frame.header["service_version"] == "2.2.0"
+    assert frame.header["service_version"] == "2.3.0"
     if op == "extract":
         assert names == ["p1.json", "p1.epp1", "p2.json", "p2.epp1"]
         pages = [json.loads(part.data) for part in frame.parts if part.kind == "page_json"]
@@ -607,8 +672,7 @@ def test_without_landlock_the_container_exits_78_and_opens_no_port(
             "run", "--pull", "never", "--label", _LABEL, "--name", name, "--network", "none",
             "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--security-opt", f"seccomp={profile}",
-            "--tmpfs", "/tmp:size=64m", "--pids-limit", "64",
-            "--memory", "3g", "--cpus", "2.0",
+            "--tmpfs", "/tmp:size=64m", *_compose_flags(),
             _IMAGE, *(("python", "-c", _WATCH_BIND) if command == "watched" else ()),
             check=False, timeout=60,
         )  # fmt: skip
@@ -621,3 +685,277 @@ def test_without_landlock_the_container_exits_78_and_opens_no_port(
     if command == "watched":
         before, _, after = done.stderr.partition("main returned 78")
         assert "BOUND" not in before and "BOUND" in after, done.stderr
+
+
+# ------------------------------------------------------------ AC-C-13: recognition in the image
+_DRAWN = ["X12EK", "=A1+K5", "K1-X2", "-K5", "EF27"]
+
+
+def _models_source() -> Path | None:
+    directory = os.environ.get("ELE_PARSE_TEST_MODELS_DIR")
+    return Path(directory) if directory and (Path(directory) / "models.json").is_file() else None
+
+
+_NEEDS_MODELS = pytest.mark.skipif(
+    _models_source() is None, reason="set ELE_PARSE_TEST_MODELS_DIR (models.json and its files)"
+)
+
+
+def _copy_models(target: Path) -> Path:
+    """A copy the container's user can read, to mount (and to damage)."""
+    source = _models_source()
+    assert source is not None
+    shutil.copytree(source, target, dirs_exist_ok=True)
+    target.chmod(0o755)
+    for item in target.iterdir():
+        item.chmod(0o644)
+    return target
+
+
+def _make_drawn_pdf(stage: Path) -> str:
+    """Page 1: lines drawn as strokes. Page 2: the picture of two lines, as a scan has them."""
+    pymupdf = pytest.importorskip("pymupdf")
+    workspace, document = str(uuid.uuid4()), str(uuid.uuid4())
+    directory = stage / workspace
+    directory.mkdir(mode=0o755)
+    with pymupdf.open() as source:
+        sheet = source.new_page(width=300, height=100)
+        sheet.insert_text((20, 30), "TERMINAL STRIP X12", fontsize=12)
+        sheet.insert_text((20, 70), "24VDC SUPPLY -K5", fontsize=12)
+        picture = sheet.get_pixmap(dpi=200)
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=600, height=400)
+        for row, text in enumerate(_DRAWN):
+            _text(page, (100, 50 + 30 * row), text)
+        pdf.new_page(width=600, height=400).insert_image(
+            pymupdf.Rect(0, 0, 300, 100), pixmap=picture
+        )
+        target = directory / f"{document}.pdf"
+        pdf.save(target)
+    target.chmod(0o644)
+    return f"{workspace}/{document}.pdf"
+
+
+def _extract_recognised(container: str, name: str) -> dict[str, object]:
+    url = "http://127.0.0.1:8090/v1/documents/extract"
+    request = {"file": name, "pages": [1], "recognize": True}
+    done = _docker("exec", container, "python", "-c", _HTTP_BYTES, url, json.dumps(request))
+    status, _, encoded = done.stdout.partition(" ")
+    blob = base64.b64decode(encoded)
+    assert status == "200", blob[:300]
+    page = json.loads(frames.decode(blob, op="extract").parts[0].data)
+    assert "failed" not in page, page
+    return page
+
+
+def _scan(container: str, name: str) -> tuple[int, str]:
+    body = {"file": name, "page": 2, "regions": [{"id": "a", "box": [0, 0, 600, 400]}]}
+    return _call(container, "http://127.0.0.1:8090/v1/documents/scan", body)
+
+
+def test_without_a_model_recognition_and_scan_are_503_and_the_rest_works(
+    box: _Box, stage: Path
+) -> None:
+    name = _make_drawn_pdf(stage)
+    health = json.loads(_call(box.name, "http://127.0.0.1:8090/health")[1])
+    assert health["recognizer"] is None and health["detector"] is None
+    url = "http://127.0.0.1:8090/v1/documents/extract"
+    status, body = _call(box.name, url, {"file": name, "pages": [1], "recognize": True})
+    assert (status, json.loads(body)["code"]) == (503, "recognizer_unavailable"), body
+    status, body = _scan(box.name, name)
+    assert (status, json.loads(body)["code"]) == (503, "recognizer_unavailable"), body
+    found = _docker("exec", box.name, "sh", "-c", f"ls {_MODELS} 2>/dev/null", check=False)
+    assert found.stdout == "", "the image must carry no model"
+    done = _docker("exec", box.name, "find", "/", "-xdev", "-iname", "*.onnx", check=False)
+    # ONNX Runtime's wheel carries three toy example graphs; no model of this service is there
+    assert sorted(done.stdout.split()) == [
+        f"{_SITE}/onnxruntime/datasets/{name}.onnx" for name in ("logreg_iris", "mul_1", "sigmoid")
+    ], done.stdout
+
+
+@pytest.fixture(scope="module")
+def models_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _copy_models(tmp_path_factory.mktemp("ele-models"))
+
+
+@pytest.fixture(scope="module")
+def reader(network: str, stage: Path, models_dir: Path) -> Iterator[_Box]:
+    """A box with the models mounted read-only, at the most threads the service allows."""
+    ele = _Box(f"ele-parse-harness-{secrets.token_hex(4)}", network, stage)
+    ele.start("-v", f"{models_dir}:{_MODELS}:ro", ELE_PARSE_OCR_THREADS="4")
+    try:
+        yield ele
+    finally:
+        _docker("rm", "-f", ele.name, check=False)
+
+
+@_NEEDS_MODELS
+def test_with_the_models_mounted_drawn_text_is_read_and_a_region_scanned(
+    reader: _Box, stage: Path, models_dir: Path
+) -> None:
+    declared = json.loads((models_dir / "models.json").read_text(encoding="utf-8"))
+    health = json.loads(_call(reader.name, "http://127.0.0.1:8090/health")[1])
+    assert health["recognizer"]["model_sha256"] == declared["recognizer"]["sha256"]
+    assert health["detector"]["model_sha256"] == declared["detector"]["sha256"]
+    write = _docker("exec", reader.name, "sh", "-c", f"touch {_MODELS}/probe", check=False)
+    assert write.returncode != 0, "the models must be read-only"
+    assert "children are locked (landlock abi " in _docker("logs", reader.name).stderr
+    name = _make_drawn_pdf(stage)
+    page = _extract_recognised(reader.name, name)
+    read = sorted(line["text"] for line in page["lines"])  # type: ignore[attr-defined]
+    status, body = _scan(reader.name, name)
+    assert status == 200, body
+    (region,) = json.loads(body)["regions"]
+    scanned = sorted(line["text"] for line in region["lines"])
+    print(f"\nextract: {read} {page['stats']}\nscan: {scanned}")
+    assert read == sorted(_DRAWN)
+    assert scanned == ["24VDC SUPPLY -K5", "TERMINAL STRIP X12"]
+
+
+# Every task of the container while requests run: the cgroup's own count and its peak, the times
+# the limit refused one, and the most threads any one child had.
+_SAMPLER = """
+import base64, glob, json, sys, threading, time, urllib.request
+
+name, seen, done = sys.argv[1], {}, []
+
+
+def post(path, body):
+    request = urllib.request.Request(
+        "http://127.0.0.1:8090" + path, data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=200) as answer:
+        answer.read()
+        done.append(answer.status)
+
+
+calls = [
+    ("/v1/documents/extract", {"file": name, "pages": [1], "recognize": True}),
+    ("/v1/documents/scan",
+     {"file": name, "page": 2, "regions": [{"id": "a", "box": [0, 0, 600, 400]}]}),
+]
+threads = [threading.Thread(target=post, args=call) for call in calls]
+for thread in threads:
+    thread.start()
+while any(thread.is_alive() for thread in threads):
+    for path in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(path + "/cmdline", "rb") as handle:
+                if b"services.ele_parse.child" not in handle.read():
+                    continue
+            with open(path + "/status") as handle:
+                count = int(handle.read().split("Threads:")[1].split()[0])
+        except (OSError, IndexError):
+            continue
+        seen[path] = max(seen.get(path, 0), count)
+    time.sleep(0.002)
+
+
+def cgroup(name):
+    with open("/sys/fs/cgroup/" + name) as handle:
+        return handle.read().split()
+
+
+print(json.dumps({"statuses": done, "child_threads": sorted(seen.values()),
+                  "pids_max": cgroup("pids.max")[0], "pids_peak": int(cgroup("pids.peak")[0]),
+                  "refused": int(dict(zip(*[iter(cgroup("pids.events"))] * 2))["max"])}))
+"""
+
+
+@_NEEDS_MODELS
+def test_the_threads_of_two_recognising_children_stay_under_the_process_limit(
+    reader: _Box, stage: Path
+) -> None:
+    name = _make_drawn_pdf(stage)
+    done = _docker("exec", reader.name, "python", "-c", _SAMPLER, name, timeout=300)
+    report = json.loads(done.stdout)
+    print(f"\n{report}")
+    assert report["statuses"] == [200, 200]
+    limit = _compose_service()["deploy"]["resources"]["limits"]["pids"]  # type: ignore[index]
+    assert report["pids_max"] == str(limit)
+    assert report["refused"] == 0 and report["pids_peak"] < limit
+    # threads were really started (the sampler saw a child with more than one)
+    assert max(report["child_threads"]) > 1, report
+
+
+@_NEEDS_MODELS
+def test_every_row_is_refused_in_a_recognising_child_after_the_seal(
+    reader: _Box, stage: Path
+) -> None:
+    own, other = (f"{_STAGE}/{_make_pdf(stage)}" for _ in range(2))
+    more = json.dumps({"recognize": True, "models_dir": _MODELS, "ocr_threads": 2})
+    done = _docker(
+        "exec", reader.name, "python", "-c", _ROWS_PARENT, _ROWS_CHILD, "recognising",
+        own, other, more,
+    )  # fmt: skip
+    report = json.loads(done.stdout)
+    assert report["code"] == 0, report["stderr"]
+    found = json.loads(report["stdout"])["result"]
+    print(f"\nrecognising: {found} victim={report['victim']}")
+    assert found.pop("engine") == "Engine"  # the sessions were built under the lock
+    expected = {row: outcomes[0] for row, outcomes in _ROWS.items()}
+    assert found == expected | {"a new thread": "REFUSED", "another filter": "ENOSYS"}
+    assert report["victim"] is None
+
+
+def _run_to_exit(*options: str) -> subprocess.CompletedProcess[str]:
+    """``docker run`` in the foreground for a container that must not serve."""
+    name = f"ele-parse-harness-{secrets.token_hex(4)}"
+    try:
+        return _docker(
+            "run", "--pull", "never", "--label", _LABEL, "--name", name, "--network", "none",
+            "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp:size=64m",
+            *_compose_flags(), *options, _IMAGE,
+            check=False, timeout=90,
+        )  # fmt: skip
+    finally:
+        _docker("rm", "-f", name, check=False)
+
+
+def _flip_a_byte(directory: Path) -> None:
+    data = bytearray((directory / "rec.onnx").read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    (directory / "rec.onnx").write_bytes(data)
+
+
+def _wrong_charset(directory: Path) -> None:
+    declared = json.loads((directory / "models.json").read_text(encoding="utf-8"))
+    declared["recognizer"]["charset_sha256"] = "0" * 64
+    (directory / "models.json").write_text(json.dumps(declared), encoding="utf-8")
+
+
+def _not_a_model(directory: Path) -> None:
+    """A file with the right hash that ONNX Runtime refuses: only the child can find it."""
+    (directory / "rec.onnx").write_bytes(b"not a model")
+    declared = json.loads((directory / "models.json").read_text(encoding="utf-8"))
+    declared["recognizer"]["sha256"] = hashlib.sha256(b"not a model").hexdigest()
+    (directory / "models.json").write_text(json.dumps(declared), encoding="utf-8")
+
+
+@_NEEDS_MODELS
+@pytest.mark.parametrize(
+    ("damage", "said"),
+    [
+        (_flip_a_byte, "does not have the hash"),
+        (_wrong_charset, "character list"),
+        (_not_a_model, "onnxruntime refuses a model"),
+    ],
+)
+def test_a_wrong_model_stops_the_container_with_65(
+    tmp_path: Path, damage: Callable[[Path], None], said: str
+) -> None:
+    directory = _copy_models(tmp_path / "models")
+    damage(directory)
+    done = _run_to_exit("-v", f"{directory}:{_MODELS}:ro")
+    print(f"\n{damage.__name__}: exit {done.returncode}\n{done.stderr.strip()}")
+    assert done.returncode == 65, done.stderr
+    assert "bad models: " in done.stderr and said in done.stderr, done.stderr
+
+
+def test_a_setting_out_of_range_stops_the_container_with_78() -> None:
+    done = _run_to_exit("-e", "ELE_PARSE_OCR_THREADS=9")
+    print(f"\nexit {done.returncode}\n{done.stderr.strip()}")
+    assert done.returncode == 78, done.stderr
+    assert "ELE_PARSE_OCR_THREADS must be an integer from 1 to 4" in done.stderr

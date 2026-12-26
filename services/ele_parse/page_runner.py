@@ -114,11 +114,12 @@ def extract(
     ``contract.ContractError`` when the whole request fails: the file cannot be opened (422, or
     504/507/500 from the ``open`` child), a page past its end (422 ``bad_range``) or a file that
     changed while it was read (503 ``source_changed``). ``sandbox.Cancelled`` when ``cancelled``
-    says the client left. A page's wall is the operation's page wall plus the time the file took
-    to open; a page that no longer fits in the range cap, or whose parts no longer fit in the
-    answer, or whose child could not be started, is ``not_attempted`` (the first page is always
-    attempted and always fits). A request of one page whose child cannot start fails instead
-    (``sandbox.NotStarted``, 503 ``busy``)."""
+    says the client left. ``op`` names the limits of a page child; ``options`` is what its
+    request carries besides the file and the page. A page's wall is the operation's page wall plus
+    the time the file took to open; a page that no longer fits in the range cap, or whose parts no
+    longer fit in the answer, or whose child could not be started, is ``not_attempted`` (the first
+    page is always attempted and always fits). A request of one page whose child cannot start
+    fails instead (``sandbox.NotStarted``, 503 ``busy``)."""
     started = time.monotonic()
     identity = file_identity(path)
     if identity is None:
@@ -154,7 +155,7 @@ def extract(
         else:
             request = {
                 **(options or {}),
-                "op": op,
+                "op": "extract",
                 "path": str(path),
                 "page": number,
                 "outline": position == 0,

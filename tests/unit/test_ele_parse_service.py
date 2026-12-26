@@ -236,7 +236,7 @@ def test_rework_s3_a_long_word_never_takes_the_sample_past_its_cap() -> None:
 
 def test_the_service_and_pipeline_versions_are_the_expected_ones() -> None:
     # INC-2 PR-B: schema 2 operations arrive, so the major version moves (LLD 6.1)
-    assert SERVICE_VERSION == "2.2.0" and PIPELINE_VERSION == "1.4.0"
+    assert SERVICE_VERSION == "2.3.0" and PIPELINE_VERSION == "1.4.0"
 
 
 def test_two_inspections_of_one_file_are_the_same_bytes(tmp_path: Path) -> None:
@@ -709,7 +709,7 @@ def test_render_request_is_validated_by_the_contract() -> None:
 
 def test_the_limits_per_operation_are_the_ones_of_the_design() -> None:
     limits = sandbox.OP_LIMITS
-    assert set(limits) == {"summary", "pages", "open", "extract", "render"}
+    assert set(limits) == {"summary", "pages", "open", "extract", "extract_ocr", "scan", "render"}
     assert (limits["summary"].memory_mb, limits["summary"].page_wall_s) == (1024, 10.0)
     assert (limits["pages"].memory_mb, limits["pages"].range_cap_s) == (1024, 300.0)
     extract = limits["extract"]
@@ -732,7 +732,7 @@ def test_the_child_environment_pins_one_thread_per_numeric_library_and_leaks_not
     assert env["OMP_NUM_THREADS"] == env["OPENBLAS_NUM_THREADS"] == env["MKL_NUM_THREADS"] == "1"
     assert set(env) == {
         "PATH", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONHASHSEED", "LANG",
-        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "ORT_DISABLE_TELEMETRY",
     }  # fmt: skip
 
 
@@ -745,7 +745,7 @@ def test_the_real_child_answers_an_extract_with_a_frame_under_its_limits(tmp_pat
         (2, "page_json"),
         (2, "primitives"),
     ]
-    assert frame.header["service_version"] == SERVICE_VERSION == "2.2.0"
+    assert frame.header["service_version"] == SERVICE_VERSION == "2.3.0"
     assert json.loads(frame.parts[0].data)["attribution"] == "exact"
 
 
@@ -824,7 +824,8 @@ def test_health_lists_the_schemas_and_no_recogniser_yet(server: Any) -> None:
     conn.request("GET", "/health")
     body = json.loads(conn.getresponse().read())
     assert body["schema"] == 1 and body["schemas"] == [1, 2]
-    assert body["recognizer"] is None and body["service_version"] == "2.2.0"
+    assert body["recognizer"] is None and body["detector"] is None
+    assert body["service_version"] == "2.3.0"
     assert app.recognizer_status() is None
 
 

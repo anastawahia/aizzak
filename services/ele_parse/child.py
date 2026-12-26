@@ -4,7 +4,9 @@ Reads one JSON object on stdin, writes one on stdout. It first puts itself under
 ``sandbox.py`` (address space, CPU seconds, no file writes, few descriptors), then, once it has
 read the request, locks itself (``lockdown.py``: it can read the request's file and the code and
 nothing else, and cannot signal, start or reach another process); only then is PyMuPDF imported
-and the file opened. So whatever a hostile PDF does is bounded to this process.
+and the file opened. So whatever a hostile PDF does is bounded to this process. With
+``--threads`` it starts what needs threads right after the lock and then seals itself
+(``lockdown.seal``: no further thread), still before PyMuPDF is imported.
 
 Schema-2 operations (``extract``, ``render``) answer with a BINARY frame (``frames.py``) instead,
 written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
@@ -12,12 +14,16 @@ written to the same channel; a refusal is still the JSON ``{"ok": false, ...}``.
 Arguments: ``--memory-mb``, ``--cpu-seconds``, ``--nofile``, ``--threads`` (the limits it
 applies to itself first; without ``--threads`` it can start none). Request: ``{"op": "lock"}``
 (the server's check at start: lock, prove it, answer;
-a step that fails is answered ``not_locked`` with its name), ``{"op": "open", "path": ...}``,
+a step that fails is answered ``not_locked`` with its name), ``{"op": "engine", "models_dir":
+..., "ocr_threads": n, "detector": bool}`` (the other check at start, with ``--threads``: the
+sessions are built under the lock), ``{"op": "open", "path": ...}``,
 ``{"op": "summary", "path": ...}``, ``{"op": "pages", "path": ..., "first": n, "last": m,
 "token_sample": k}``, ``{"op": "extract", "path": ..., "page": n, "outline": bool}`` (ONE page,
-``page_runner.py``) or ``{"op": "render", "path": ..., "page": n, "levels": [...]}``. (The request
-of ``extract`` will also carry ``recognize`` and ``options`` once the recogniser exists,
-``PR-C``; the parent validates them today and does not pass them on.) Answer:
+``page_runner.py``) or ``{"op": "render", "path": ..., "page": n, "levels": [...]}``. ``extract``
+with recognition also carries ``recognize: true``, ``lines``, ``angles``, ``models_dir`` and
+``ocr_threads``, and needs ``--threads``. ``{"op": "scan", "path": ..., "page": n, "regions":
+[{"id", "box"}], "scan_confidence_factor": f, "models_dir": ..., "ocr_threads": n}`` needs
+``--threads`` too and answers JSON (``scan.py``). Answer:
 ``{"ok": true, "result": ...}`` or ``{"ok": false, "code": not_pdf|corrupt|encrypted|bad_range,
 "detail": ...}``. Exit code 3 is
 "out of memory"; anything else unexpected is exit 4 with only the exception type on stderr (a
@@ -41,6 +47,7 @@ from services.ele_parse import (
     contract,
     frames,
     lockdown,
+    models,
     primitives,
     sandbox,
 )
@@ -50,7 +57,18 @@ EXIT_MEMORY = 3
 EXIT_FAILED = 4
 
 
-def _extract(document: Any, request: dict[str, Any]) -> bytes:
+def _reader(request: dict[str, Any], engine: Any) -> Callable[..., Any] | None:
+    """What reads the drawn text of a page, when the request asks for it."""
+    if not request.get("recognize"):
+        return None
+    if engine is None:  # never answer as if nothing had been asked
+        raise RuntimeError("recognition without an engine")
+    recognize = importlib.import_module("services.ele_parse.recognize")
+    options = recognize.Options.of(request["lines"], request["angles"])
+    return lambda table, **room: recognize.read_page(table, engine, options, **room)
+
+
+def _extract(document: Any, request: dict[str, Any], engine: Any = None) -> bytes:
     """The frame of ``extract`` for ONE page: its page JSON and its primitive bundle, or, for a
     page past a bound of LLD 3.1.6, a page JSON that says ``too_complex``. Anything else that goes
     wrong ends this child (exit 3 for memory, 4 otherwise), and the parent gives that page its
@@ -61,9 +79,14 @@ def _extract(document: Any, request: dict[str, Any]) -> bytes:
         raise contract.ContractError(422, contract.BAD_RANGE, "a page is an integer from 1")
     if number > count:
         raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
+    reader = _reader(request, engine)
     try:
         body, bundle = primitives.extract_page(
-            document, number, primitives.ExtractBudget(), outline=bool(request.get("outline"))
+            document,
+            number,
+            primitives.ExtractBudget(),
+            outline=bool(request.get("outline")),
+            **({} if reader is None else {"reader": reader}),
         )
     except primitives.TooComplex:
         failed = contract.failed_page(number, contract.TOO_COMPLEX)
@@ -89,6 +112,23 @@ def _render(document: Any, request: dict[str, Any]) -> bytes:
     return frames.encode("render", parts, SERVICE_VERSION, extra)
 
 
+def _scan(document: Any, request: dict[str, Any], engine: Any) -> dict[str, Any]:
+    if engine is None:
+        raise RuntimeError("a scan without an engine")
+    number = int(request["page"])
+    count = int(document.page_count)
+    if number < 1:
+        raise contract.ContractError(422, contract.BAD_RANGE, "a page is an integer from 1")
+    if number > count:
+        raise contract.ContractError(422, contract.BAD_RANGE, f"the PDF has {count} pages")
+    scan = importlib.import_module("services.ele_parse.scan")
+    regions = [(str(r["id"]), tuple(float(v) for v in r["box"])) for r in request["regions"]]
+    result = scan.scan_page(
+        document, number, regions, engine, float(request["scan_confidence_factor"])
+    )
+    return {"ok": True, "result": result}
+
+
 def _open(document: Any, _request: dict[str, Any]) -> dict[str, Any]:
     """That the file opens, and how many pages it has; no page is touched."""
     return {"ok": True, "result": {"page_count": int(document.page_count)}}
@@ -111,18 +151,21 @@ _OPERATIONS: Final[dict[str, Callable[[Any, dict[str, Any]], dict[str, Any] | by
     "open": _open,
     "summary": _summary,
     "pages": _pages,
-    "extract": _extract,
     "render": _render,
 }
 
 
-def handle(request: dict[str, Any]) -> dict[str, Any] | bytes:
+def handle(request: dict[str, Any], engine: Any = None) -> dict[str, Any] | bytes:
     """The pure part: a request in, an answer out (a dict, or a frame for the schema-2
     operations). PyMuPDF is imported here, on first use, which in the child is after ``main``
     has applied the limits and locked the process."""
     inspect = importlib.import_module("services.ele_parse.inspect")
     try:
         with inspect.open_document(Path(str(request["path"]))) as document:
+            if request["op"] == "extract":
+                return _extract(document, request, engine)
+            if request["op"] == "scan":
+                return _scan(document, request, engine)
             operation = _OPERATIONS.get(str(request["op"]))
             if operation is None:
                 return {"ok": False, "code": "bad_request", "detail": "unknown op"}
@@ -160,14 +203,66 @@ def _request_file(request: dict[str, Any]) -> Path | None:
     return Path(str(request["path"])) if "path" in request else None
 
 
+def _reads(request: dict[str, Any]) -> bool:
+    """Whether the request runs the models: ``extract`` with ``recognize``, and ``scan``."""
+    return bool(request.get("recognize")) or request.get("op") == "scan"
+
+
+def _load_engine(request: dict[str, Any]) -> Any:
+    """Where a child with ``--threads`` starts all its threads: after ``lock``, before ``seal``,
+    and before any byte of the request's file is read. NumPy and ONNX Runtime are imported here
+    and nowhere earlier. ``None`` when the request needs no engine; a ``scan`` needs the
+    detector too."""
+    if not _reads(request):
+        return None
+    recognize = importlib.import_module("services.ele_parse.recognize")
+    return recognize.load(
+        Path(str(request["models_dir"])),
+        int(request["ocr_threads"]),
+        detector=request.get("op") == "scan",
+    )
+
+
+def _models_dir(request: dict[str, Any]) -> dict[str, Path]:
+    """The extra argument of ``lock`` for a child that recognises: its models are readable."""
+    return {"models_dir": Path(str(request["models_dir"]))} if _reads(request) else {}
+
+
 def _check_lock(request: dict[str, Any], *, threads: bool) -> dict[str, Any]:
     """The answer to op ``lock``: the proof, or which step failed. No PDF is ever opened for
     it, so the words are this code's and the kernel's (``sandbox.require_lock`` prints them)."""
     try:
         lockdown.lock(_request_file(request), threads=threads)
-        return {"ok": True, "result": lockdown.proof()}
+        return {"ok": True, "result": lockdown.proof(threads=threads)}
     except lockdown.LockError as exc:
         return {"ok": False, "code": sandbox.NOT_LOCKED, "detail": lockdown.describe(exc)}
+
+
+def _check_engine(request: dict[str, Any]) -> dict[str, Any]:
+    """The answer to op ``engine``, the server's check at start: lock, build the sessions, seal.
+    No PDF is opened. A model or list that does not fit is ``bad_engine``; a library that cannot
+    be imported ``no_engine``. Anything else ends this child, as for a page."""
+    directory = Path(str(request["models_dir"]))
+    try:
+        lockdown.lock(None, threads=True, models_dir=directory)
+        recognize = importlib.import_module("services.ele_parse.recognize")
+        recognize.load(directory, int(request["ocr_threads"]), detector=bool(request["detector"]))
+        lockdown.seal()
+    except lockdown.LockError as exc:
+        return {"ok": False, "code": sandbox.NOT_LOCKED, "detail": lockdown.describe(exc)}
+    except models.ModelsError as exc:
+        return {"ok": False, "code": sandbox.BAD_ENGINE, "detail": str(exc)}
+    except ImportError as exc:
+        detail = f"cannot import {exc.name or 'a library of the recogniser'}"
+        return {"ok": False, "code": sandbox.NO_ENGINE, "detail": detail}
+    except Exception as exc:
+        # ONNX Runtime's own refusal of the bytes of a model (their hash did match)
+        refused = type(exc).__module__.partition(".")[0] == "onnxruntime"
+        if is_allocation_failure(exc) or not refused:
+            raise
+        detail = f"onnxruntime refuses a model ({type(exc).__name__})"
+        return {"ok": False, "code": sandbox.BAD_ENGINE, "detail": detail}
+    return {"ok": True}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -191,9 +286,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         answer: dict[str, Any] | bytes
         if request.get("op") == "lock":
             answer = _check_lock(request, threads=args.threads)
+        elif request.get("op") == "engine":
+            answer = _check_engine(request)
         else:
-            lockdown.lock(_request_file(request), threads=args.threads)
-            answer = handle(request)
+            readable = _models_dir(request) if args.threads else {}
+            lockdown.lock(_request_file(request), threads=args.threads, **readable)
+            engine = None
+            if args.threads:
+                engine = _load_engine(request)
+                lockdown.seal()
+            answer = handle(request) if engine is None else handle(request, engine)
         _write_answer(answer_fd, answer)
     except MemoryError:
         return EXIT_MEMORY

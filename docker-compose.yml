@@ -2239,18 +2239,29 @@ services:
       ELE_PARSE_MEMORY_MB: ${ELE_PARSE_MEMORY_MB:-1024}
       ELE_PARSE_MAX_CHILDREN: ${ELE_PARSE_MAX_CHILDREN:-2}
       ELE_PARSE_TOKEN_SAMPLE: ${ELE_PARSE_TOKEN_SAMPLE:-200}
+      # Reading text drawn as strokes (INC-2 PR-C). A value outside its range stops the service
+      # (exit 78); the two page timeouts may be 10 to 290 s. The image carries no model until
+      # PR-F: with no `models.json` in the models directory `/health` says `recognizer: null` and recognition and scan answer 503.
+      ELE_PARSE_OCR_THREADS: ${ELE_PARSE_OCR_THREADS:-2}
+      ELE_PARSE_MODELS_DIR: ${ELE_PARSE_MODELS_DIR:-/app/models}
+      ELE_PARSE_EXTRACT_MEMORY_MB: ${ELE_PARSE_EXTRACT_MEMORY_MB:-1280}
+      ELE_PARSE_OCR_MEMORY_MB: ${ELE_PARSE_OCR_MEMORY_MB:-2560}
+      ELE_PARSE_PAGE_TIMEOUT_OCR_S: ${ELE_PARSE_PAGE_TIMEOUT_OCR_S:-45}
+      ELE_PARSE_PAGE_TIMEOUT_SCAN_S: ${ELE_PARSE_PAGE_TIMEOUT_SCAN_S:-90}
     deploy:
       resources:
         limits:
-          cpus: "${ELE_PARSE_CPUS:-2.0}"
-          # 2 `extract` children x 1,280 MiB (RLIMIT_AS, `OP_LIMITS`) + 512 MiB for the server,
-          # so a child meets its own limit before the OOM killer can take a healthy one.
-          # (3g = 3,072 MiB.)
+          # 2 children, each one extraction thread and ELE_PARSE_OCR_THREADS (2) of ONNX Runtime.
+          cpus: "${ELE_PARSE_CPUS:-3.0}"
+          # 2 `extract` children x 1,280 MiB (RLIMIT_AS) + 512 MiB for the server, so a child
+          # meets its own limit before the OOM killer can take a healthy one. (3g = 3,072 MiB.)
+          # NOT true of two RECOGNISING children (2 x ELE_PARSE_OCR_MEMORY_MB is more than the
+          # container): nothing asks for recognition before PR-F, and G2 sets the number.
           memory: ${ELE_PARSE_MEM:-3g}
           # The process cap. NOT the service-level `pids_limit:` the LLD sketched: Compose
           # 5.3.1 refuses `pids_limit` next to `deploy.resources.limits` ("can't set distinct
           # values"), and this is the same cap spelled the way it accepts.
-          pids: 64
+          pids: 192
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=2).status != 200)"]
       interval: 30s

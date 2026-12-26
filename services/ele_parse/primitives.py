@@ -41,7 +41,11 @@ promise a width, so the code does):
   the item inside its path (a path of at most 65,535 items). The worker derives the id from them
   (``primitive_id`` in ``shared``); this service never sees the file's id and an id is never a
   permission.
-* ``line`` is 0 for every row until ``PR-C`` (the index of the text line a primitive belongs to).
+* ``line`` is the id of the recognised text line a primitive belongs to (``lines[].i`` of the
+  page JSON) plus 1; 0: not text. Only a request with ``recognize`` sets it, and only for a line
+  whose confidence reaches ``min_accept_confidence``. A closed marker is never text.
+* A run of primitive indexes in the page JSON (``lines[].prims``, ``bubbles[].prims``) is
+  ``[first, last]``, both ends included, over the rows of this bundle.
 * ``flags``: bit 0 clipped (1), bit 1 fill (2), bit 2 stroke (4), bit 3 even-odd (8), bit 4 member
   of a reused group (16).
 * ``xobject`` and ``mc`` index the ``groups`` table (0 = none); both are 0 on every row, and the
@@ -77,6 +81,7 @@ import sys
 import time
 import zlib
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -566,18 +571,53 @@ def _json_bytes(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _add_drawn(table: Table, text: native_text.TextResult, payload: dict[str, Any],
+               reader: Callable[..., Any]) -> int:  # fmt: skip
+    """Put the drawn lines ``reader`` finds (``recognize.read_page``) after the vector ones, mark
+    their primitives in the ``line`` column, and fill ``bubbles``, ``uncovered`` and the figures
+    of ``stats``. The time recognition took."""
+    drawn = reader(
+        table,
+        first_index=len(text.lines),
+        line_room=native_text.MAX_LINES - len(text.lines),
+        char_room=native_text.MAX_SPAN_CHARS - sum(len(line["chars"]) for line in text.lines),
+    )
+    column = table.columns["line"]
+    for line_id, rows in drawn.marks.items():
+        for row in rows:
+            column[row] = line_id + 1
+    payload["lines"] = [*text.lines, *drawn.lines]
+    payload["bubbles"] = drawn.bubbles
+    payload["uncovered"] = drawn.uncovered
+    stats = payload["stats"]
+    stats["lines"] = len(payload["lines"])
+    stats["covered_strokes"] = drawn.covered
+    stats["recognize_ms"] = drawn.recognize_ms
+    stats["truncated"] = [
+        *text.truncated,
+        *(name for name in drawn.truncated if name not in text.truncated),
+    ]
+    return int(drawn.recognize_ms)
+
+
 def extract_page(
-    document: Any, number: int, budget: ExtractBudget, *, outline: bool
+    document: Any,
+    number: int,
+    budget: ExtractBudget,
+    *,
+    outline: bool,
+    reader: Callable[..., Any] | None = None,
 ) -> tuple[bytes, bytes]:
     """``(page_json, primitives bundle)`` of the 1-based page ``number``. ``TooComplex`` when the
-    page is past a bound; the caller turns that into the page's verdict."""
+    page is past a bound; the caller turns that into the page's verdict. ``reader`` reads the text
+    drawn as strokes (a request with ``recognize``); without it nothing of that is imported or
+    done."""
     started = time.monotonic()
     page = document[number - 1]
     table, member = build(document, page, budget)
     groups = reuse.detect(table, member if table.attribution == "exact" else None)
     fonts = native_text.font_infos(document, page)
     text = native_text.from_rawdict(page.get_text("rawdict"), _matrix(page), fonts)
-    bundle = encode(table)
     payload: dict[str, Any] = {
         "page_no": number,
         "width_pt": round(float(page.rect.width), 2),
@@ -602,12 +642,17 @@ def extract_page(
             "lines": len(text.lines),
             "covered_strokes": 0.0,
             "recognize_ms": 0,
-            "extract_ms": round((time.monotonic() - started) * 1000),
+            "extract_ms": 0,
             "hidden_characters": text.hidden,
             "garbled_chars": text.garbled_chars,
             "truncated": text.truncated,
         },
     }
+    recognize_ms = 0 if reader is None else _add_drawn(table, text, payload, reader)
+    bundle = encode(table)  # after the ``line`` column is set
+    payload["stats"]["extract_ms"] = max(
+        0, round((time.monotonic() - started) * 1000) - recognize_ms
+    )
     body = _json_bytes(payload)
     if len(body) > frames.MAX_PAGE_JSON_BYTES_V2:
         raise TooComplex("page_json")

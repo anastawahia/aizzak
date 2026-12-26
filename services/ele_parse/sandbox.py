@@ -39,13 +39,13 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from services.ele_parse import contract, frames, lockdown
+from services.ele_parse import contract, frames, lockdown, models
 
 _MIB: Final = 1024 * 1024
 ROOT: Final = Path(__file__).resolve().parents[2]  # the directory that holds ``services``
@@ -53,6 +53,9 @@ DEFAULT_ARGV: Final = (sys.executable, "-m", "services.ele_parse.child")
 _NOFILE: Final = 64
 _REJECTIONS: Final = frozenset({contract.NOT_PDF, contract.CORRUPT, contract.ENCRYPTED})
 _EXIT_MEMORY: Final = 3
+# OpenBLAS (NumPy) does not raise when it gets no memory: it writes this and calls ``exit(1)``
+_EXIT_LIBRARY: Final = 1
+_BLAS_SAYS: Final = (b"OpenBLAS", b"memory")
 _REJECTION_TEXT: Final = {
     contract.NOT_PDF: "the file is not a PDF",
     contract.CORRUPT: "the PDF is damaged and cannot be read",
@@ -65,6 +68,9 @@ _CANCEL_POLL_S: Final = 0.25  # how often a running child's caller is asked whet
 _PR_SET_DUMPABLE: Final = 4
 _MAX_REFUSAL_BYTES: Final = 4 * 1024  # a refusal is a short JSON object, never a result
 NOT_LOCKED: Final = "not_locked"  # the code of the answer to op ``lock`` when a step failed
+BAD_ENGINE: Final = "bad_engine"  # op ``engine``: a model or character list does not fit
+NO_ENGINE: Final = "no_engine"  # op ``engine``: a library of the recogniser cannot be imported
+_ENGINE_WALL_S: Final = 30.0  # importing the libraries and building two sessions, on a busy host
 _MAX_CAUSE_CHARS: Final = 200
 # one page's frame: its page JSON and its bundle, each at its bound, and the header around them
 PAGE_ANSWER_BYTES: Final = (
@@ -130,25 +136,44 @@ class OpLimits:
     threads: bool = False
     answer_bytes: int = contract.MAX_ANSWER_BYTES
     range_cap_s: float = 300.0
+    # the threads that can be busy at once: the kernel adds up the CPU time of all of them, so
+    # the CPU limit is the deadline that many times
+    cpus: int = 1
 
     def timeout_for(self, units: int) -> float:
         return min(self.page_wall_s * units, self.range_cap_s)
 
     def limits_for(self, timeout_s: float) -> Limits:
-        return Limits(self.memory_mb, cpu_seconds_for(timeout_s), self.nofile, self.threads)
+        cpu_seconds = cpu_seconds_for(timeout_s * self.cpus)
+        return Limits(self.memory_mb, cpu_seconds, self.nofile, self.threads)
 
 
 # summary and pages keep today's numbers (``app.Config`` can still override them from the
 # environment); extract and render are the schema-2 operations. ``extract`` costs one child per
 # PAGE (``page_runner.py``), after one ``open`` child per request; its wall is the page's, to which
-# the parent adds the time the file took to open. ``scan`` and ``extract`` with recognition arrive
-# with the recogniser.
+# the parent adds the time the file took to open. ``extract_ocr`` is ``extract`` with recognition:
+# one of the two children with threads; ``scan`` (one child per request, a JSON answer) is the
+# other (``app.Config.op_limits`` can change their numbers from the environment).
 OP_LIMITS: Final[Mapping[str, OpLimits]] = MappingProxyType(
     {
         "summary": OpLimits(memory_mb=1024, page_wall_s=10.0),
         "pages": OpLimits(memory_mb=1024, page_wall_s=10.0),
         "open": OpLimits(memory_mb=1024, page_wall_s=10.0, answer_bytes=_MAX_REFUSAL_BYTES),
         "extract": OpLimits(memory_mb=1280, page_wall_s=25.0, answer_bytes=PAGE_ANSWER_BYTES),
+        "extract_ocr": OpLimits(
+            memory_mb=2560,
+            page_wall_s=45.0,
+            answer_bytes=PAGE_ANSWER_BYTES,
+            threads=True,
+            cpus=2,
+        ),
+        "scan": OpLimits(
+            memory_mb=2560,
+            page_wall_s=90.0,
+            answer_bytes=frames.MAX_SCAN_ANSWER,
+            threads=True,
+            cpus=2,
+        ),
         "render": OpLimits(
             memory_mb=1024,
             page_wall_s=30.0,
@@ -158,6 +183,7 @@ OP_LIMITS: Final[Mapping[str, OpLimits]] = MappingProxyType(
     }
 )
 # one thread per numeric library: the container's CPU cap is the budget, not the host's cores
+# (the recogniser's sessions set their own number)
 THREAD_ENV: Final = {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
@@ -274,7 +300,7 @@ def run(
         return ChildResult(Outcome.TIMEOUT, elapsed_s=elapsed)
     if out.overflowed or err.overflowed:
         return ChildResult(Outcome.FAILED, elapsed_s=elapsed)
-    return _classify(process.returncode, out.data(), elapsed)
+    return _classify(process.returncode, out.data(), elapsed, err.data())
 
 
 def _wait(
@@ -305,7 +331,15 @@ def _wait(
                 raise Cancelled from None
 
 
-def _classify(returncode: int, stdout: bytes, elapsed: float) -> ChildResult:
+def _blas_gave_up(returncode: int, stderr: bytes) -> bool:
+    """The diagnostics are read for these words alone, and are not kept."""
+    if returncode != _EXIT_LIBRARY:
+        return False
+    said = stderr.lower()
+    return all(word.lower() in said for word in _BLAS_SAYS)
+
+
+def _classify(returncode: int, stdout: bytes, elapsed: float, stderr: bytes = b"") -> ChildResult:
     if returncode < 0:
         if -returncode == signal.SIGXCPU:
             outcome = Outcome.TIMEOUT
@@ -314,7 +348,7 @@ def _classify(returncode: int, stdout: bytes, elapsed: float) -> ChildResult:
         else:
             outcome = Outcome.CRASHED
         return ChildResult(outcome, elapsed_s=elapsed)
-    if returncode == _EXIT_MEMORY:
+    if returncode == _EXIT_MEMORY or _blas_gave_up(returncode, stderr):
         return ChildResult(Outcome.MEMORY, elapsed_s=elapsed)
     if returncode != 0:
         return ChildResult(Outcome.FAILED, elapsed_s=elapsed)
@@ -364,9 +398,18 @@ def run_child(
     limits: Limits,
     argv: Sequence[str] | None = None,
     answer_bytes: int = contract.MAX_ANSWER_BYTES,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """The child's ``result`` for ``request``; ``contract.ContractError`` otherwise."""
-    done = run(request, timeout_s=timeout_s, limits=limits, answer_bytes=answer_bytes, argv=argv)
+    """The child's ``result`` for ``request``; ``contract.ContractError`` otherwise
+    (``Cancelled`` as for ``run``)."""
+    done = run(
+        request,
+        timeout_s=timeout_s,
+        limits=limits,
+        answer_bytes=answer_bytes,
+        argv=argv,
+        cancelled=cancelled,
+    )
     raise_for(done)
     try:
         answer = json.loads(done.stdout)
@@ -406,15 +449,21 @@ class LockUnchecked(LockUnavailable):
 
 
 def require_lock() -> int:
-    """Start a real child that locks itself and proves it (``lockdown.proof``), the way every
-    child of the service will; the Landlock ABI, or ``LockUnavailable`` (``LockUnchecked`` when
-    the check could not be carried out)."""
+    """Start real children that lock themselves and prove it (``lockdown.proof``), the way every
+    child of the service will: one without threads, then one with them (which also seals
+    itself). The Landlock ABI, or ``LockUnavailable`` (``LockUnchecked`` when a check could not
+    be carried out)."""
+    _require_lock_of(threads=False)
+    return _require_lock_of(threads=True)
+
+
+def _require_lock_of(*, threads: bool) -> int:
     wall = OP_LIMITS["open"].page_wall_s
     try:
         done = run(
             {"op": "lock"},
             timeout_s=wall,
-            limits=OP_LIMITS["open"].limits_for(wall),
+            limits=replace(OP_LIMITS["open"], threads=threads).limits_for(wall),
             answer_bytes=_MAX_REFUSAL_BYTES,
         )
     except NotStarted as exc:
@@ -441,18 +490,61 @@ def require_lock() -> int:
     raise LockUnavailable(f"{cause}; {where}")
 
 
-def _stated_cause(done: ChildResult) -> str | None:
+def _stated_cause(done: ChildResult, code: str = NOT_LOCKED) -> str | None:
     """Which step failed, as the child of the check said it. It has opened no PDF; the text is
     still cut and kept to printable ASCII, so the line it goes into stays one line."""
     try:
         answer = json.loads(done.stdout)
-        detail = answer["detail"] if answer["code"] == NOT_LOCKED else None
+        detail = answer["detail"] if answer["code"] == code else None
     except (ValueError, KeyError, TypeError, RecursionError):
         return None
     if not isinstance(detail, str):
         return None
     cut = detail[:_MAX_CAUSE_CHARS]
     return "".join(c if c.isascii() and c.isprintable() else " " for c in cut) or None
+
+
+class EngineUnchecked(RuntimeError):
+    """The sessions could not be tried (a package is missing, or the check did not run to an
+    answer); the text is one line that says why."""
+
+
+def require_engine(models_dir: Path, *, threads: int, detector: bool, memory_mb: int) -> None:
+    """One locked child builds the sessions of the models in ``models_dir``, exactly as a page
+    child will, so that the service does not start when every page would fail.
+    ``models.ModelsError`` when a model or a character list does not fit; ``EngineUnchecked``
+    when the check could not be carried out."""
+    op = OpLimits(memory_mb=memory_mb, page_wall_s=_ENGINE_WALL_S, threads=True, cpus=threads)
+    request = {
+        "op": "engine",
+        "models_dir": str(models_dir),
+        "ocr_threads": threads,
+        "detector": detector,
+    }
+    try:
+        done = run(
+            request,
+            timeout_s=_ENGINE_WALL_S,
+            limits=op.limits_for(_ENGINE_WALL_S),
+            answer_bytes=_MAX_REFUSAL_BYTES,
+        )
+    except NotStarted as exc:
+        raise EngineUnchecked("no child process could be started") from exc
+    if done.outcome is Outcome.OK:
+        try:
+            if json.loads(done.stdout)["ok"] is True:
+                return
+        except (ValueError, KeyError, TypeError, RecursionError):
+            pass
+    bad = _stated_cause(done, BAD_ENGINE)
+    if bad is not None:
+        raise models.ModelsError(bad)
+    if done.outcome is Outcome.TIMEOUT:
+        raise EngineUnchecked(f"the check did not finish within {_ENGINE_WALL_S:g} s")
+    if done.outcome is Outcome.MEMORY:
+        raise EngineUnchecked("the child of the check ran out of memory or was killed")
+    cause = _stated_cause(done, NO_ENGINE) or _stated_cause(done)
+    raise EngineUnchecked(cause or f"the child of the check ended {done.outcome.value}")
 
 
 def child_env() -> dict[str, str]:
@@ -464,6 +556,8 @@ def child_env() -> dict[str, str]:
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONHASHSEED": "0",
         "LANG": "C.UTF-8",
+        # ONNX Runtime's Linux wheel reports its use to its maker unless told not to
+        "ORT_DISABLE_TELEMETRY": "1",
         **THREAD_ENV,
     }
 

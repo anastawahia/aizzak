@@ -3,7 +3,7 @@ no I/O.
 
 Schema 1 is ``summary`` and ``pages`` (INC-1, unchanged); schema 2 is ``extract`` and ``render``
 (INC-2, LLD 3.1): their requests are JSON up to 16 KiB and their answers are binary frames
-(``frames.py``). ``scan`` (schema 2 too) belongs to a later change.
+(``frames.py``). ``scan`` is schema 2 too: the same request bound, and a JSON answer.
 
 The client (``drawings/adapters/ele_parse_client.py``) reads these shapes and the test double
 (``tests/unit/support_electrical.py``) replays them; this module is the service's side of the
@@ -17,6 +17,7 @@ import json
 import math
 import re
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Final
@@ -27,12 +28,40 @@ SCHEMA_V2: Final = 2
 MAX_BODY_BYTES: Final = 4_096
 MAX_BODY_BYTES_V2: Final = 16_384  # extract / render (LLD 3.1.1)
 MAX_EXTRACT_PAGES: Final = 8
+MAX_RECOGNIZE_PAGES: Final = 5  # with ``recognize``: five pages fit the range cap (LLD 3.1.6)
 MAX_PAGE_NUMBER: Final = 1_000_000
-MAX_OPTION_KEYS: Final = 64
-MAX_OPTION_KEY_CHARS: Final = 64
-MAX_ANGLES: Final = 8
 FULL_TURN: Final = 360
-MAX_OPTION_VALUE: Final = 1e9
+TEXT_ANGLES: Final = (0, 90, 180, 270)
+DEFAULT_ANGLES: Final = (0, 90)
+# ``options.lines``: name to (default, lowest, highest) (LLD 3.2.5; ``lines.LineOptions`` has
+# the same defaults, and a test holds them together)
+LINE_OPTIONS: Final[Mapping[str, tuple[float, float, float]]] = {
+    "max_stroke_pt": (18.0, 2.0, 40.0),
+    "line_height_min": (5.0, 2.0, 60.0),
+    "line_height_max": (16.0, 2.0, 60.0),
+    "glyph_join_pt": (0.6, 0.05, 3.0),
+    "glyph_min_pt": (0.8, 0.05, 60.0),
+    "glyph_max_pt": (24.0, 0.05, 60.0),
+    "gap_ratio": (0.9, 0.05, 10.0),
+    "overlap_ratio": (0.6, 0.05, 1.0),
+    "word_gap_ratio": (0.45, 0.05, 10.0),
+    "column_gap_ratio": (2.2, 0.05, 10.0),
+    "uncovered_min_strokes": (12, 1, 1000),
+    "min_line_confidence": (0.60, 0.0, 1.0),
+    "min_accept_confidence": (0.80, 0.0, 1.0),
+}
+_INTEGER_LINE_OPTIONS: Final = frozenset({"uncovered_min_strokes"})
+_ORDERED_LINE_OPTIONS: Final = (
+    ("line_height_min", "line_height_max"),
+    ("glyph_min_pt", "glyph_max_pt"),
+)
+# ``scan`` (LLD 3.1.1): its regions, their ids and their smallest side
+MAX_SCAN_REGIONS: Final = 8
+MIN_REGION_PT: Final = 4.0
+_MAX_COORDINATE: Final = 1e7  # points; far past any page, and safe to multiply
+_REGION_ID: Final = re.compile(r"[A-Za-z0-9_-]{1,64}", re.ASCII)
+# ``options.scan_confidence_factor`` of ``scan``: (default, lowest, highest)
+SCAN_CONFIDENCE_FACTOR: Final = (0.8, 0.1, 1.0)
 # the level sets ``render`` accepts: 0 and 1 come from one drawing, 2 (the deep one) alone
 RENDER_LEVEL_SETS: Final = ((0, 1), (2,))
 MAX_RANGE_PAGES: Final = 1_000
@@ -118,6 +147,20 @@ class ExtractRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ScanRegion:
+    id: str
+    box: tuple[float, float, float, float]  # x0, y0, x1, y1 in the displayed page's points
+
+
+@dataclass(frozen=True, slots=True)
+class ScanRequest:
+    file: str
+    page: int
+    regions: tuple[ScanRegion, ...]
+    confidence_factor: float
+
+
+@dataclass(frozen=True, slots=True)
 class RenderRequest:
     file: str
     page: int
@@ -175,10 +218,40 @@ def check_pages(pages: object) -> tuple[int, ...]:
     return numbers
 
 
+def line_options(values: Mapping[str, float]) -> dict[str, float]:
+    """Every option of ``LINE_OPTIONS``: what ``values`` says over the default."""
+    return {name: values.get(name, default) for name, (default, _l, _h) in LINE_OPTIONS.items()}
+
+
+def _parse_lines(lines: object) -> dict[str, float]:
+    """``options.lines``: the known names, each inside its range (400 otherwise)."""
+    if not isinstance(lines, dict) or any(key not in LINE_OPTIONS for key in lines):
+        raise ContractError(400, "bad_request", "options.lines holds the known options only")
+    for key, value in lines.items():
+        _default, low, high = LINE_OPTIONS[key]
+        whole = key in _INTEGER_LINE_OPTIONS
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int if whole else int | float)
+            or not low <= value <= high  # false for NaN and the infinities too
+        ):
+            kind = "an integer" if whole else "a number"
+            raise ContractError(
+                400, "bad_request", f"options.lines.{key} is {kind} from {low:g} to {high:g}"
+            )
+    given = {str(key): float(value) for key, value in sorted(lines.items())}
+    merged = line_options(given)
+    for smaller, larger in _ORDERED_LINE_OPTIONS:
+        if merged[smaller] >= merged[larger]:
+            raise ContractError(400, "bad_request", f"{smaller} must be below {larger}")
+    return given
+
+
 def parse_extract(body: object) -> ExtractRequest:
-    """``{file, pages: [1..8 ascending integers], recognize: bool, options: {lines, angles}}``.
-    ``options`` carries what the profile says about reading drawn text; an unknown key is a
-    ``400`` (the contract grows by version, not by accident)."""
+    """``{file, pages: [1..8 ascending integers], recognize: bool, options: {lines, angles}}``;
+    with ``recognize`` at most five pages. ``options`` carries what the profile says about reading
+    drawn text; it is checked whether or not it is used, and an unknown key is a ``400`` (the
+    contract grows by version, not by accident)."""
     name = parse_file(body)
     assert isinstance(body, dict)
     unknown = set(body) - {"file", "pages", "recognize", "options"}
@@ -188,36 +261,85 @@ def parse_extract(body: object) -> ExtractRequest:
     recognize = body.get("recognize", False)
     if not isinstance(recognize, bool):
         raise ContractError(400, "bad_request", "recognize must be a boolean")
+    if recognize and len(numbers) > MAX_RECOGNIZE_PAGES:
+        raise ContractError(
+            422, BAD_RANGE, f"with recognize, pages is at most {MAX_RECOGNIZE_PAGES} page numbers"
+        )
     options = body.get("options", {})
     if not isinstance(options, dict) or set(options) - {"lines", "angles"}:
         raise ContractError(400, "bad_request", "options holds lines and angles only")
-    lines = options.get("lines", {})
-    if not isinstance(lines, dict) or len(lines) > MAX_OPTION_KEYS:
-        raise ContractError(400, "bad_request", "options.lines is a small object of numbers")
-    for key, value in lines.items():
-        if (
-            not isinstance(key, str)
-            or len(key) > MAX_OPTION_KEY_CHARS
-            or isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-            or abs(value) > MAX_OPTION_VALUE
-        ):
-            raise ContractError(400, "bad_request", "options.lines holds bounded numbers")
-    angles = options.get("angles", [0, 90])
+    lines = _parse_lines(options.get("lines", {}))
+    angles = options.get("angles", list(DEFAULT_ANGLES))
     if (
         not isinstance(angles, list)
-        or not 1 <= len(angles) <= MAX_ANGLES
-        or not all(_is_int(angle) and 0 <= angle < FULL_TURN for angle in angles)
+        or not angles
+        or not all(_is_int(angle) and angle in TEXT_ANGLES for angle in angles)
+        or len(set(angles)) != len(angles)
     ):
-        raise ContractError(400, "bad_request", "options.angles is up to 8 angles in 0..359")
+        raise ContractError(400, "bad_request", "options.angles is 0, 90, 180 or 270, no repeat")
     return ExtractRequest(
         file=name,
         pages=numbers,
         recognize=recognize,
-        lines={str(key): float(value) for key, value in sorted(lines.items())},
-        angles=tuple(angles),
+        lines=lines,
+        angles=tuple(sorted(angles)),
     )
+
+
+def _parse_region(region: object) -> ScanRegion:
+    if not isinstance(region, dict) or set(region) != {"id", "box"}:
+        raise ContractError(400, "bad_request", "a region is {id, box}")
+    name, box = region["id"], region["box"]
+    if not isinstance(name, str) or _REGION_ID.fullmatch(name) is None:
+        raise ContractError(400, "bad_request", "a region id is 1 to 64 of A-Z a-z 0-9 _ -")
+    if (
+        not isinstance(box, list)
+        or len(box) != len(("x0", "y0", "x1", "y1"))
+        or not all(
+            isinstance(v, int | float)
+            and not isinstance(v, bool)
+            and -_MAX_COORDINATE <= v <= _MAX_COORDINATE  # false for NaN and the infinities
+            for v in box
+        )
+    ):
+        raise ContractError(400, "bad_request", "a region box is four finite numbers")
+    x0, y0, x1, y1 = (float(v) for v in box)
+    if x1 - x0 < MIN_REGION_PT or y1 - y0 < MIN_REGION_PT:
+        raise ContractError(
+            400, "bad_request", f"a region box has sides of at least {MIN_REGION_PT:g} points"
+        )
+    return ScanRegion(name, (x0, y0, x1, y1))
+
+
+def parse_scan(body: object) -> ScanRequest:
+    """``{file, page, regions: [1..8 of {id, box}], options: {scan_confidence_factor}}``. That a
+    region lies on the page is known only to the child, which cuts it to the page."""
+    name = parse_file(body)
+    assert isinstance(body, dict)
+    if set(body) - {"file", "page", "regions", "options"}:
+        raise ContractError(400, "bad_request", "unknown field in the request")
+    page = page_number(body.get("page"))
+    regions = body.get("regions")
+    if not isinstance(regions, list) or not 1 <= len(regions) <= MAX_SCAN_REGIONS:
+        raise ContractError(422, BAD_RANGE, f"regions is a list of 1 to {MAX_SCAN_REGIONS}")
+    parsed = tuple(_parse_region(region) for region in regions)
+    if len({region.id for region in parsed}) != len(parsed):
+        raise ContractError(400, "bad_request", "region ids must not repeat")
+    options = body.get("options", {})
+    if not isinstance(options, dict) or set(options) - {"scan_confidence_factor"}:
+        raise ContractError(400, "bad_request", "options holds scan_confidence_factor only")
+    default, low, high = SCAN_CONFIDENCE_FACTOR
+    factor = options.get("scan_confidence_factor", default)
+    if (
+        isinstance(factor, bool)
+        or not isinstance(factor, int | float)
+        or not low <= factor <= high
+        or math.isnan(factor)
+    ):
+        raise ContractError(
+            400, "bad_request", f"scan_confidence_factor is a number from {low:g} to {high:g}"
+        )
+    return ScanRequest(file=name, page=page, regions=parsed, confidence_factor=float(factor))
 
 
 def parse_render(body: object) -> RenderRequest:
@@ -268,6 +390,9 @@ _ALLOCATION_FAILURE = re.compile(
 )
 
 
+# ONNX Runtime's words, in an error of its own types (``Fail``, ``RuntimeException``)
+_ENGINE_ALLOCATION_FAILURE = re.compile(r"failed to allocate|bad_alloc|bad allocation", re.I)
+
 _MAX_CAUSES: Final = 16
 
 
@@ -280,11 +405,18 @@ def _carries_message(exc: BaseException) -> bool:
     )
 
 
+def _engine_refused_memory(exc: BaseException) -> bool:
+    module = type(exc).__module__.partition(".")[0]
+    return module == "onnxruntime" and _ENGINE_ALLOCATION_FAILURE.search(str(exc)) is not None
+
+
 def is_allocation_failure(exc: BaseException) -> bool:
     """Whether ``exc`` is "out of memory": a ``MemoryError`` anywhere along its ``__cause__`` /
     ``__context__`` chain (a ``SystemError`` raised from one carries it there), or an error of
     MuPDF or of a C extension whose text says an allocation failed (the address-space limit
-    refuses ``realloc``; MuPDF writes ``code=2: realloc (N bytes) failed``)."""
+    refuses ``realloc``; MuPDF writes ``code=2: realloc (N bytes) failed``), or an error of
+    ONNX Runtime that says so (``Failed to allocate memory for requested buffer``,
+    ``std::bad_alloc``)."""
     pending: list[BaseException] = [exc]
     seen: set[int] = set()
     while pending and len(seen) < _MAX_CAUSES:
@@ -295,6 +427,8 @@ def is_allocation_failure(exc: BaseException) -> bool:
         if isinstance(current, MemoryError):
             return True
         if _carries_message(current) and _ALLOCATION_FAILURE.search(str(current)):
+            return True
+        if _engine_refused_memory(current):
             return True
         pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
     return False

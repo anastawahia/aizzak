@@ -32,8 +32,11 @@
 #      (pip-audit reads package metadata), so the floor on the pin, 26.2.2 (the certifi with
 #      the compromised emSign root, GHSA-6q48-6c7w-9gw2), is a unit test, not a scan result;
 #   2. ELE-PARSE venv built from services/ele_parse/requirements.txt with `--require-hashes`,
-#      the way services/ele_parse/Dockerfile installs it. PyMuPDF is AGPL-3.0 and is flagged
-#      in the report for this environment too;
+#      the way services/ele_parse/Dockerfile installs it: PyMuPDF, and ONNX Runtime with NumPy,
+#      protobuf, flatbuffers and packaging (INC-2 PR-C). PyMuPDF is AGPL-3.0 and is flagged
+#      in the report for this environment too. The checker reads DECLARED licences only; what
+#      onnxruntime and numpy carry inside their binaries is recorded by hand in
+#      docs/delivery/electrical-drawings/inc-2/notices.md (SRS D-38), not scanned here;
 #   3. a venv holding only the two pinned tools of requirements.txt;
 #   4. one SBOM and one pip-audit run per environment. The pip-audit exit code is kept, not
 #      acted on: the checker decides, and it must run even when audit found something;
