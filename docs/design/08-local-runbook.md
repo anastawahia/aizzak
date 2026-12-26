@@ -2685,8 +2685,8 @@ docker compose --profile electrical ps ele-parse worker-electrical
 | `ELE_PARSE_MODELS_DIR` | `/app/models` | مسارٌ مطلق، منفصلٌ عن `ELE_PARSE_STAGE_ROOT` |
 | `ELE_PARSE_EXTRACT_MEMORY_MB` | 1280 | 512..3072 |
 | `ELE_PARSE_OCR_MEMORY_MB` | 2560 | 1024..3072 |
-| `ELE_PARSE_PAGE_TIMEOUT_OCR_S` | 45 | 10..300 |
-| `ELE_PARSE_PAGE_TIMEOUT_SCAN_S` | 90 | 10..300 |
+| `ELE_PARSE_PAGE_TIMEOUT_OCR_S` | 45 | 10..290 |
+| `ELE_PARSE_PAGE_TIMEOUT_SCAN_S` | 90 | 10..290 |
 
 سقوفُ الحاوية منذ 2.3.0: ‏3.0 معالج (‏`ELE_PARSE_CPUS`)، و192 عملية، و3g. ومضيفٌ أقلُّ من 3 معالجات يحتاج خفضَ `ELE_PARSE_CPUS`، وإلا رفض Docker بدءَ الحاوية. و`ORT_DISABLE_TELEMETRY=1` يضبطه الكودُ لأبنائه (عجلةُ Linux ترسل قياساتِ استعمالٍ افتراضياً)، والشبكةُ الداخلية وقفلُ الطفل يمنعان الإرسال أيضاً.
 

@@ -29,9 +29,9 @@
 | 7 | البناء | backend-developer، وdevops-engineer | ✅ | `32b9362`، `a5cd450`، `51e0763`، `d351086`، `4f344f1`، `1f09386`، `cc66fb0` | خطوات backend الثلاث ✅ (28 و20 و49 دقيقة)، وما ثبّتته في `design.md` §3.8 إلى §3.10. والصورة و[`notices.md`](inc-2/notices.md) ✅ `3def064` (38 دقيقة)، وفيه 7 بنود ⚠️ للمالك في `G1` |
 | 8 | الجودة | qa-engineer | 🔴 | [`test-plan.md`](inc-2/pr-c/test-plan.md) | الجولة 1: FAIL (QA‑C‑1 إلى 5). الجولة 2: FAIL (QA‑C‑6 مانعة، وQA‑C‑7 تراجع). الجولة 3: FAIL (QA‑C‑9 مانعة، و10 و12 كبيرتان). الجولة 4: FAIL (QA‑C‑13 تراجع مانع، وبقية من CR‑C‑20) |
 | 9 | مراجعة الشيفرة ‖ الأمن | code-reviewer ‖ security-reviewer | 🟡 | `inc-2/pr-c/review.md`، `security-review.md` | الأمن: **PASS** أربع مرات (حتى `d9c2743`)، وأُغلقت S‑30 وS‑32 وS‑33 وS‑37، وS‑38، وS‑39 منخفضة ومفتوحة ([`security-review.md`](inc-2/pr-c/security-review.md)). والشيفرة: **FAIL** أربع مرات، والمفتوحة CR‑C‑23 مانعة، وCR‑C‑24 يجب إصلاحها ([`review.md`](inc-2/pr-c/review.md)) |
-| 10 | القبول | product-owner | ⏸ | `inc-2/pr-c/acceptance.md` | |
+| 10 | القبول | product-owner | ✅ | [`acceptance.md`](inc-2/pr-c/acceptance.md) | مقبول مع تأجيلات: 13 من 14، و`AC‑C‑4` و`INC2‑AC‑8` مؤجَّلان بقرار المالك. وتصحيحات الوثائق طُبّقت |
 | 11 | بوابة `G1`: التراخيص | بشري | ✅ | [`notices.md`](inc-2/notices.md) | 2026-12-25، بالتوصيات (SRS D-39). استثناء Intel IPP وOpenSSL 1.1.1w مؤقت |
-| 12 | بوابة ② الدمج | بشري | ⏸ | | |
+| 12 | بوابة ② الدمج | بشري | 🟡 بانتظار المالك | | |
 | 13 | النشر إلى staging | devops-engineer | ⏭ | | لا هدف staging (CLAUDE.md) |
 | 14 | بوابة ③ الإنتاج | بشري | ⏭ | | الموجة 8 مؤجّلة |
 | 15 | المراجعة بعد التسليم | المنسّق | ⏸ | `retro.md` | |
@@ -68,19 +68,17 @@
 | متى | البند | المصدر |
 |---|---|---|
 | قبل تفعيل ملف `electrical` لأكثر من مستأجر | S‑21 أُغلقت بدمج `PR‑B3`، ولا تسري في بيئة إلا بصورة `ele-parse` 2.2.0 فما فوق | [`security-review.md`](inc-2/pr-b3/security-review.md) |
-| عند تحديث الصور على أي بيئة | **devops-engineer:** تُحدَّث صورة `ele-parse` قبل `app` أو معها، ويُتحقق أن `/health` يعطي 2.2.0. وإلا خُزّنت نسب خاطئة موسومة 1.4.0 | [`review.md`](inc-2/fix-qa-b2-5/review.md) |
+| عند تحديث الصور على أي بيئة | **devops-engineer:** تُحدَّث صورة `ele-parse` قبل `app` أو معها، ويُتحقق أن `/health` يعطي 2.3.0. وإلا خُزّنت نسب خاطئة موسومة 1.4.0 | [`review.md`](inc-2/fix-qa-b2-5/review.md) |
 | بعد تحديث الصور | **المالك:** الملفات المفحوصة قبل إصلاح QA‑B2‑5 تبقى بنسبتها القديمة. تُعدّ الصفحات المتأثرة (90 و270 وفيها صور)، ثم يقرر إعادة معالجتها | [`review.md`](inc-2/fix-qa-b2-5/review.md) |
-| `PR‑C` | **backend-developer:** S‑30، أربعة شروط على الخيوط (`TSYNC` = 0، ومنع `seccomp` بعد المرشّح الثاني، وفحص البدء مع الخيوط، وخيط واحد عند القفل). ومعها CR‑5: نقل أدوات الاختبار المشتركة إلى `support_*` | [`design.md`](inc-2/pr-b3/design.md) §3.5 و§7.2 |
 | `PR‑E` | **backend-developer:** S‑29 (منخفضة): سقف جواب لكل عملية. جواب `summary` كاذب بـ16 MiB يرفع ذاكرة الأب إلى 459 MiB، واثنان معاً 845 MiB والهامش 512 | [`security-review.md`](inc-2/pr-b3/security-review.md) |
 | `PR‑E` | **backend-developer:** بقايا هوية الملف، كلها اختيارية: CR‑7 (`bad_range` في `extract` بلا مقارنة)، وCR‑8 (ملف حُذف قبل القراءة)، وQA‑B3‑3 (`inspect` و`render` من سطر الأوامر). ومعها CR‑9 (نقص ذاكرة مؤقت يُوصف بأن المضيف لا يقفل) | [`review.md`](inc-2/pr-b3/review.md)، و[`test-plan.md`](inc-2/pr-b3/test-plan.md) |
 | `PR‑E` | **backend-developer:** QA‑B3‑2 (قديم): `pages` تعطي 500 لصفحة قاموس خطها مكتوب مباشرة في `/Resources` | [`test-plan.md`](inc-2/pr-b3/test-plan.md) |
 | قبل أي نشر على `aarch64` | **devops-engineer:** تشغيل AC‑B3‑13 على جهاز حقيقي، فالقفل لم يُشغَّل على هذه المعمارية | [`acceptance.md`](inc-2/pr-b3/acceptance.md) |
-| كل رفع لصورة الأساس أو PyMuPDF | **devops-engineer:** إعادة AC‑B3‑13 (اختبار الحاوية)، لأنه لا يعمل في CI | [`security-review.md`](inc-2/pr-b3/security-review.md) |
+| كل رفع لصورة الأساس أو PyMuPDF أو ONNX Runtime | **devops-engineer:** إعادة AC‑B3‑13 (اختبار الحاوية)، لأنه لا يعمل في CI. ولـONNX Runtime: إعادة AC‑C‑11 وAC‑C‑13 ومراجعة إشعاراته في [`notices.md`](inc-2/notices.md) | [`security-review.md`](inc-2/pr-b3/security-review.md) |
 | `PR‑E` | **backend-developer:** S‑28 (منخفضة): قيمة `/Rotate` ضخمة تكلّف نحو 3 ث لكل صفحة. تُفحص القيمة الخام وتُرفض قبل أي قراءة | [`security-review.md`](inc-2/fix-qa-b2-5/security-review.md) |
 | `PR‑E`، O6 | **المالك:** `medium` و`small` لا يسعان ابنين للاستخراج. التوصية: رفع `medium` إلى 2.0 و3072m، وإعلان `small` غير مدعوم للرسومات | `inc-2/pr-b2/design.md` §7 |
 | `PR‑E` | **backend-developer:** S‑26: ميزانية زمن لكل وثيقة وحدّ لكل مساحة عمل، لأن صفحة عدائية تحجز خانة حتى 25 ث | [`security-review.md`](inc-2/pr-b2/security-review.md) |
 | `G2` | **qa-engineer:** نسبة الصفحات التي تفقد `exact` على العيّنات الحقيقية (`stats.unattributed`). ومنها `damaged` وحدها، وسببها خطأ نحوي أو اسم مورد غائب عن الملف: إن شاعت ضُيّقت القاعدة إلى الصفحات التي فيها أقسام أو نماذج | `inc-2/pr-b2/design.md` §3.6، و[`review.md`](inc-2/pr-b2/review.md) |
-| قبل دمج `PR‑C` | **المالك:** بوابة `G1`، قبول `inc-2/notices.md`: ONNX Runtime وNumPy في `ele-parse`، وOpenCV في صورة `app` | LLD §6.2 |
 | `PR‑D` و`PR‑E` | S‑4 من `PR‑A`: `workspace_id` في مفتاح المعرّفات الحتمية، ولا تُعامَل إذناً | `inc-2/pr-a/acceptance.md` |
 | `PR‑E` | كل `truncated` غير فارغ وكل `failed` إلى `needs_review`، وS‑11 | [سجل INC‑2](inc-2/log.md) |
 | قبل `G2` | **المالك:** مراجعة وسم 14 صفحة أخرى على الأقل ونص 200 سطر (`H3`) | LLD §2.4 |
@@ -93,6 +91,8 @@
 | قبل `PR‑F`، **إلزامي** | **backend-developer:** S‑39: ميزانية `_separated` تعدّ المقارنات لا النداءات (صفحة خبيثة تبلغ المهلة) | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | قبل `PR‑F` | **backend-developer:** S‑34: S‑26 تشمل التعرّف والمسح (صفحة عدائية تحجز خانة 45 ث، والطلب حتى 300). وعند تثبيت النموذج يُفحص أنه بلا `external_data` (S‑32) | [`security-review.md`](inc-2/pr-c/security-review.md) |
 | `G2` | **qa-engineer:** بقايا العزل في §3.13: ضربات بمسارات مستقلة في خلية ضيقة، وسلك في النص، ودوائر وأسهم ملاصقة، ونسبة المشكوك فيه بجوار الرموز | [`design.md`](inc-2/pr-c/design.md) §3.13 |
+| `G2` | **qa-engineer:** QA‑C‑11: ملصق عمودي قصير (`0V` ← `Λ0`) و`N` عمودية تُقرأ أفقياً. وخلط `I` و`1`، وانقسام `B\|C` و`1+1`، و`=` بضربة واحدة يُشكّ فيه دائماً، والسطور الطويلة في صفحة كثيفة | [`test-plan.md`](inc-2/pr-c/test-plan.md) |
+| `G2` | **qa-engineer:** نص 6 و7 نقاط (321 موضعاً ناقصاً مقبولاً). والمهلة بساعة الحائط: صفحة تحتاج 27 ث انتهت `timeout` على مضيف مثقل | [`design.md`](inc-2/pr-c/design.md) §3.12، و[`security-review.md`](inc-2/pr-c/security-review.md) |
 | `G2` | **qa-engineer:** QA‑C‑8: كلمة عمودية من محرفين تُقرأ في المسح أفقياً وتفقد حرفاً | [`test-plan.md`](inc-2/pr-c/test-plan.md) |
 | `G2` | **qa-engineer:** النص العمودي: نصف السطور الصحيحة لا يُعتمد لأن قراءته المقلوبة عالية الثقة. يُضبط `STROKED_MARGIN`، ويُجرَّب حسم الاتجاه من سطور الصفحة. ومعه 180° والمائل ونص يلامس سلكاً | [`design.md`](inc-2/pr-c/design.md) §3.11 |
 | `G2`، قبل `PR‑F` | **المالك:** قبول قياس `F1‑MS‑1`. ويُعاد فيه قياس حدّ العناصر وميزانية النص على العيّنات الحقيقية | LLD §6.2 |
@@ -118,6 +118,7 @@
 | عيّنات أوسع | أربع مجموعات على الأقل من موردين مختلفين (SRS §8.3). ينتظرها قياس M‑32، والعتبات والقبول الآلي (`INC1‑R‑15`، `INC1‑R‑16`)، وإرخاء قاعدة الخطية (#8 من `PR‑A`) | [سجل INC‑1](inc-1/log.md) |
 | قبل تفعيل ملف `electrical` في Compose | قرار دفتر الموارد عند `large` | [سجل INC‑1](inc-1/log.md) |
 | قبل أول نشر على خادم | **devops-engineer:** بناء OpenCV لصورة `app` بلا Intel IPP وبلا FFmpeg، وبه ينتهي الاستثناء المؤقت (SRS D-39، ث‑21). ويسبق وسم الإصدار `v*` الذي سيُنشر، لأن الخادم يسحب صورته | [`notices.md`](inc-2/notices.md) |
+| قبل أول إصدار يُوزَّع | **devops-engineer:** نص LGPL وإتاحة مصدرها، وإشعار خط Droid | [`notices.md`](inc-2/notices.md) §5 و§7 |
 | قبل أول نشر على خادم | `INC1‑R‑19` (صورة `app`)، و`INC1‑R‑20` (PyMuPDF بلا عزل في `worker-knowledge`)، وث‑1 (`embedding`)، وبقية C‑12، وPD‑5 إلى PD‑7 | `docs/lld-inc-1.md` §7.3، و`inc-1/pr-d/security-review.md` |
 | قبل الإنتاج | `INC1‑R‑17` (عزل أقوى بين المستأجرين في `ele-parse`)، وC‑6 (التقاسم العادل للطابور) | `docs/lld-inc-1.md` §7.3 |
 | ⏰ قبل الإنتاج أو الإتاحة عبر الشبكة | **المالك:** ترخيص المنصة، AGPL-3.0 أو استبدال المكتبات المرخصة بها (DEC‑10، SRS D-24) | [سجل INC‑0](inc-0/log.md) |
